@@ -45,6 +45,7 @@ void main() {
       bool enabling = false,
       bool calibrating = false,
       bool recovering = false,
+      bool external = false,
       bool healthy = true,
     }) => canAttachLocalController(
       grounded: grounded,
@@ -52,6 +53,7 @@ void main() {
       motorEnablePending: enabling,
       calibrationPending: calibrating,
       recoverySelected: recovering,
+      externalSelected: external,
       healthy: healthy,
     );
 
@@ -61,6 +63,7 @@ void main() {
     expect(allowed(enabling: true), isFalse);
     expect(allowed(calibrating: true), isFalse);
     expect(allowed(recovering: true), isFalse);
+    expect(allowed(external: true), isFalse);
     expect(allowed(healthy: false), isFalse);
   });
 

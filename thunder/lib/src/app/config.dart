@@ -284,6 +284,22 @@ class ThunderConfig {
 
   int get grpcPort =>
       int.tryParse(Platform.environment['THUNDER_PORT'] ?? '') ?? 13145;
+  bool get localStatusEnabled =>
+      _armTeleopEnvironment['THUNDER_LOCAL_STATUS_ENABLED']
+          ?.trim()
+          .toLowerCase() ==
+      'true';
+  int get localStatusPort =>
+      int.tryParse(_armTeleopEnvironment['THUNDER_LOCAL_STATUS_PORT'] ?? '') ??
+      13146;
+  bool get xboxControllerEnabled =>
+      _armTeleopEnvironment['THUNDER_XBOX_ENABLED']?.trim().toLowerCase() ==
+      'true';
+  bool get profileHotReloadEnabled =>
+      _armTeleopEnvironment['THUNDER_PROFILE_HOT_RELOAD']
+          ?.trim()
+          .toLowerCase() ==
+      'true';
   String get imuPort =>
       Platform.environment['THUNDER_IMU_PORT'] ?? '/dev/ttyUSB1';
   String get yunzhuoPort =>
@@ -358,6 +374,7 @@ class ThunderConfig {
   String get grpcTransport =>
       _armTeleopEnvironment['THUNDER_GRPC_TRANSPORT']?.trim() ?? 'mtls';
   bool get grpcDevelopmentPlaintext => grpcTransport == 'lan-dev';
+  bool get grpcLoopbackOnly => grpcTransport == 'loopback';
   String get grpcLanAddress =>
       _armTeleopEnvironment['THUNDER_GRPC_LAN_ADDRESS']?.trim() ?? '';
 
@@ -373,7 +390,8 @@ class ThunderConfig {
       parseLocomotionPrincipalCertificateFiles(
         _armTeleopEnvironment['THUNDER_LOCOMOTION_PRINCIPALS'],
       );
-  Map<String, Uint8List> get locomotionPrincipals => grpcDevelopmentPlaintext
+  Map<String, Uint8List> get locomotionPrincipals =>
+      (grpcDevelopmentPlaintext || grpcLoopbackOnly)
       ? const <String, Uint8List>{}
       : Map.unmodifiable({
           for (final entry in locomotionPrincipalCertificateFiles.entries)
@@ -381,6 +399,7 @@ class ThunderConfig {
         });
   bool get grpcMutualTlsEnabled =>
       !grpcDevelopmentPlaintext &&
+      !grpcLoopbackOnly &&
       grpcTlsClientCaFile.isNotEmpty &&
       grpcTlsCertificateFile.isNotEmpty &&
       grpcTlsPrivateKeyFile.isNotEmpty;
@@ -419,6 +438,20 @@ class ThunderConfig {
     if (grpcPort < 1 || grpcPort > 65535) {
       errors.add('THUNDER_PORT=$grpcPort 超出范围 [1-65535]');
     }
+    final effectiveGrpcPort =
+        int.tryParse(_armTeleopEnvironment['THUNDER_PORT'] ?? '') ?? grpcPort;
+    if (localStatusEnabled) {
+      if (localStatusPort < 1 || localStatusPort > 65535) {
+        errors.add(
+          'THUNDER_LOCAL_STATUS_PORT=$localStatusPort must be within [1, 65535]',
+        );
+      } else if (localStatusPort == effectiveGrpcPort) {
+        errors.add(
+          'THUNDER_LOCAL_STATUS_PORT=$localStatusPort must differ from '
+          'THUNDER_PORT=$effectiveGrpcPort',
+        );
+      }
+    }
     if (arbiterTimeoutSec < 0 || arbiterTimeoutSec > 3600) {
       errors.add(
         'THUNDER_ARBITER_TIMEOUT=${arbiterTimeoutSec}s 需在 [0, 3600] 范围内（0=永不释放）',
@@ -456,7 +489,7 @@ class ThunderConfig {
         peers: allowedPeers,
       ),
     );
-    if (!grpcDevelopmentPlaintext) {
+    if (!grpcDevelopmentPlaintext && !grpcLoopbackOnly) {
       var principalCertificates = const <String, String>{};
       try {
         principalCertificates = locomotionPrincipalCertificateFiles;
@@ -533,7 +566,10 @@ class ThunderConfig {
 
   @override
   String toString() =>
-      'port=$grpcPort imu=$imuPort yunzhuo=$yunzhuoPort '
+      'port=$grpcPort '
+      'localStatus=${localStatusEnabled ? localStatusPort : "off"} '
+      'imu=$imuPort yunzhuo=$yunzhuoPort '
+      'xbox=$xboxControllerEnabled profileHotReload=$profileHotReloadEnabled '
       'profileDir=$profileDir '
       '${defaultProfile != null ? "defaultProfile=$defaultProfile " : ""}'
       'arbiterTimeout=${arbiterTimeoutSec}s '

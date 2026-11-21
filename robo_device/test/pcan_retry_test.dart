@@ -8,9 +8,31 @@ import 'package:test/test.dart';
 class FakePcan extends Pcan {
   FakePcan() : super(PcanChannel.usbbus1);
   final results = Queue<PcanStatus>();
+  final reads = Queue<PcanMessage>();
   final writes = <PcanMessage>[];
   final writeTimes = <int>[];
   final watch = Stopwatch()..start();
+
+  @override
+  PcanStatus open([PcanBaudRate baudRate = PcanBaudRate.baud1M]) =>
+      PcanStatus.ok;
+
+  @override
+  (PcanMessage, PcanTimestamp, PcanStatus) read() {
+    if (reads.isEmpty) {
+      return (
+        PcanMessage(id: 0, type: PcanMessageType.standard, data: .new(0)),
+        PcanTimestamp(millis: 0, millisOverflow: 0, micros: 0),
+        PcanStatus.qrcvempty,
+      );
+    }
+    return (
+      reads.removeFirst(),
+      PcanTimestamp(millis: 0, millisOverflow: 0, micros: 0),
+      PcanStatus.ok,
+    );
+  }
+
   @override
   PcanStatus write(PcanMessage message) {
     writes.add(message);
@@ -216,6 +238,34 @@ void main() {
     c.close();
     await Future<void>.delayed(const Duration(milliseconds: 15));
     expect(can.writes, hasLength(2));
+    c.dispose();
+  });
+
+  test('open drains burst of queued CAN frames within one timer tick', () async {
+    final can = FakePcan();
+    // Queue 16 valid Robstride report frames (type 2: (2 << 24) | (canId << 8))
+    for (var i = 0; i < 16; i++) {
+      final canId = (i % 4) + 1;
+      can.reads.add(
+        PcanMessage(
+          id: (2 << 24) | (canId << 8),
+          type: PcanMessageType.extended,
+          data: .fromList([0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x00]),
+        ),
+      );
+    }
+    final c = PcanController<RSEvent, RSState>.withPcan(
+      can,
+      frequency: const Duration(milliseconds: 50),
+    );
+    final received = <RSState>[];
+    final sub = c.state.listen(received.add);
+    expect(c.open(), isTrue);
+    // Wait slightly past one 50ms tick (far less than 16 * 50ms = 800ms)
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(received, hasLength(16));
+    expect(can.reads, isEmpty);
+    await sub.cancel();
     c.dispose();
   });
 }

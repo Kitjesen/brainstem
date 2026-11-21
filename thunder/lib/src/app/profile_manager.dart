@@ -296,7 +296,7 @@ class ProfileManager {
       _log.fine('Profile reload skipped: switch in progress');
       return;
     }
-    final fresh = await loadProfiles(profileDir);
+    final fresh = await loadProfiles(profileDir, quiet: true);
     if (_switching) return;
     int added = 0;
     int updated = 0;

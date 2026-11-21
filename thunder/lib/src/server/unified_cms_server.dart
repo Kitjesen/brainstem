@@ -13,6 +13,8 @@ import '../real_joint.dart';
 import 'gain_manager.dart';
 import 'grpc_lan_development.dart';
 import 'proto_convert.dart';
+import '../external/runtime.dart';
+import '../external/service.dart';
 import '../recovery/normal_recovery_runtime.dart';
 import 'recovery_service.dart';
 
@@ -95,6 +97,7 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
   final Duration grpcLeaseTimeout;
   final Set<String> hardwareMotionPeerAddresses;
   final bool developmentPlaintext;
+  final bool allowFactoryCalibration;
   final Map<String, List<int>> hardwareMotionPrincipals;
 
   late final GrpcControlLease _grpcLease;
@@ -187,6 +190,7 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
     this.grpcLeaseTimeout = const Duration(milliseconds: 300),
     Set<String> hardwareMotionPeerAddresses = const <String>{},
     this.developmentPlaintext = false,
+    this.allowFactoryCalibration = false,
     Map<String, List<int>> hardwareMotionPrincipals = const {},
     this.imuStreamFactory,
     this.jointStreamFactory,
@@ -223,12 +227,25 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
   void Function(bool enabled)? onMotorEnableChanged;
 
   NormalRecoveryRuntime? recovery;
+  ExternalRuntime? externalControl;
+
+  bool get hasActiveGrpcLease => _grpcLease.active;
 
   RecoveryService get recoveryService => RecoveryService(recovery, (call) {
     final principal = _motionCallerPrincipal(call);
     if (principal == null) {
       throw GrpcError.permissionDenied(
         'Recovery caller is not authorized',
+      );
+    }
+    return principal;
+  });
+
+  ExternalService get externalService => ExternalService(externalControl, (call) {
+    final principal = _motionCallerPrincipal(call);
+    if (principal == null) {
+      throw GrpcError.permissionDenied(
+        'External control caller is not authorized',
       );
     }
     return principal;
@@ -275,6 +292,7 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
   Future<proto.Empty> disable(ServiceCall call, proto.Empty request) async {
     _requireActuatorCaller(call, allowRecoveryStop: true);
     recovery?.interrupt('Operator disabled motors');
+    externalControl?.interrupt('Operator disabled motors');
     _profileContextVersion++;
     arbiter?.markSafetyChange();
     _revokeGrpcControl(
@@ -409,7 +427,10 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
       dir.normalize();
       dir.scale(3.0);
     }
-    if (_m.state is Grounded || _m.state is Zero || _m.state is Transitioning) {
+    if (_m.state is Grounded ||
+        _m.state is Zero ||
+        _m.state is Transitioning ||
+        _m.state is Damping) {
       _log.fine('Walk ignored: ${_m.state.runtimeType}');
       return proto.Empty();
     }
@@ -693,11 +714,11 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
     if (mode != CmsMode.hardware) return '';
     final remote = call.remoteAddress;
     if (remote == null) return null;
+    final certificate = call.clientCertificate;
+    if (remote.isLoopback && certificate == null) return _localGrpcPrincipal;
     if (developmentPlaintext) {
       return lanDevelopmentPrincipal(call, hardwareMotionPeerAddresses);
     }
-    final certificate = call.clientCertificate;
-    if (remote.isLoopback && certificate == null) return _localGrpcPrincipal;
     if (!remote.isLoopback &&
         !hardwareMotionPeerAddresses.contains(remote.address)) {
       return null;
@@ -742,6 +763,11 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
         'Exit recovery before normal actuator operations',
       );
     }
+    if (!allowRecoveryStop && externalControl?.selected == true) {
+      throw GrpcError.failedPrecondition(
+        'Exit external control before normal actuator operations',
+      );
+    }
   }
 
   proto.CommandRejectReason _motionPrecondition({
@@ -749,6 +775,9 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
   }) {
     if (profileManager?.hasFault == true) {
       return proto.CommandRejectReason.COMMAND_REJECT_REASON_FSM_NOT_READY;
+    }
+    if (recovery?.selected == true || externalControl?.selected == true) {
+      return proto.CommandRejectReason.COMMAND_REJECT_REASON_CONTROL_BUSY;
     }
     if (!_motorOutputEnabled) {
       return proto.CommandRejectReason.COMMAND_REJECT_REASON_MOTORS_DISABLED;
@@ -811,6 +840,8 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
           _initialZeroAcknowledged &&
           stateReady &&
           profileManager?.hasFault != true &&
+          recovery?.selected != true &&
+          externalControl?.selected != true &&
           _motorOutputEnabled &&
           !_criticalMotorFault,
       ownerId: switch (owner) {
@@ -833,6 +864,11 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
     }
     _grpcLease.invalidate();
     _leaseOwnerId = '';
+    _initialZeroAcknowledged = false;
+    _lastAcceptedWalk = null;
+    _lastWalkX = 0.0;
+    _lastWalkY = 0.0;
+    _lastWalkZ = 0.0;
     _grpcMotionIssued = false;
     _lastControlDecision =
         proto.CommandRejectReason.COMMAND_REJECT_REASON_PREEMPTED;
@@ -881,6 +917,7 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
   Future<void> dispose() async {
     _disposed = true;
     recovery?.interrupt('Control server disposed');
+    externalControl?.interrupt('Control server disposed');
     _profileContextVersion++;
     arbiter?.markSafetyChange();
     if (_grpcLease.active) {
@@ -901,6 +938,11 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
     if (profileManager?.hasFault == true) {
       throw GrpcError.failedPrecondition('Profile state is inconsistent');
     }
+    if (recovery?.selected == true || externalControl?.selected == true) {
+      throw GrpcError.failedPrecondition(
+        'Exit external or recovery mode before StandUp',
+      );
+    }
     if (!_motorOutputEnabled) {
       throw GrpcError.failedPrecondition('Motors are disabled');
     }
@@ -914,6 +956,9 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
             motorEnablePending ||
             externalMotorEnablePendingProvider?.call() == true)) {
       throw GrpcError.failedPrecondition('Body control is busy');
+    }
+    if (_m.state is Damping) {
+      throw GrpcError.failedPrecondition('Robot is damping');
     }
     if (_m.state is Transitioning) {
       if (mode == CmsMode.simulation) return proto.Empty();
@@ -956,11 +1001,19 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
     if (profileManager?.hasFault == true) {
       throw GrpcError.failedPrecondition('Profile state is inconsistent');
     }
+    if (recovery?.selected == true || externalControl?.selected == true) {
+      throw GrpcError.failedPrecondition(
+        'Exit external or recovery mode before SitDown',
+      );
+    }
     if (!_motorOutputEnabled) {
       throw GrpcError.failedPrecondition('Motors are disabled');
     }
     if (_criticalMotorFault) {
       throw GrpcError.failedPrecondition('Critical motor fault');
+    }
+    if (_m.state is Damping) {
+      throw GrpcError.failedPrecondition('Robot is damping');
     }
     if (_m.state is Transitioning) {
       if (mode == CmsMode.simulation) return proto.Empty();
@@ -983,6 +1036,40 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
     _lastWalkY = 0.0;
     _lastWalkZ = 0.0;
     _log.info('SitDown command received');
+    return proto.Empty();
+  }
+
+  @override
+  Future<proto.Empty> damp(ServiceCall call, proto.Empty request) async {
+    _requireActuatorCaller(call, allowRecoveryStop: true);
+    recovery?.interrupt('Operator requested damp');
+    externalControl?.interrupt('Operator requested damp');
+    if (_grpcLease.active || arbiter?.owner == ControlSource.grpc) {
+      _grpcLease.invalidate();
+      _leaseOwnerId = '';
+      _initialZeroAcknowledged = false;
+      _lastAcceptedWalk = null;
+      _grpcMotionIssued = false;
+      _lastWalkX = 0.0;
+      _lastWalkY = 0.0;
+      _lastWalkZ = 0.0;
+      _lastControlDecision = proto.CommandRejectReason.COMMAND_REJECT_REASON_NONE;
+    }
+    if (_m.state is Grounded ||
+        _m.state is Zero ||
+        _m.state is Damping ||
+        (mode == CmsMode.hardware && !_motorOutputEnabled)) {
+      arbiter?.release(ControlSource.grpc);
+      return proto.Empty();
+    }
+    if (!_dispatch(const A.damp())) {
+      throw GrpcError.aborted('Damp rejected by control arbiter');
+    }
+    arbiter?.release(ControlSource.grpc);
+    _lastWalkX = 0.0;
+    _lastWalkY = 0.0;
+    _lastWalkZ = 0.0;
+    _log.info('Damp command accepted');
     return proto.Empty();
   }
 
@@ -1040,6 +1127,11 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
         'Exit recovery before playing a gesture',
       );
     }
+    if (externalControl?.selected == true) {
+      return GrpcError.failedPrecondition(
+        'Exit external control before playing a gesture',
+      );
+    }
     if (mode == CmsMode.hardware &&
         (_m.isHandlingEvent ||
             _m.profileSwitchInProgress ||
@@ -1057,6 +1149,9 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
     }
     if (_m.state is Walking) {
       return GrpcError.failedPrecondition('Robot is walking');
+    }
+    if (_m.state is Damping) {
+      return GrpcError.failedPrecondition('Robot is damping');
     }
     if (_m.state case Transitioning(:final target, :final pending)) {
       if (target is GestureCommand || pending is CmdGesture) {
@@ -1163,7 +1258,11 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
               : recoveryUnavailable,
         ),
       ],
-      activeModeId: recovery?.selected == true ? 'recovery' : activeSlot ?? '',
+      activeModeId: recovery?.selected == true
+          ? 'recovery'
+          : externalControl?.selected == true
+          ? 'external'
+          : activeSlot ?? '',
     );
   }
 
@@ -1194,6 +1293,9 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
       }
       if (recovery?.selected == true) {
         throw StateError('Exit recovery before switching profiles');
+      }
+      if (externalControl?.selected == true) {
+        throw StateError('Exit external control before switching profiles');
       }
       if (hardware) {
         if ((_m.state is! Grounded && !(slotMode && _m.state is Standing)) ||
@@ -1274,6 +1376,9 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
       throw GrpcError.failedPrecondition('Model not loaded');
     }
     try {
+      if (_m.state is Damping) {
+        gains?.advanceDampRamp();
+      }
       final h = await _brain.tick();
       _log.finest('tick: inferenceUs=${_brain.lastInferenceUs}');
       return h.toProto(
@@ -1341,6 +1446,9 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
     Walking() => proto.CmsState(
       kind: proto.CmsStateKind.CMS_STATE_KIND_WALKING,
     ),
+    Damping() => proto.CmsState(
+      kind: proto.CmsStateKind.CMS_STATE_KIND_DAMPING,
+    ),
     Transitioning(:final target) => proto.CmsState(
       kind: proto.CmsStateKind.CMS_STATE_KIND_TRANSITIONING,
       transition: switch (target) {
@@ -1377,10 +1485,16 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
   // ═══════════════════════════════════════════════════════════
 
   /// 电机清零：把当前位置标记为零点并保存。
-  /// 机器人必须处于 Grounded 状态（趴地/放平后再清零）。
+  /// 机器人必须处于 Grounded 状态，且仅限本机产线标定显式授权。
   @override
   Future<proto.Empty> setZero(ServiceCall call, proto.Empty request) async {
     _requireActuatorCaller(call);
+    if (mode == CmsMode.hardware &&
+        (!allowFactoryCalibration || call.remoteAddress?.isLoopback != true)) {
+      throw GrpcError.permissionDenied(
+        'SetZero is restricted to local factory calibration CLI',
+      );
+    }
     if (_m.state is! Grounded) {
       throw GrpcError.failedPrecondition('Must be in Grounded state');
     }
@@ -1415,7 +1529,11 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
   @override
   Stream<proto.History> listenHistory(ServiceCall call, proto.Empty request) {
     return _historyBroadcast.map(
-      (h) => h.toProto(timestamp: _elapsed(), kp: gains?.kp, kd: gains?.kd),
+      (h) => h.toProto(
+        timestamp: _elapsed(),
+        kp: gains?.kp ?? joint?.kpExt,
+        kd: gains?.kd ?? joint?.kdExt,
+      ),
     );
   }
 

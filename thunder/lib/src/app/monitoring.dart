@@ -9,25 +9,6 @@ import 'package:thunder_brain/thunder_brain.dart';
 
 final _log = Logger('thunder.monitoring');
 
-const _jointNames = [
-  'FR Hip',
-  'FR Thigh',
-  'FR Calf',
-  'FL Hip',
-  'FL Thigh',
-  'FL Calf',
-  'RR Hip',
-  'RR Thigh',
-  'RR Calf',
-  'RL Hip',
-  'RL Thigh',
-  'RL Calf',
-  'FR Foot',
-  'FL Foot',
-  'RR Foot',
-  'RL Foot',
-];
-
 /// 传感器频率监控：首次降频时警告，连续 [threshold] 次低于 50Hz 时触发 Fault。
 StreamSubscription<void> startSensorMonitoring({
   required RealImu imu,
@@ -38,22 +19,22 @@ StreamSubscription<void> startSensorMonitoring({
   int lowCount = 0;
   return RealFrequency.manager.onTick.listen(
     (_) {
-      if (imu.hz.value < 50 ||
-          joint.frequencyWatches.any((e) => e.value < 50)) {
+      final jointHz = <int>[
+        for (var i = 0; i < jointCount; i++) joint.feedbackFrequency(i),
+      ];
+      if (imu.hz.value < 50 || jointHz.any((hz) => hz < 50)) {
         lowCount++;
         if (lowCount == 1) {
           _log.warning(
             '传感器频率降级 '
             '(IMU: ${imu.hz.value} Hz, '
-            '关节: ${joint.frequencyWatches.map((e) => e.value).toList()})',
+            '关节: $jointHz)',
           );
         } else if (lowCount == threshold) {
           final lowJoints = <String>[];
-          for (var i = 0; i < joint.frequencyWatches.length; i++) {
-            if (joint.frequencyWatches[i].value < 50) {
-              lowJoints.add(
-                '${_jointNames[i]}(${joint.frequencyWatches[i].value} Hz)',
-              );
+          for (var i = 0; i < jointCount; i++) {
+            if (jointHz[i] < 50) {
+              lowJoints.add('${jointNames[i]}(${jointHz[i]} Hz)');
             }
           }
           arbiter.fault(
@@ -96,11 +77,11 @@ StreamSubscription<void> startJointLimitMonitoring({
         final v = values[i];
         if (v.abs() > limitRad) {
           _log.severe(
-            '关节超限: ${_jointNames[i]}=${v.toStringAsFixed(3)} rad '
+            '关节超限: ${jointNames[i]}=${v.toStringAsFixed(3)} rad '
             '(limit=±$limitRad rad) — 触发 Fault',
           );
           arbiter.fault(
-            'Joint ${_jointNames[i]} position=${v.toStringAsFixed(3)} '
+            'Joint ${jointNames[i]} position=${v.toStringAsFixed(3)} '
             'exceeds limit ±$limitRad rad',
           );
           return; // 一帧内只报一次

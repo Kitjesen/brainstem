@@ -31,6 +31,7 @@ class M extends Cms<S, A> {
 
   bool profileSwitchInProgress = false;
   bool _handlingEvent = false;
+  bool _dampStreamFailed = false;
   S? _pendingState;
 
   /// Grounded is either the boot lie-down pose or the official sitting pose.
@@ -61,6 +62,26 @@ class M extends Cms<S, A> {
         Future.microtask(() => add(A.fault('Idle stream closed unexpectedly')));
       },
     );
+  }
+
+  StreamSubscription<History> _listenDamp() {
+    late final StreamSubscription<History> sub;
+    var faulted = false;
+    sub = _brain.damp.doing.listen(
+      _brain.memory.add,
+      onError: (Object error, StackTrace st) {
+        faulted = true;
+        _dampStreamFailed = true;
+        _log.severe('Damp stream error', error, st);
+        sub.cancel();
+        Future.microtask(() => add(A.fault('Damp error: $error')));
+      },
+      onDone: () {
+        if (faulted) return;
+        Future.microtask(() => add(const A.done()));
+      },
+    );
+    return sub;
   }
 
   /// 监听过渡行为（有限流：StandUp、SitDown 或 Gesture）。
@@ -151,6 +172,7 @@ class M extends Cms<S, A> {
       case Grounded(:final sub):
       case Standing(:final sub):
       case Walking(:final sub):
+      case Damping(:final sub):
       case Transitioning(:final sub):
         await sub.cancel();
       case Zero():
@@ -207,6 +229,7 @@ class M extends Cms<S, A> {
     }(),
 
     // ── Grounded (sitting / lying idle) ─────────────────────
+    (Grounded(), CmdDamp()) => null,
     (Grounded(:final sub), CmdStandUp()) => () async {
       await sub.cancel();
       return Transitioning(
@@ -258,6 +281,11 @@ class M extends Cms<S, A> {
     (Grounded(), _) => null,
 
     // ── Standing (idle, upright) ────────────────────────────
+    (Standing(:final sub), CmdDamp()) => () async {
+      _dampStreamFailed = false;
+      await sub.cancel();
+      return Damping(_listenDamp());
+    }(),
     (Standing(:final sub), CmdWalk(:final direction, :final forceWheelStop)) =>
       () async {
         await sub.cancel();
@@ -330,18 +358,48 @@ class M extends Cms<S, A> {
         const A.sitDown(),
       );
     }(),
-    (Walking(:final sub), Fault(:final reason)) => () async {
-      _log.warning('Fault: $reason — Walking → StandUp');
+    (Walking(:final sub), CmdDamp()) => () async {
+      _dampStreamFailed = false;
       await sub.cancel();
-      return Transitioning(
-        const Command.standUp(),
-        _listenTransition(const Command.standUp()),
-        null,
-      );
+      return Damping(_listenDamp());
+    }(),
+    (Walking(:final sub), Fault(:final reason)) => () async {
+      _dampStreamFailed = false;
+      _log.warning('Fault: $reason — Walking → Damping');
+      await sub.cancel();
+      return Damping(_listenDamp());
     }(),
     (Walking(), _) => null,
 
+    // ── Damping (analytic soft emergency stop) ────────────────
+    (Damping(:final sub), Done()) => () async {
+      _dampStreamFailed = false;
+      await sub.cancel();
+      groundedPose = GesturePose.lying;
+      return Grounded(_listenIdle());
+    }(),
+    (Damping(:final sub), Fault(:final reason)) => () async {
+      if (_dampStreamFailed) {
+        _dampStreamFailed = false;
+        _log.severe('Damp stream fault: $reason — forcing Grounded');
+        await sub.cancel();
+        groundedPose = GesturePose.lying;
+        return Grounded(_listenIdle());
+      }
+      _log.warning(
+        'Fault during Damping: $reason — continuing damp to Grounded',
+      );
+      return null;
+    }(),
+    (Damping(), _) => null,
+
     // ── Transitioning (protected) ───────────────────────────
+    (Transitioning(:final target, :final sub), CmdDamp()) => () async {
+      _dampStreamFailed = false;
+      _log.info('Damp interrupts ${target.runtimeType} transition');
+      await sub.cancel();
+      return Damping(_listenDamp());
+    }(),
     (Transitioning(target: StandUpCommand(), :final sub), CmdSitDown()) =>
       () async {
         _log.info('SitDown interrupts StandUp transition');

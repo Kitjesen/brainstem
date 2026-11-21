@@ -51,7 +51,7 @@ extension CommandPatterns on Command {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( IdleCommand value)?  idle,TResult Function( StandUpCommand value)?  standUp,TResult Function( SitDownCommand value)?  sitDown,TResult Function( WalkCommand value)?  walk,TResult Function( GestureCommand value)?  gesture,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( IdleCommand value)?  idle,TResult Function( StandUpCommand value)?  standUp,TResult Function( SitDownCommand value)?  sitDown,TResult Function( WalkCommand value)?  walk,TResult Function( GestureCommand value)?  gesture,TResult Function( DampCommand value)?  damp,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case IdleCommand() when idle != null:
@@ -59,7 +59,8 @@ return idle(_that);case StandUpCommand() when standUp != null:
 return standUp(_that);case SitDownCommand() when sitDown != null:
 return sitDown(_that);case WalkCommand() when walk != null:
 return walk(_that);case GestureCommand() when gesture != null:
-return gesture(_that);case _:
+return gesture(_that);case DampCommand() when damp != null:
+return damp(_that);case _:
   return orElse();
 
 }
@@ -77,7 +78,7 @@ return gesture(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( IdleCommand value)  idle,required TResult Function( StandUpCommand value)  standUp,required TResult Function( SitDownCommand value)  sitDown,required TResult Function( WalkCommand value)  walk,required TResult Function( GestureCommand value)  gesture,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( IdleCommand value)  idle,required TResult Function( StandUpCommand value)  standUp,required TResult Function( SitDownCommand value)  sitDown,required TResult Function( WalkCommand value)  walk,required TResult Function( GestureCommand value)  gesture,required TResult Function( DampCommand value)  damp,}){
 final _that = this;
 switch (_that) {
 case IdleCommand():
@@ -85,7 +86,8 @@ return idle(_that);case StandUpCommand():
 return standUp(_that);case SitDownCommand():
 return sitDown(_that);case WalkCommand():
 return walk(_that);case GestureCommand():
-return gesture(_that);}
+return gesture(_that);case DampCommand():
+return damp(_that);}
 }
 /// A variant of `map` that fallback to returning `null`.
 ///
@@ -99,7 +101,7 @@ return gesture(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( IdleCommand value)?  idle,TResult? Function( StandUpCommand value)?  standUp,TResult? Function( SitDownCommand value)?  sitDown,TResult? Function( WalkCommand value)?  walk,TResult? Function( GestureCommand value)?  gesture,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( IdleCommand value)?  idle,TResult? Function( StandUpCommand value)?  standUp,TResult? Function( SitDownCommand value)?  sitDown,TResult? Function( WalkCommand value)?  walk,TResult? Function( GestureCommand value)?  gesture,TResult? Function( DampCommand value)?  damp,}){
 final _that = this;
 switch (_that) {
 case IdleCommand() when idle != null:
@@ -107,7 +109,8 @@ return idle(_that);case StandUpCommand() when standUp != null:
 return standUp(_that);case SitDownCommand() when sitDown != null:
 return sitDown(_that);case WalkCommand() when walk != null:
 return walk(_that);case GestureCommand() when gesture != null:
-return gesture(_that);case _:
+return gesture(_that);case DampCommand() when damp != null:
+return damp(_that);case _:
   return null;
 
 }
@@ -124,14 +127,15 @@ return gesture(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  idle,TResult Function()?  standUp,TResult Function()?  sitDown,TResult Function( Vector3 direction)?  walk,TResult Function( String name)?  gesture,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  idle,TResult Function()?  standUp,TResult Function()?  sitDown,TResult Function( Vector3 direction)?  walk,TResult Function( String name)?  gesture,TResult Function()?  damp,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case IdleCommand() when idle != null:
 return idle();case StandUpCommand() when standUp != null:
 return standUp();case SitDownCommand() when sitDown != null:
 return sitDown();case WalkCommand() when walk != null:
 return walk(_that.direction);case GestureCommand() when gesture != null:
-return gesture(_that.name);case _:
+return gesture(_that.name);case DampCommand() when damp != null:
+return damp();case _:
   return orElse();
 
 }
@@ -149,14 +153,15 @@ return gesture(_that.name);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  idle,required TResult Function()  standUp,required TResult Function()  sitDown,required TResult Function( Vector3 direction)  walk,required TResult Function( String name)  gesture,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  idle,required TResult Function()  standUp,required TResult Function()  sitDown,required TResult Function( Vector3 direction)  walk,required TResult Function( String name)  gesture,required TResult Function()  damp,}) {final _that = this;
 switch (_that) {
 case IdleCommand():
 return idle();case StandUpCommand():
 return standUp();case SitDownCommand():
 return sitDown();case WalkCommand():
 return walk(_that.direction);case GestureCommand():
-return gesture(_that.name);}
+return gesture(_that.name);case DampCommand():
+return damp();}
 }
 /// A variant of `when` that fallback to returning `null`
 ///
@@ -170,14 +175,15 @@ return gesture(_that.name);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  idle,TResult? Function()?  standUp,TResult? Function()?  sitDown,TResult? Function( Vector3 direction)?  walk,TResult? Function( String name)?  gesture,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  idle,TResult? Function()?  standUp,TResult? Function()?  sitDown,TResult? Function( Vector3 direction)?  walk,TResult? Function( String name)?  gesture,TResult? Function()?  damp,}) {final _that = this;
 switch (_that) {
 case IdleCommand() when idle != null:
 return idle();case StandUpCommand() when standUp != null:
 return standUp();case SitDownCommand() when sitDown != null:
 return sitDown();case WalkCommand() when walk != null:
 return walk(_that.direction);case GestureCommand() when gesture != null:
-return gesture(_that.name);case _:
+return gesture(_that.name);case DampCommand() when damp != null:
+return damp();case _:
   return null;
 
 }
@@ -389,6 +395,31 @@ null == name ? _self.name : name // ignore: cast_nullable_to_non_nullable
 as String,
   ));
 }
+
+
+}
+
+/// @nodoc
+
+
+class DampCommand extends Command {
+  const DampCommand(): super._();
+
+
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is DampCommand);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
 
 
 }

@@ -1,5 +1,8 @@
 # brainstem — Claude 工作指南
 
+> [!IMPORTANT]
+> **当前现行架构权威文档见 [docs/BRAINSTEM_ARCHITECTURE.md](docs/BRAINSTEM_ARCHITECTURE.md)**（对应 16 轴轮足 `thunder` / `thunder_brain` 运控板 A 真机主线）。本文件下文保留早期 `han_dog` 历史指南供对照。
+
 > 完整项目文档见 [README.md](README.md)
 
 ## 常用命令

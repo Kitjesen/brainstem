@@ -327,4 +327,115 @@ void main() {
       await sub.cancel();
     });
   });
+
+  group('Damp', () {
+    test(
+      'holds entryPose during rampCounts then tracks position and resets settle window on spike',
+      () async {
+        final entryPose = JointsMatrix.fromList(
+          List<double>.generate(16, (i) => i < 12 ? 0.4 : 9.0),
+        );
+        memory.add(
+          History(
+            gyroscope: Vector3.zero(),
+            projectedGravity: Vector3(0, 0, -1),
+            command: const Command.standUp(),
+            jointPosition: .zero(),
+            jointVelocity: .zero(),
+            action: .zero(),
+            nextAction: entryPose,
+          ),
+        );
+
+        final restPos = JointsMatrix.fromList(
+          List<double>.generate(16, (i) => i < 12 ? -0.3 : 12.0),
+        );
+        final movingVel = JointsMatrix.fromList([
+          0.5,
+          ...List<double>.filled(15, 0.0),
+        ]);
+        var livePos = JointsMatrix.zero();
+        var liveVel = movingVel;
+        var liveGyro = Vector3.zero();
+        when(() => joint.position).thenAnswer((_) => livePos);
+        when(() => joint.velocity).thenAnswer((_) => liveVel);
+        when(() => imu.gyroscope).thenAnswer((_) => liveGyro);
+
+        final damp = Damp(
+          clock: clock,
+          imu: imu,
+          joint: joint,
+          memory: memory,
+          rampCounts: 5,
+          settleCounts: 3,
+        );
+        final results = <History>[];
+        var completed = false;
+        final sub = damp.doing.listen(
+          results.add,
+          onDone: () => completed = true,
+        );
+
+        // 5 ticks of ramp phase: holds entryPose with wheels zeroed even while moving
+        for (var i = 0; i < 5; i++) {
+          clock.add(null);
+          await Future<void>.delayed(Duration.zero);
+        }
+        expect(results, hasLength(5));
+        expect(completed, isFalse);
+        for (final h in results) {
+          expect(h.command, const Command.damp());
+          expect(h.nextAction.values.sublist(0, 12), List.filled(12, 0.4));
+          expect(h.nextAction.values.sublist(12, 16), List.filled(4, 0.0));
+        }
+
+        // Start settling: 2 stationary ticks, then 1 gyro spike -> resets settle window
+        livePos = restPos;
+        liveVel = JointsMatrix.zero();
+        for (var i = 0; i < 2; i++) {
+          clock.add(null);
+          await Future<void>.delayed(Duration.zero);
+        }
+        expect(completed, isFalse);
+        expect(results.last.nextAction.values.sublist(0, 12), List.filled(12, -0.3));
+        expect(results.last.nextAction.values.sublist(12, 16), List.filled(4, 0.0));
+
+        liveGyro = Vector3(0, 0.3, 0);
+        clock.add(null);
+        await Future<void>.delayed(Duration.zero);
+        expect(completed, isFalse);
+
+        // Now 3 consecutive stationary ticks settle to completion
+        liveGyro = Vector3.zero();
+        for (var i = 0; i < 3; i++) {
+          clock.add(null);
+          await Future<void>.delayed(Duration.zero);
+        }
+        expect(completed, isTrue);
+        expect(results, hasLength(11));
+
+        await sub.cancel();
+      },
+    );
+
+    test('settles immediately after ramp when settleCounts <= 0', () async {
+      final damp = Damp(
+        clock: clock,
+        imu: imu,
+        joint: joint,
+        memory: memory,
+        rampCounts: 2,
+        settleCounts: 0,
+      );
+      var completed = false;
+      final sub = damp.doing.listen((_) {}, onDone: () => completed = true);
+      clock.add(null);
+      await Future<void>.delayed(Duration.zero);
+      expect(completed, isFalse);
+      clock.add(null);
+      await Future<void>.delayed(Duration.zero);
+      expect(completed, isTrue);
+      await sub.cancel();
+    });
+  });
 }

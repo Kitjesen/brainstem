@@ -131,12 +131,26 @@ class RealControlDog {
   int _motorEnablePending = 0;
 
   bool get motorEnablePending => _motorEnablePending > 0;
-  JointsMatrix inferKp;
-  JointsMatrix inferKd;
-  JointsMatrix standUpKp;
-  JointsMatrix standUpKd;
-  JointsMatrix sitDownKp;
-  JointsMatrix sitDownKd;
+  late final GainManager _gains;
+  GainManager get gains => _gains;
+
+  JointsMatrix get inferKp => _gains.inferKp;
+  set inferKp(JointsMatrix value) => _gains.inferKp = value;
+
+  JointsMatrix get inferKd => _gains.inferKd;
+  set inferKd(JointsMatrix value) => _gains.inferKd = value;
+
+  JointsMatrix get standUpKp => _gains.standUpKp;
+  set standUpKp(JointsMatrix value) => _gains.standUpKp = value;
+
+  JointsMatrix get standUpKd => _gains.standUpKd;
+  set standUpKd(JointsMatrix value) => _gains.standUpKd = value;
+
+  JointsMatrix get sitDownKp => _gains.sitDownKp;
+  set sitDownKp(JointsMatrix value) => _gains.sitDownKp = value;
+
+  JointsMatrix get sitDownKd => _gains.sitDownKd;
+  set sitDownKd(JointsMatrix value) => _gains.sitDownKd = value;
   double commandVxMax;
   double commandVyMax;
   double commandYawMax;
@@ -223,12 +237,12 @@ class RealControlDog {
     required this.imu,
     required this.joint,
     required this.arbiter,
-    required this.inferKp,
-    required this.inferKd,
-    required this.standUpKp,
-    required this.standUpKd,
-    required this.sitDownKp,
-    required this.sitDownKd,
+    required JointsMatrix inferKp,
+    required JointsMatrix inferKd,
+    required JointsMatrix standUpKp,
+    required JointsMatrix standUpKd,
+    required JointsMatrix sitDownKp,
+    required JointsMatrix sitDownKd,
     this.commandVxMax = 1.5,
     this.commandVyMax = 1.0,
     this.commandYawMax = 1.0,
@@ -239,6 +253,18 @@ class RealControlDog {
     required this.controller,
     this.requestMotorEnable,
   }) {
+    _gains = GainManager(
+      inferKp: inferKp,
+      inferKd: inferKd,
+      standUpKp: standUpKp,
+      standUpKd: standUpKd,
+      sitDownKp: sitDownKp,
+      sitDownKd: sitDownKd,
+      onChanged: (kp, kd) {
+        joint.kpExt = kp;
+        joint.kdExt = kd;
+      },
+    );
     _log.info(
       'COMMAND_RATE_LIMIT disabled: normal joystick commands are direct; '
       'command bounds, deadzones and emergency/watchdog stops retained',
@@ -249,6 +275,7 @@ class RealControlDog {
         (state) {
           if (state is Grounded ||
               state is Zero ||
+              state is Damping ||
               (state is Transitioning && state.target is! StandUpCommand)) {
             _l1StandingRequested = false;
           }
@@ -257,21 +284,7 @@ class RealControlDog {
             _walkCommandLimiter.reset();
             _lastWalkCommand = Vector3.zero();
           }
-          switch (state) {
-            case Walking():
-              joint.kpExt = applyThunderWalkingHipKp(inferKp);
-              joint.kdExt = applyThunderWalkingHipKdScale(inferKd);
-            case Transitioning(:final target):
-              if (target is StandUpCommand) {
-                joint.kpExt = standUpKp;
-                joint.kdExt = standUpKd;
-              } else {
-                joint.kpExt = sitDownKp;
-                joint.kdExt = sitDownKd;
-              }
-            case Standing() || Grounded() || Zero():
-              break;
-          }
+          _gains.applyState(state);
         },
         onError: (Object error, StackTrace st) {
           _log.severe('State stream error', error, st);
@@ -583,12 +596,14 @@ class RealControlDog {
     required JointsMatrix sitDownKp,
     required JointsMatrix sitDownKd,
   }) {
-    this.inferKp = inferKp;
-    this.inferKd = inferKd;
-    this.standUpKp = standUpKp;
-    this.standUpKd = standUpKd;
-    this.sitDownKp = sitDownKp;
-    this.sitDownKd = sitDownKd;
+    _gains.switchGains(
+      inferKp: inferKp,
+      inferKd: inferKd,
+      standUpKp: standUpKp,
+      standUpKd: standUpKd,
+      sitDownKp: sitDownKp,
+      sitDownKd: sitDownKd,
+    );
   }
 
   /// Applies profile-specific command bounds without recreating controller

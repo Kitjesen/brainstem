@@ -786,6 +786,7 @@ String _stateReason(proto.CmsState? state) {
     proto.CmsStateKind.CMS_STATE_KIND_GROUNDED => 'grounded',
     proto.CmsStateKind.CMS_STATE_KIND_STANDING => 'standing',
     proto.CmsStateKind.CMS_STATE_KIND_WALKING => 'walking',
+    proto.CmsStateKind.CMS_STATE_KIND_DAMPING => 'damping',
     _ => 'state',
   };
 }
@@ -805,6 +806,7 @@ String _stateName(proto.CmsState? state) {
     proto.CmsStateKind.CMS_STATE_KIND_GROUNDED => 'grounded',
     proto.CmsStateKind.CMS_STATE_KIND_STANDING => 'standing',
     proto.CmsStateKind.CMS_STATE_KIND_WALKING => 'walking',
+    proto.CmsStateKind.CMS_STATE_KIND_DAMPING => 'damping',
     _ => 'state',
   };
 }

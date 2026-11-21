@@ -1,6 +1,6 @@
 name: thunder
 description: Main runner for Han Dog quadruped robot (real hardware).
-version: 2.1.0
+version: 0.0.1
 publish_to: none
 
 environment:

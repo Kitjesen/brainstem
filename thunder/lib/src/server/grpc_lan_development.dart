@@ -20,8 +20,17 @@ List<String> grpcLanDevelopmentConfigurationErrors({
   required String address,
   required Set<String> peers,
 }) {
-  if (transport != 'mtls' && transport != 'lan-dev') {
-    return ['THUNDER_GRPC_TRANSPORT must be mtls or lan-dev'];
+  if (transport != 'mtls' &&
+      transport != 'lan-dev' &&
+      transport != 'loopback') {
+    return ['THUNDER_GRPC_TRANSPORT must be mtls, loopback, or lan-dev'];
+  }
+  if (transport == 'loopback') {
+    return [
+      if (peers.isNotEmpty)
+        'loopback transport does not allow remote peers in '
+            'THUNDER_GRPC_ALLOWED_IPS',
+    ];
   }
   if (transport != 'lan-dev') return const [];
   return [

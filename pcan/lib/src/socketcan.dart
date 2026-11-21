@@ -18,6 +18,10 @@ import 'pcan_basic.dart';
 const int _AF_CAN = 29;
 const int _SOCK_RAW = 3;
 const int _CAN_RAW = 1;
+const int _SOL_SOCKET = 1;
+const int _SO_SNDBUF = 7;
+const int _SO_RCVBUF = 8;
+const int _DEFAULT_SOCKET_BUF_BYTES = 262144;
 const int _SIOCGIFINDEX = 0x8933;
 const int _CAN_EFF_FLAG = 0x80000000;
 const int _CAN_EFF_MASK = 0x1FFFFFFF;
@@ -79,6 +83,18 @@ final int Function(int, ffi.Pointer<_SockaddrCan>, int) _bind = _libc
       ffi.Int32 Function(ffi.Int32, ffi.Pointer<_SockaddrCan>, ffi.Uint32),
       int Function(int, ffi.Pointer<_SockaddrCan>, int)
     >('bind');
+
+final int Function(int, int, int, ffi.Pointer<ffi.Int32>, int) _setsockopt =
+    _libc.lookupFunction<
+      ffi.Int32 Function(
+        ffi.Int32,
+        ffi.Int32,
+        ffi.Int32,
+        ffi.Pointer<ffi.Int32>,
+        ffi.Uint32,
+      ),
+      int Function(int, int, int, ffi.Pointer<ffi.Int32>, int)
+    >('setsockopt');
 
 final int Function(int, int, ffi.Pointer<_Ifreq>) _ioctl = _libc
     .lookupFunction<
@@ -200,6 +216,28 @@ class SocketCanPcan {
       }
     } finally {
       calloc.free(ifreq);
+    }
+
+    // Enlarge kernel RX/TX socket buffers so burst motor reports never drop.
+    final bufBytes = calloc<ffi.Int32>();
+    try {
+      bufBytes.value = _DEFAULT_SOCKET_BUF_BYTES;
+      _setsockopt(
+        fd,
+        _SOL_SOCKET,
+        _SO_RCVBUF,
+        bufBytes,
+        ffi.sizeOf<ffi.Int32>(),
+      );
+      _setsockopt(
+        fd,
+        _SOL_SOCKET,
+        _SO_SNDBUF,
+        bufBytes,
+        ffi.sizeOf<ffi.Int32>(),
+      );
+    } finally {
+      calloc.free(bufBytes);
     }
 
     // send/recv both use MSG_DONTWAIT; congestion must not stall sensor polling.

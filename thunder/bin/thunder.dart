@@ -9,6 +9,8 @@ import 'package:brainstem_api/brainstem_api.dart' as msg;
 import 'package:logging/logging.dart';
 import 'package:cms/cms.dart';
 import 'package:thunder/src/app/config.dart';
+import 'package:thunder/src/app/fatal_cleanup.dart';
+import 'package:thunder/src/app/systemd_watchdog.dart';
 import 'package:thunder/src/server/grpc_tls.dart';
 import 'package:thunder/src/server/grpc_lan_development.dart';
 import 'package:thunder/src/server/grpc_bind_retry.dart';
@@ -23,35 +25,20 @@ import 'package:thunder/src/recovery/hardware_recovery.dart';
 final _log = Logger('thunder');
 final _cfg = ThunderConfig();
 
-const _bootMotorNames = [
-  'FR Hip',
-  'FR Thigh',
-  'FR Calf',
-  'FR Foot',
-  'FL Hip',
-  'FL Thigh',
-  'FL Calf',
-  'FL Foot',
-  'RR Hip',
-  'RR Thigh',
-  'RR Calf',
-  'RR Foot',
-  'RL Hip',
-  'RL Thigh',
-  'RL Calf',
-  'RL Foot',
-];
-
 /// 所有需要在关机时取消的 subscription
 final _subs = <StreamSubscription<Object?>>[];
 
 /// 用于异常退出时关闭 gRPC、释放端口
 grpc.Server? _grpcServerForCleanup;
+grpc.Server? _loopbackGrpcServerForCleanup;
+grpc.Server? _localStatusServerForCleanup;
+SystemdWatchdog? _systemdWatchdogForCleanup;
 
 /// 用于异常退出时禁用电机
 RealJoint? _jointForCleanup;
 
 HardwareRecovery? _recoveryForCleanup;
+HardwareExternal? _externalForCleanup;
 
 WebController? _webForCleanup;
 WebControlRuntime? _webRuntimeForCleanup;
@@ -74,23 +61,36 @@ bool _hasJoystickNode(String preferredDevice) {
   );
 }
 
+Future<void> _cleanupAfterUncaughtError() async {
+  _controllerHotplugTimer?.cancel();
+  final watchdog = _systemdWatchdogForCleanup;
+  _systemdWatchdogForCleanup = null;
+  await runBestEffortCleanup([
+    () => _jointForCleanup?.disable(),
+    () async {
+      if (watchdog != null) {
+        await watchdog.stop().timeout(const Duration(seconds: 2));
+      }
+    },
+    () => _webRuntimeForCleanup?.dispose(),
+    () async => _webForCleanup?.close(),
+    () async => _armBridgeForCleanup?.dispose(),
+    () async => _recoveryForCleanup?.close(),
+    () async => _externalForCleanup?.close(),
+    () async => _localStatusServerForCleanup?.shutdown(),
+    () async => _loopbackGrpcServerForCleanup?.shutdown(),
+    () async => _grpcServerForCleanup?.shutdown(),
+  ], onError: (error, stack) => _log.warning('Fatal cleanup error', error, stack));
+  _log.info('gRPC port ${_cfg.grpcPort} released.');
+}
+
 void main() {
   setupLogging(logDir: _cfg.logDir);
   runZonedGuarded(() async => _run(), (error, stack) {
     _log.severe('Uncaught: $error\n$stack');
-    _controllerHotplugTimer?.cancel();
-    (() async {
-      try {
-        _webRuntimeForCleanup?.dispose();
-        await _webForCleanup?.close();
-        await _armBridgeForCleanup?.dispose();
-        await _recoveryForCleanup?.close();
-        _jointForCleanup?.disable();
-        await _grpcServerForCleanup?.shutdown();
-        _log.info('gRPC port ${_cfg.grpcPort} released.');
-      } catch (_) {}
-      exit(1);
-    })();
+    unawaited(
+      _cleanupAfterUncaughtError().whenComplete(() => exit(1)),
+    );
   });
 }
 
@@ -294,17 +294,19 @@ Future<void> _run() async {
     'sitDown=${_fmt4(defaultProfile.sitDownKd.frHip, defaultProfile.sitDownKd.flHip, defaultProfile.sitDownKd.rrHip, defaultProfile.sitDownKd.rlHip)}',
   );
 
-  // ──── 3. 手柄（YUNZHUO → Xbox → gRPC-only 三级降级）────────
+  // ──── 3. 手柄（YUNZHUO → 可选 Xbox/NC500 → gRPC-only）────────
   Gamepad? controller;
   WebController? webController;
   WebControlRuntime? webRuntime;
-  // 预加载 Xbox 配置（供初始化和热插检测共用）
+  // 预加载 Xbox 配置（仅在显式启用 THUNDER_XBOX_ENABLED=true 时加载）
   XboxConfig xboxConfig = const XboxConfig();
-  try {
-    xboxConfig = await XboxConfig.loadFromFile(_cfg.xboxConfigPath);
-    _log.info('Xbox config loaded: ${_cfg.xboxConfigPath}');
-  } catch (_) {
-    _log.fine('Xbox config not found, using defaults');
+  if (_cfg.xboxControllerEnabled) {
+    try {
+      xboxConfig = await XboxConfig.loadFromFile(_cfg.xboxConfigPath);
+      _log.info('Xbox config loaded: ${_cfg.xboxConfigPath}');
+    } catch (_) {
+      _log.fine('Xbox config not found, using defaults');
+    }
   }
   LocalControllerCandidate yunzhuoCandidate() {
     final yunzhuo = RealController(_cfg.yunzhuoPort);
@@ -345,7 +347,10 @@ Future<void> _run() async {
   } else {
     controller = openLocalController(
       current: null,
-      candidates: [yunzhuoCandidate, xboxCandidate],
+      candidates: [
+        yunzhuoCandidate,
+        if (_cfg.xboxControllerEnabled) xboxCandidate,
+      ],
     );
     if (controller != null) {
       _log.info(
@@ -355,8 +360,11 @@ Future<void> _run() async {
       );
     } else {
       _log.warning(
-        'No controller available (YUNZHUO=${_cfg.yunzhuoPort}, Xbox/NC500=${_cfg.xboxDevice}) — '
-        'running in gRPC-only mode',
+        _cfg.xboxControllerEnabled
+            ? 'No controller available (YUNZHUO=${_cfg.yunzhuoPort}, Xbox/NC500=${_cfg.xboxDevice}) — '
+                  'running in gRPC-only mode'
+            : 'No controller available (YUNZHUO=${_cfg.yunzhuoPort}, Xbox/NC500 disabled) — '
+                  'running in gRPC-only mode',
       );
     }
   }
@@ -382,7 +390,7 @@ Future<void> _run() async {
       final gyro = imu.gyroscope;
       final gravity = imu.projectedGravity;
       final motors = <MotorBootSnapshot>[];
-      for (var i = 0; i < _bootMotorNames.length; i++) {
+      for (var i = 0; i < jointNames.length; i++) {
         final report = joint.latestReport(i);
         final lastReportAt = joint.latestReportAt(i);
         final hasReport = lastReportAt != null;
@@ -401,7 +409,7 @@ Future<void> _run() async {
             report.errors.errors.isNotEmpty;
         motors.add(
           MotorBootSnapshot(
-            name: _bootMotorNames[i],
+            name: jointNames[i],
             hasReport: hasReport,
             finite: finite,
             hasError: hasError,
@@ -531,6 +539,7 @@ Future<void> _run() async {
   _subs.add(
     m.stream.listen((s) {
       if (_recoveryForCleanup?.runtime.selected != true &&
+          _externalForCleanup?.runtime.selected != true &&
           s is Grounded &&
           motorHealth.hasFaults) {
         _log.info('Reached Grounded with faulted motors — starting recovery');
@@ -583,11 +592,17 @@ Future<void> _run() async {
     );
   }
 
+  RealControlDog? controlDog;
+  ProfileManager? profileManager;
+  UnifiedCmsServer? profileServer;
+  GainManager? appGains;
+
   // 推理输出 → 电机动作 (gated through MotorHealthManager)
   _subs.add(
     brain.nextActionStream.listen(
       (action) {
-        if (_recoveryForCleanup?.runtime.selected == true) {
+        if (_recoveryForCleanup?.runtime.selected == true ||
+            _externalForCleanup?.runtime.selected == true) {
           return;
         }
         if (!motorOutputEnabled) {
@@ -613,6 +628,10 @@ Future<void> _run() async {
         if (groundedHoldAction != null) {
           groundedHoldAction = null;
           _log.info('Grounded hold released: leaving Grounded');
+        }
+
+        if (arbiter.state is Damping) {
+          (controlDog?.gains ?? appGains)?.advanceDampRamp();
         }
 
         final gated = motorHealth.gateAction(action, joint.position);
@@ -701,9 +720,6 @@ Future<void> _run() async {
   );
 
   // YUNZHUO 遥控器 → CMS 命令映射（仅在遥控器可用时创建）
-  RealControlDog? controlDog;
-  ProfileManager? profileManager;
-  UnifiedCmsServer? profileServer;
   if (controller != null &&
       !isReceiverObservation(controller, observeOnly: receiverObserveOnly)) {
     controlDog = RealControlDog(
@@ -768,6 +784,7 @@ Future<void> _run() async {
       },
     );
     profileManager = wiring.manager;
+    appGains = wiring.gains;
     _subs.add(wiring.subscription);
 
     // ──── 本地手柄热插检测（每 3 秒扫描，云卓优先）───────────
@@ -784,6 +801,7 @@ Future<void> _run() async {
             profileServer?.motorEnablePending == true,
         calibrationPending: profileServer?.calibrationPending == true,
         recoverySelected: _recoveryForCleanup?.runtime.selected == true,
+        externalSelected: _externalForCleanup?.runtime.selected == true,
         healthy:
             profileManager?.hasFault != true &&
             motorHealth.criticalJoints.isEmpty,
@@ -794,7 +812,8 @@ Future<void> _run() async {
         current: controller,
         candidates: [
           if (File(_cfg.yunzhuoPort).existsSync()) yunzhuoCandidate,
-          if (_hasJoystickNode(_cfg.xboxDevice)) xboxCandidate,
+          if (_cfg.xboxControllerEnabled && _hasJoystickNode(_cfg.xboxDevice))
+            xboxCandidate,
         ],
       );
       if (attached == null) return;
@@ -859,19 +878,24 @@ Future<void> _run() async {
       controlDog!.onMotorEnableChanged = (enabled) {
         updateMotorOutputEnabled(enabled);
       };
-      _profileReloadTimer ??= Timer.periodic(const Duration(seconds: 30), (_) {
-        pm.reload(_cfg.profileDir).catchError((Object e, StackTrace st) {
-          _log.warning('Profile hot-reload failed', e, st);
-        });
-      });
+      if (_cfg.profileHotReloadEnabled) {
+        _profileReloadTimer ??= Timer.periodic(
+          const Duration(seconds: 30),
+          (_) {
+            pm.reload(_cfg.profileDir).catchError((Object e, StackTrace st) {
+              _log.warning('Profile hot-reload failed', e, st);
+            });
+          },
+        );
+      }
       _log.info(
         'Controller hot-plug: ProfileManager ready: ${profiles.keys.join(", ")}',
       );
     });
   }
 
-  // ──── 4c. 策略热加载（每 30s 扫描 profileDir）────────────────
-  if (profileManager != null) {
+  // ──── 4c. 策略热加载（每 30s 扫描 profileDir，默认关闭）────────────────
+  if (_cfg.profileHotReloadEnabled && profileManager != null) {
     _profileReloadTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       profileManager!.reload(_cfg.profileDir).catchError((
         Object e,
@@ -894,7 +918,7 @@ Future<void> _run() async {
   Timer(const Duration(seconds: 4), () {
     _log.info(
       'MOTOR_REPORT_HZ '
-      '${joint.frequencyWatches.map((watch) => watch.value).toList()}',
+      '${[for (var i = 0; i < jointCount; i++) joint.feedbackFrequency(i)]}',
     );
   });
   final initialController = controller;
@@ -920,10 +944,9 @@ Future<void> _run() async {
   // ──── 6. gRPC 服务器 ───────────────────────────────────────
   final imuBroadcast = imu.stateStream.asBroadcastStream();
   final jointBroadcast = joint.reportStream.asBroadcastStream();
-  final serverStartTime = DateTime.now();
+  final telemetryClock = Stopwatch()..start();
 
-  msg.Duration elapsed() =>
-      msg.Duration.fromDart(DateTime.now().difference(serverStartTime));
+  msg.Duration elapsed() => msg.Duration.fromDart(telemetryClock.elapsed);
 
   final cmsService = UnifiedCmsServer(
     brain: brain,
@@ -932,32 +955,20 @@ Future<void> _run() async {
     grpcLeaseTimeout: _cfg.grpcLeaseTimeout,
     hardwareMotionPeerAddresses: _cfg.grpcAllowedIps,
     developmentPlaintext: _cfg.grpcDevelopmentPlaintext,
+    allowFactoryCalibration:
+        Platform.environment['THUNDER_FACTORY_CAL_ENABLED']?.toLowerCase() ==
+        'true',
     hardwareMotionPrincipals: _cfg.locomotionPrincipals,
     arbiter: arbiter,
     motor: joint,
     robotType: msg.RobotType.MINI,
     imuStreamFactory: () => imuBroadcast
         .expand((s) => s)
-        .map(
-          (s) => msg.Imu(
-            gyroscope: msg.Vector3(
-              x: s.gyroscope.x,
-              y: s.gyroscope.y,
-              z: s.gyroscope.z,
-            ),
-            quaternion: msg.Quaternion(
-              w: s.quaternion.w,
-              x: s.quaternion.x,
-              y: s.quaternion.y,
-              z: s.quaternion.z,
-            ),
-            timestamp: elapsed(),
-          ),
-        ),
+        .map((s) => hi91StateToProto(s, timestamp: elapsed())),
     jointStreamFactory: () => jointBroadcast.map(
       (r) => msg.Joint(
         singleJoint: msg.SingleJoint(
-          id: r.$1,
+          id: jointReportIdToMatrixIndex(r.$1),
           position: r.$2.position,
           velocity: r.$2.velocity,
           torque: r.$2.torque,
@@ -1008,7 +1019,9 @@ Future<void> _run() async {
             !profileManager!.hasFault &&
             controlDog?.motorEnablePending != true &&
             profileServer?.motorEnablePending != true &&
-            profileServer?.calibrationPending != true,
+            profileServer?.calibrationPending != true &&
+            !cmsService.hasActiveGrpcLease &&
+            _externalForCleanup?.runtime.selected != true,
         healthy: () =>
             !profileManager!.hasFault && motorHealth.criticalJoints.isEmpty,
         lower: defaultProfile.actionLowerLimits.values,
@@ -1025,9 +1038,62 @@ Future<void> _run() async {
     }
   }
   cmsService.recovery = recovery?.runtime;
+
+  HardwareExternal? externalHw;
+  if (Platform.environment['THUNDER_EXTERNAL_ENABLED']?.toLowerCase() !=
+      'false') {
+    externalHw = HardwareExternal.create(
+      joint: joint,
+      imu: imu,
+      arbiter: arbiter,
+      enabled: () => motorOutputEnabled,
+      setEnabled: updateMotorOutputEnabled,
+      canEnter: () =>
+          !motorOutputEnabled &&
+          profileManager?.hasFault != true &&
+          controlDog?.motorEnablePending != true &&
+          profileServer?.motorEnablePending != true &&
+          profileServer?.calibrationPending != true &&
+          !cmsService.hasActiveGrpcLease &&
+          recovery?.runtime.selected != true,
+      healthy: () =>
+          profileManager?.hasFault != true && motorHealth.criticalJoints.isEmpty,
+      lower: () => profiles[profileManager!.currentName]!.actionLowerLimits.values,
+      upper: () => profiles[profileManager!.currentName]!.actionUpperLimits.values,
+    );
+    _externalForCleanup = externalHw;
+    _log.info('RobotExternalControl service enabled');
+  } else {
+    _log.info(
+      'RobotExternalControl disabled by THUNDER_EXTERNAL_ENABLED=false',
+    );
+  }
+  cmsService.externalControl = externalHw?.runtime;
+  final proprioceptiveSampler = ProprioceptiveSampler.fromHardware(
+    imu: imu,
+    joint: joint,
+    clock: telemetryClock,
+    readControl: () => ControlTelemetrySnapshot(
+      cmsState: switch (arbiter.state) {
+        Zero() => 'zero',
+        Grounded() => 'grounded',
+        Standing() => 'standing',
+        Walking() => 'walking',
+        Damping() => 'damping',
+        Transitioning() => 'transitioning',
+      },
+      motorOutputEnabled: motorOutputEnabled,
+      controlOwner: arbiter.owner?.name ?? 'none',
+      criticalMotorFault: motorHealth.criticalJoints.isNotEmpty,
+      activeProfile: profileManager?.currentName ?? defaultProfile.name,
+    ),
+  );
   // ──── 7. 信号处理 + 时钟 ───────────────────────────────────
   Timer? clockTimer;
   grpc.Server? grpcServer;
+  grpc.Server? loopbackGrpcServer;
+  grpc.Server? localStatusServer;
+  SystemdWatchdog? systemdWatchdog;
   var shuttingDown = false;
   _registerShutdown(
     m: m,
@@ -1035,6 +1101,9 @@ Future<void> _run() async {
     arbiter: arbiter,
     cmsService: cmsService,
     getGrpcServer: () => grpcServer,
+    getLoopbackGrpcServer: () => loopbackGrpcServer,
+    getLocalStatusServer: () => localStatusServer,
+    getSystemdWatchdog: () => systemdWatchdog,
     onShutdown: () {
       shuttingDown = true;
       _controllerHotplugTimer?.cancel();
@@ -1044,6 +1113,7 @@ Future<void> _run() async {
     imu: imu,
     brain: brain,
     motorHealth: motorHealth,
+    proprioceptiveSampler: proprioceptiveSampler,
     armTeleopBridge: null,
     getClockTimer: () => clockTimer,
   );
@@ -1070,11 +1140,61 @@ Future<void> _run() async {
     return;
   }
 
+  // Dual-listener coexistence: in lan-dev mode, also bind 127.0.0.1:<port> (loopback h2c)
+  // on the same UnifiedCmsServer + ControlArbiter so local brainstem-dds-bridge (:5052 SDK)
+  // coexists seamlessly alongside LAN/hotspot App clients without losing mutual exclusion.
+  if (_cfg.grpcDevelopmentPlaintext) {
+    try {
+      loopbackGrpcServer = await _startLoopbackControlGrpc(
+        cmsService,
+        _cfg.grpcPort,
+      );
+      _loopbackGrpcServerForCleanup = loopbackGrpcServer;
+      if (shuttingDown) {
+        await loopbackGrpcServer.shutdown();
+        await grpcServer.shutdown();
+        return;
+      }
+    } catch (error, stackTrace) {
+      _log.warning(
+        'Co-bound loopback control gRPC failed on 127.0.0.1:${_cfg.grpcPort}; '
+        'primary LAN server remains active',
+        error,
+        stackTrace,
+      );
+    }
+  }
+
+  if (_cfg.localStatusEnabled) {
+    try {
+      localStatusServer = await _startLocalStatusGrpc(
+        LocalStatusService.fromCms(cmsService),
+        _cfg.localStatusPort,
+      );
+      _localStatusServerForCleanup = localStatusServer;
+      if (shuttingDown) {
+        await localStatusServer.shutdown();
+        await loopbackGrpcServer?.shutdown();
+        await grpcServer.shutdown();
+        return;
+      }
+    } catch (error, stackTrace) {
+      _log.warning(
+        'Local read-only status gRPC failed to bind 127.0.0.1:${_cfg.localStatusPort}; '
+        'primary control server remains active',
+        error,
+        stackTrace,
+      );
+    }
+  }
+
   _log.info('Control service ready; receiverObserveOnly=$receiverObserveOnly.');
 
   clockTimer = Timer.periodic(const Duration(milliseconds: 20), (_) {
     clock.add(null);
   });
+  systemdWatchdog = await SystemdWatchdog.start();
+  _systemdWatchdogForCleanup = systemdWatchdog;
   if (webController != null) {
     webRuntime = WebControlRuntime(
       brain: brain,
@@ -1101,6 +1221,7 @@ Future<void> _run() async {
     if (lowVoltageTriggered) return;
     try {
       final voltages = await joint.readVoltage();
+      proprioceptiveSampler.updateVoltages(voltages);
       final valid = voltages.where((v) => v > 0).toList();
       if (valid.isEmpty) return;
       final minV = valid.reduce((a, b) => a < b ? a : b);
@@ -1176,7 +1297,11 @@ Future<grpc.Server> _startGrpc(
   ThunderConfig config,
 ) async {
   final server = grpc.Server.create(
-    services: [cmsService, cmsService.recoveryService],
+    services: [
+      cmsService,
+      cmsService.recoveryService,
+      cmsService.externalService,
+    ],
     interceptors: config.grpcDevelopmentPlaintext
         ? [lanDevelopmentPeerInterceptor(config.grpcAllowedIps)]
         : const [],
@@ -1185,7 +1310,9 @@ Future<grpc.Server> _startGrpc(
   );
 
   final remoteMotionEnabled = config.grpcAllowedIps.isNotEmpty;
-  final bindAddress = config.grpcDevelopmentPlaintext
+  final bindAddress = config.grpcLoopbackOnly
+      ? InternetAddress.loopbackIPv4
+      : config.grpcDevelopmentPlaintext
       ? InternetAddress(config.grpcLanAddress)
       : remoteMotionEnabled
       ? InternetAddress.anyIPv4
@@ -1229,6 +1356,52 @@ Future<grpc.Server> _startGrpc(
   return server;
 }
 
+Future<grpc.Server> _startLoopbackControlGrpc(
+  UnifiedCmsServer cmsService,
+  int port,
+) async {
+  final server = grpc.Server.create(
+    services: [
+      cmsService,
+      cmsService.recoveryService,
+      cmsService.externalService,
+    ],
+    errorHandler: (error, trace) =>
+        _log.severe('Loopback control gRPC error', error, trace),
+  );
+  try {
+    await server.serve(address: InternetAddress.loopbackIPv4, port: port);
+  } catch (error, stackTrace) {
+    try {
+      await server.shutdown();
+    } catch (_) {}
+    Error.throwWithStackTrace(error, stackTrace);
+  }
+  _log.info('Loopback control gRPC listening on 127.0.0.1:$port (loopback h2c)');
+  return server;
+}
+
+Future<grpc.Server> _startLocalStatusGrpc(
+  LocalStatusService service,
+  int port,
+) async {
+  final server = grpc.Server.create(
+    services: [service],
+    errorHandler: (error, trace) =>
+        _log.warning('Local status gRPC error', error, trace),
+  );
+  try {
+    await server.serve(address: InternetAddress.loopbackIPv4, port: port);
+  } catch (error, stackTrace) {
+    try {
+      await server.shutdown();
+    } catch (_) {}
+    Error.throwWithStackTrace(error, stackTrace);
+  }
+  _log.info('Local read-only status gRPC listening on 127.0.0.1:$port');
+  return server;
+}
+
 /// 注册 SIGINT/SIGTERM 处理：安全坐下 → 禁用电机 → 释放资源。
 void _registerShutdown({
   required M m,
@@ -1236,12 +1409,16 @@ void _registerShutdown({
   required ControlArbiter arbiter,
   required UnifiedCmsServer cmsService,
   required grpc.Server? Function() getGrpcServer,
+  required grpc.Server? Function() getLoopbackGrpcServer,
+  required grpc.Server? Function() getLocalStatusServer,
+  required SystemdWatchdog? Function() getSystemdWatchdog,
   required void Function() onShutdown,
   required RealControlDog? Function() getControlDog,
   required Gamepad? Function() getController,
   required RealImu imu,
   required Brain brain,
   required MotorHealthManager motorHealth,
+  required ProprioceptiveSampler proprioceptiveSampler,
   required ArmTeleopBridge? armTeleopBridge,
   required Timer? Function() getClockTimer,
 }) {
@@ -1252,6 +1429,7 @@ void _registerShutdown({
     shuttingDown = true;
     onShutdown();
     _recoveryForCleanup?.runtime.interrupt('Process signal $signal');
+    _externalForCleanup?.runtime.interrupt('Process signal $signal');
     _log.info('Received $signal — starting graceful shutdown');
     // 全局关机总超时：防止任意步骤挂起导致进程永久卡死
     const hardDeadline = Duration(seconds: 15);
@@ -1270,7 +1448,7 @@ void _registerShutdown({
       _armBridgeForCleanup = null;
 
       final current = m.state;
-      if (current is Walking || current is Transitioning) {
+      if (current is Walking || current is Transitioning || current is Damping) {
         arbiter.fault('Process signal $signal');
         _log.info('Waiting for safe posture...');
         await m.stream
@@ -1297,6 +1475,10 @@ void _registerShutdown({
       await _recoveryForCleanup?.close().timeout(const Duration(seconds: 3));
     } catch (_) {}
     _recoveryForCleanup = null;
+    try {
+      await _externalForCleanup?.close().timeout(const Duration(seconds: 3));
+    } catch (_) {}
+    _externalForCleanup = null;
 
     await joint.disable();
     if (joint.lastDisableConfirmed) {
@@ -1309,7 +1491,18 @@ void _registerShutdown({
     }
 
     try {
+      await getSystemdWatchdog()?.stop().timeout(const Duration(seconds: 2));
+    } catch (_) {}
+    _systemdWatchdogForCleanup = null;
+
+    try {
       cmsService.dispose();
+      await getLocalStatusServer()?.shutdown().timeout(
+        const Duration(seconds: 3),
+      );
+      await getLoopbackGrpcServer()?.shutdown().timeout(
+        const Duration(seconds: 3),
+      );
       await getGrpcServer()?.shutdown().timeout(const Duration(seconds: 3));
       _log.info('gRPC server stopped.');
     } on TimeoutException {
@@ -1327,6 +1520,7 @@ void _registerShutdown({
     _profileReloadTimer?.cancel();
     _controllerHotplugTimer?.cancel();
     for (final disposable in [
+      proprioceptiveSampler,
       motorHealth,
       arbiter,
       getControlDog(),
@@ -1358,7 +1552,7 @@ String _fmt3(double a, double b, double c) =>
 String _fmt4(double a, double b, double c, double d) =>
     '[${a.toStringAsFixed(3)},${b.toStringAsFixed(3)},${c.toStringAsFixed(3)},${d.toStringAsFixed(3)}]';
 
-({ProfileManager manager, StreamSubscription<S> subscription})
+({ProfileManager manager, GainManager gains, StreamSubscription<S> subscription})
 configureAppProfiles({
   required Brain brain,
   required RealJoint joint,
@@ -1402,5 +1596,5 @@ configureAppProfiles({
       onFault('App profile state stream failed');
     },
   );
-  return (manager: manager, subscription: subscription);
+  return (manager: manager, gains: gains, subscription: subscription);
 }

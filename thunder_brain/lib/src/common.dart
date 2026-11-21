@@ -13,6 +13,7 @@ sealed class Command with _$Command {
   const factory Command.sitDown() = SitDownCommand;
   const factory Command.walk(Vector3 direction) = WalkCommand;
   const factory Command.gesture(String name) = GestureCommand;
+  const factory Command.damp() = DampCommand;
 
   @override
   String toString() => switch (this) {
@@ -21,6 +22,7 @@ sealed class Command with _$Command {
     SitDownCommand() => 'sit down',
     WalkCommand(:final direction) => 'walk ${direction.str}',
     GestureCommand(:final name) => 'gesture($name)',
+    DampCommand() => 'damp',
   };
 }
 

@@ -13,6 +13,7 @@ bool canAttachLocalController({
   required bool motorEnablePending,
   required bool calibrationPending,
   required bool recoverySelected,
+  bool externalSelected = false,
   required bool healthy,
 }) =>
     grounded &&
@@ -20,6 +21,7 @@ bool canAttachLocalController({
     !motorEnablePending &&
     !calibrationPending &&
     !recoverySelected &&
+    !externalSelected &&
     healthy;
 
 /// Keep an attached input; otherwise open the first available candidate.

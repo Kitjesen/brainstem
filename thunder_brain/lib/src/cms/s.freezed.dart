@@ -55,14 +55,15 @@ extension SPatterns on S {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( Zero value)?  zero,TResult Function( Grounded value)?  grounded,TResult Function( Standing value)?  standing,TResult Function( Walking value)?  walking,TResult Function( Transitioning value)?  transitioning,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( Zero value)?  zero,TResult Function( Grounded value)?  grounded,TResult Function( Standing value)?  standing,TResult Function( Walking value)?  walking,TResult Function( Damping value)?  damping,TResult Function( Transitioning value)?  transitioning,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case Zero() when zero != null:
 return zero(_that);case Grounded() when grounded != null:
 return grounded(_that);case Standing() when standing != null:
 return standing(_that);case Walking() when walking != null:
-return walking(_that);case Transitioning() when transitioning != null:
+return walking(_that);case Damping() when damping != null:
+return damping(_that);case Transitioning() when transitioning != null:
 return transitioning(_that);case _:
   return orElse();
 
@@ -81,14 +82,15 @@ return transitioning(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( Zero value)  zero,required TResult Function( Grounded value)  grounded,required TResult Function( Standing value)  standing,required TResult Function( Walking value)  walking,required TResult Function( Transitioning value)  transitioning,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( Zero value)  zero,required TResult Function( Grounded value)  grounded,required TResult Function( Standing value)  standing,required TResult Function( Walking value)  walking,required TResult Function( Damping value)  damping,required TResult Function( Transitioning value)  transitioning,}){
 final _that = this;
 switch (_that) {
 case Zero():
 return zero(_that);case Grounded():
 return grounded(_that);case Standing():
 return standing(_that);case Walking():
-return walking(_that);case Transitioning():
+return walking(_that);case Damping():
+return damping(_that);case Transitioning():
 return transitioning(_that);}
 }
 /// A variant of `map` that fallback to returning `null`.
@@ -103,14 +105,15 @@ return transitioning(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( Zero value)?  zero,TResult? Function( Grounded value)?  grounded,TResult? Function( Standing value)?  standing,TResult? Function( Walking value)?  walking,TResult? Function( Transitioning value)?  transitioning,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( Zero value)?  zero,TResult? Function( Grounded value)?  grounded,TResult? Function( Standing value)?  standing,TResult? Function( Walking value)?  walking,TResult? Function( Damping value)?  damping,TResult? Function( Transitioning value)?  transitioning,}){
 final _that = this;
 switch (_that) {
 case Zero() when zero != null:
 return zero(_that);case Grounded() when grounded != null:
 return grounded(_that);case Standing() when standing != null:
 return standing(_that);case Walking() when walking != null:
-return walking(_that);case Transitioning() when transitioning != null:
+return walking(_that);case Damping() when damping != null:
+return damping(_that);case Transitioning() when transitioning != null:
 return transitioning(_that);case _:
   return null;
 
@@ -128,13 +131,14 @@ return transitioning(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  zero,TResult Function( StreamSubscription<History> sub)?  grounded,TResult Function( StreamSubscription<History> sub)?  standing,TResult Function( StreamSubscription<History> sub)?  walking,TResult Function( Command target,  StreamSubscription<History> sub,  A? pending)?  transitioning,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  zero,TResult Function( StreamSubscription<History> sub)?  grounded,TResult Function( StreamSubscription<History> sub)?  standing,TResult Function( StreamSubscription<History> sub)?  walking,TResult Function( StreamSubscription<History> sub)?  damping,TResult Function( Command target,  StreamSubscription<History> sub,  A? pending)?  transitioning,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case Zero() when zero != null:
 return zero();case Grounded() when grounded != null:
 return grounded(_that.sub);case Standing() when standing != null:
 return standing(_that.sub);case Walking() when walking != null:
-return walking(_that.sub);case Transitioning() when transitioning != null:
+return walking(_that.sub);case Damping() when damping != null:
+return damping(_that.sub);case Transitioning() when transitioning != null:
 return transitioning(_that.target,_that.sub,_that.pending);case _:
   return orElse();
 
@@ -153,13 +157,14 @@ return transitioning(_that.target,_that.sub,_that.pending);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  zero,required TResult Function( StreamSubscription<History> sub)  grounded,required TResult Function( StreamSubscription<History> sub)  standing,required TResult Function( StreamSubscription<History> sub)  walking,required TResult Function( Command target,  StreamSubscription<History> sub,  A? pending)  transitioning,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  zero,required TResult Function( StreamSubscription<History> sub)  grounded,required TResult Function( StreamSubscription<History> sub)  standing,required TResult Function( StreamSubscription<History> sub)  walking,required TResult Function( StreamSubscription<History> sub)  damping,required TResult Function( Command target,  StreamSubscription<History> sub,  A? pending)  transitioning,}) {final _that = this;
 switch (_that) {
 case Zero():
 return zero();case Grounded():
 return grounded(_that.sub);case Standing():
 return standing(_that.sub);case Walking():
-return walking(_that.sub);case Transitioning():
+return walking(_that.sub);case Damping():
+return damping(_that.sub);case Transitioning():
 return transitioning(_that.target,_that.sub,_that.pending);}
 }
 /// A variant of `when` that fallback to returning `null`
@@ -174,13 +179,14 @@ return transitioning(_that.target,_that.sub,_that.pending);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  zero,TResult? Function( StreamSubscription<History> sub)?  grounded,TResult? Function( StreamSubscription<History> sub)?  standing,TResult? Function( StreamSubscription<History> sub)?  walking,TResult? Function( Command target,  StreamSubscription<History> sub,  A? pending)?  transitioning,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  zero,TResult? Function( StreamSubscription<History> sub)?  grounded,TResult? Function( StreamSubscription<History> sub)?  standing,TResult? Function( StreamSubscription<History> sub)?  walking,TResult? Function( StreamSubscription<History> sub)?  damping,TResult? Function( Command target,  StreamSubscription<History> sub,  A? pending)?  transitioning,}) {final _that = this;
 switch (_that) {
 case Zero() when zero != null:
 return zero();case Grounded() when grounded != null:
 return grounded(_that.sub);case Standing() when standing != null:
 return standing(_that.sub);case Walking() when walking != null:
-return walking(_that.sub);case Transitioning() when transitioning != null:
+return walking(_that.sub);case Damping() when damping != null:
+return damping(_that.sub);case Transitioning() when transitioning != null:
 return transitioning(_that.target,_that.sub,_that.pending);case _:
   return null;
 
@@ -407,10 +413,76 @@ class _$WalkingCopyWithImpl<$Res>
   final Walking _self;
   final $Res Function(Walking) _then;
 
+  /// Create a copy of S
+  /// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? sub = null,}) {
+  return _then(Walking(
+null == sub ? _self.sub : sub // ignore: cast_nullable_to_non_nullable
+as StreamSubscription<History>,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class Damping implements S {
+  const Damping(this.sub);
+
+
+ final StreamSubscription<History> sub;
+
+/// Create a copy of S
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$DampingCopyWith<Damping> get copyWith => _$DampingCopyWithImpl<Damping>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is Damping&&(identical(other.sub, sub) || other.sub == sub));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,sub);
+
+@override
+String toString() {
+  return 'S.damping(sub: $sub)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $DampingCopyWith<$Res> implements $SCopyWith<$Res> {
+  factory $DampingCopyWith(Damping value, $Res Function(Damping) _then) = _$DampingCopyWithImpl;
+@useResult
+$Res call({
+ StreamSubscription<History> sub
+});
+
+
+
+
+}
+/// @nodoc
+class _$DampingCopyWithImpl<$Res>
+    implements $DampingCopyWith<$Res> {
+  _$DampingCopyWithImpl(this._self, this._then);
+
+  final Damping _self;
+  final $Res Function(Damping) _then;
+
 /// Create a copy of S
 /// with the given fields replaced by the non-null parameter values.
 @pragma('vm:prefer-inline') $Res call({Object? sub = null,}) {
-  return _then(Walking(
+  return _then(Damping(
 null == sub ? _self.sub : sub // ignore: cast_nullable_to_non_nullable
 as StreamSubscription<History>,
   ));
