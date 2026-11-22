@@ -244,7 +244,9 @@ class WebControlRuntime {
         ? 'Motor enable state is inconsistent'
         : busy
         ? 'Control operation in progress'
-        : arbiter.state is Zero || arbiter.state is Transitioning
+        : arbiter.state is Zero ||
+            arbiter.state is Transitioning ||
+            arbiter.state is Damping
         ? 'CMS is not ready for enable'
         : null;
     var command = <double>[0, 0, 0];

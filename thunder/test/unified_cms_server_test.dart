@@ -1776,5 +1776,210 @@ void main() {
         await stateCtrl.close();
       },
     );
+
+    test(
+      'getCmsState maps Damping state to CMS_STATE_KIND_DAMPING',
+      () async {
+        final historyCtrl = StreamController<History>();
+        final sub = historyCtrl.stream.listen((_) {});
+        when(() => m.state).thenReturn(Damping(sub));
+
+        final server = _simServer(brain, m);
+        final state = await server.getCmsState(call, proto.Empty());
+
+        expect(state.kind, proto.CmsStateKind.CMS_STATE_KIND_DAMPING);
+
+        await sub.cancel();
+        await historyCtrl.close();
+      },
+    );
+  });
+
+  group('damp RPC', () {
+    test(
+      'hardware damp revokes gRPC lease without walk-zero and dispatches A.damp',
+      () async {
+        final historyCtrl = StreamController<History>();
+        final sub = historyCtrl.stream.listen((_) {});
+        when(() => m.state).thenReturn(Walking(sub));
+        when(() => m.stream).thenAnswer((_) => const Stream<S>.empty());
+        final arbiter = ControlArbiter(m, timeout: Duration.zero);
+        addTearDown(arbiter.dispose);
+
+        final server = UnifiedCmsServer(
+          brain: brain,
+          m: m,
+          mode: CmsMode.hardware,
+          arbiter: arbiter,
+        )..motorOutputEnabledProvider = () => true;
+        addTearDown(server.dispose);
+
+        final lease = await server.acquireControl(
+          call,
+          proto.AcquireControlRequest(clientId: 'local-grpc@bsrl1'),
+        );
+        expect(lease.accepted, isTrue);
+
+        await server.damp(call, proto.Empty());
+
+        final captured = verify(() => m.add(captureAny())).captured;
+        expect(captured, [const A.damp()]);
+        expect(arbiter.owner, isNull);
+        final status = await server.getControlStatus(call, proto.Empty());
+        expect(status.grpcLeaseActive, isFalse);
+
+        await sub.cancel();
+        await historyCtrl.close();
+      },
+    );
+
+    test(
+      'hardware damp rejects with aborted when YUNZHUO owns ControlArbiter',
+      () async {
+        final historyCtrl = StreamController<History>();
+        final sub = historyCtrl.stream.listen((_) {});
+        when(() => m.state).thenReturn(Walking(sub));
+        when(() => m.stream).thenAnswer((_) => const Stream<S>.empty());
+        final arbiter = ControlArbiter(m, timeout: Duration.zero);
+        addTearDown(arbiter.dispose);
+        expect(arbiter.tryAcquire(ControlSource.yunzhuo), isTrue);
+
+        final server = UnifiedCmsServer(
+          brain: brain,
+          m: m,
+          mode: CmsMode.hardware,
+          arbiter: arbiter,
+        )..motorOutputEnabledProvider = () => true;
+        addTearDown(server.dispose);
+
+        await expectLater(
+          server.damp(call, proto.Empty()),
+          throwsA(
+            isA<GrpcError>().having(
+              (e) => e.code,
+              'code',
+              StatusCode.aborted,
+            ),
+          ),
+        );
+        verifyNever(() => m.add(any()));
+
+        await sub.cancel();
+        await historyCtrl.close();
+      },
+    );
+
+    test('standUp and sitDown reject Damping state with failedPrecondition', () async {
+      final historyCtrl = StreamController<History>();
+      final sub = historyCtrl.stream.listen((_) {});
+      when(() => m.state).thenReturn(Damping(sub));
+      final server = _simServer(brain, m);
+
+      for (final future in [
+        server.standUp(call, proto.Empty()),
+        server.sitDown(call, proto.Empty()),
+      ]) {
+        await expectLater(
+          future,
+          throwsA(
+            isA<GrpcError>().having(
+              (e) => e.code,
+              'code',
+              StatusCode.failedPrecondition,
+            ),
+          ),
+        );
+      }
+
+      await sub.cancel();
+      await historyCtrl.close();
+    });
+
+    test(
+      'YUNZHUO preemption clears stale gRPC walk velocity so subsequent sitDown succeeds',
+      () async {
+        final historyCtrl = StreamController<History>();
+        final sub = historyCtrl.stream.listen((_) {});
+        when(() => m.state).thenReturn(Standing(sub));
+        when(() => m.stream).thenAnswer((_) => const Stream<S>.empty());
+        final arbiter = ControlArbiter(m, timeout: Duration.zero);
+        addTearDown(arbiter.dispose);
+
+        final server = UnifiedCmsServer(
+          brain: brain,
+          m: m,
+          mode: CmsMode.hardware,
+          arbiter: arbiter,
+        )..motorOutputEnabledProvider = () => true;
+        addTearDown(server.dispose);
+
+        final lease = await server.acquireControl(
+          call,
+          proto.AcquireControlRequest(clientId: 'local-grpc@bsrl1'),
+        );
+        final zero = await _acknowledgeInitialZero(server, call, lease.token);
+        expect(zero.accepted, isTrue);
+        await Future<void>.delayed(_checkedWalkSpacing);
+        final walk = await server.walkChecked(
+          call,
+          _checkedWalk(token: lease.token, sequence: 2, x: 0.3),
+        );
+        expect(walk.accepted, isTrue);
+
+        expect(
+          arbiter.command(const A.sitDown(), ControlSource.yunzhuo),
+          isTrue,
+        );
+        await Future<void>.delayed(Duration.zero);
+        arbiter.release(ControlSource.yunzhuo);
+
+        await expectLater(server.sitDown(call, proto.Empty()), completes);
+
+        await sub.cancel();
+        await historyCtrl.close();
+      },
+    );
+
+    test(
+      'hardware setZero rejects requests without THUNDER_FACTORY_CAL_ENABLED and accepts local calibration CLI when enabled',
+      () async {
+        final historyCtrl = StreamController<History>();
+        final sub = historyCtrl.stream.listen((_) {});
+        when(() => m.state).thenReturn(Grounded(sub));
+        final joint = _MockRealJoint();
+        when(() => joint.setZero()).thenAnswer((_) async => true);
+
+        final blocked = UnifiedCmsServer(
+          brain: brain,
+          m: m,
+          mode: CmsMode.hardware,
+        )..joint = joint;
+        addTearDown(blocked.dispose);
+        await expectLater(
+          blocked.setZero(call, proto.Empty()),
+          throwsA(
+            isA<GrpcError>().having(
+              (e) => e.code,
+              'code',
+              StatusCode.permissionDenied,
+            ),
+          ),
+        );
+        verifyNever(() => joint.setZero());
+
+        final enabled = UnifiedCmsServer(
+          brain: brain,
+          m: m,
+          mode: CmsMode.hardware,
+          allowFactoryCalibration: true,
+        )..joint = joint;
+        addTearDown(enabled.dispose);
+        await expectLater(enabled.setZero(call, proto.Empty()), completes);
+        verify(() => joint.setZero()).called(1);
+
+        await sub.cancel();
+        await historyCtrl.close();
+      },
+    );
   });
 }

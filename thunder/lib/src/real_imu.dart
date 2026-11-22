@@ -9,6 +9,7 @@ import 'package:frequency_watch/frequency_watch.dart';
 import 'package:thunder_brain/thunder_brain.dart';
 
 final _log = Logger('thunder.real_imu');
+const double _standardGravityMps2 = 9.80665;
 
 class RealImu implements ImuService {
   final String portName;
@@ -18,6 +19,8 @@ class RealImu implements ImuService {
   var gyroscope = Vector3.zero();
   @override
   var projectedGravity = Vector3(0, 0, -1);
+  var quaternion = Quaternion.identity();
+  var linearAcceleration = Vector3.zero();
   @override
   Vector3 get initialGyroscope => .zero();
   @override
@@ -26,6 +29,7 @@ class RealImu implements ImuService {
   // 复用缓冲，避免每帧分配 Vector3 对象
   final _gyroBuffer = Vector3.zero();
   final _gravBuffer = Vector3(0, 0, -1);
+  final _accelBuffer = Vector3.zero();
 
   final hz = RealFrequency();
 
@@ -69,6 +73,13 @@ class RealImu implements ImuService {
         _gravBuffer.setValues(0, 0, -1);
         imuData.quaternion.rotate(_gravBuffer);
         projectedGravity = _gravBuffer.clone();
+        quaternion = imuData.quaternion.clone();
+        _accelBuffer.setValues(
+          imuData.acceleration.x * _standardGravityMps2,
+          imuData.acceleration.y * _standardGravityMps2,
+          imuData.acceleration.z * _standardGravityMps2,
+        );
+        linearAcceleration = _accelBuffer.clone();
       },
       onError: (Object error, StackTrace st) {
         _log.severe('IMU port stream error', error, st);

@@ -190,4 +190,106 @@ void main() {
       expect(identical(gm.kd, _kdStandUp), isTrue);
     });
   });
+
+  group('applyState', () {
+    test('Walking uses inferKp and scaled inferKd', () {
+      final events = <(JointsMatrix, JointsMatrix)>[];
+      final gm = _make(onChanged: (kp, kd) => events.add((kp, kd)));
+      final sub = const Stream<History>.empty().listen((_) {});
+      addTearDown(sub.cancel);
+
+      gm.applyState(Walking(sub));
+
+      expect(identical(gm.kp, _kpInfer), isTrue);
+      expect(gm.kd.values, _kdInfer.values);
+      expect(events, hasLength(1));
+    });
+
+    test('Transitioning StandUp and Gesture use standUp gains', () {
+      final events = <(JointsMatrix, JointsMatrix)>[];
+      final gm = _make(onChanged: (kp, kd) => events.add((kp, kd)));
+      final sub = const Stream<History>.empty().listen((_) {});
+      addTearDown(sub.cancel);
+
+      gm.applyState(Transitioning(const Command.standUp(), sub, null));
+      expect(identical(gm.kp, _kpStandUp), isTrue);
+      expect(identical(gm.kd, _kdStandUp), isTrue);
+
+      gm.applyState(Transitioning(const Command.gesture('bow'), sub, null));
+      expect(identical(gm.kp, _kpStandUp), isTrue);
+      expect(identical(gm.kd, _kdStandUp), isTrue);
+      expect(events, hasLength(2));
+    });
+
+    test('Transitioning SitDown uses sitDown gains', () {
+      final gm = _make();
+      final sub = const Stream<History>.empty().listen((_) {});
+      addTearDown(sub.cancel);
+
+      gm.applyState(Transitioning(const Command.sitDown(), sub, null));
+      expect(identical(gm.kp, _kpSitDown), isTrue);
+      expect(identical(gm.kd, _kdSitDown), isTrue);
+    });
+
+    test('Standing/Grounded/Zero leave gains unchanged without callback', () {
+      var callCount = 0;
+      final gm = _make(onChanged: (_, _) => callCount++);
+      final sub = const Stream<History>.empty().listen((_) {});
+      addTearDown(sub.cancel);
+
+      gm.applyState(const Zero());
+      gm.applyState(Grounded(sub));
+      gm.applyState(Standing(sub));
+
+      expect(callCount, 0);
+      expect(identical(gm.kp, _kpInfer), isTrue);
+    });
+
+    test('buildDampKd clamps legs to >= minLegKd and sets wheels', () {
+      final ref = JointsMatrix.fromList([
+        1.5, double.nan, 4.5,
+        0.0, double.infinity, 3.0,
+        2.9, 5.0, -1.0,
+        3.0, 1.0, 6.0,
+        0.5, 0.5, 0.5, 0.5,
+      ]);
+      final dampKd = buildDampKd(ref);
+      expect(dampKd.values.sublist(0, 12), [
+        3.0, 3.0, 4.5,
+        3.0, 3.0, 3.0,
+        3.0, 5.0, 3.0,
+        3.0, 3.0, 6.0,
+      ]);
+      expect(dampKd.values.sublist(12, 16), [3.0, 3.0, 3.0, 3.0]);
+      expect(dampKd.hasNonFinite, isFalse);
+    });
+
+    test('Damping ramps kp to 0 and kd to buildDampKd over 5 steps', () {
+      final events = <(JointsMatrix, JointsMatrix)>[];
+      final gm = _make(onChanged: (kp, kd) => events.add((kp, kd)));
+      final sub = const Stream<History>.empty().listen((_) {});
+      addTearDown(sub.cancel);
+
+      gm.applyCommand(const A.damp());
+      gm.applyState(Damping(sub)); // duplicate entry must not reset step 1
+      expect(events, hasLength(1));
+      expect(gm.kp.values.first, closeTo(8.0, 1e-9)); // 10 -> 0 @ 20%
+      expect(gm.kd.values.first, closeTo(1.4, 1e-9)); // 1 -> 3 @ 20%
+      expect(gm.kd.values[12], closeTo(1.4, 1e-9));
+
+      for (var step = 0; step < 4; step++) {
+        gm.advanceDampRamp();
+      }
+      expect(events, hasLength(5));
+      expect(gm.kp.values, List.filled(16, 0.0));
+      expect(gm.kd.values, List.filled(16, 3.0));
+      expect(gm.kp.hasNonFinite, isFalse);
+      expect(gm.kd.hasNonFinite, isFalse);
+
+      // Extra ticks stay clamped at full damp target
+      gm.advanceDampRamp();
+      expect(gm.kp.values, List.filled(16, 0.0));
+      expect(gm.kd.values, List.filled(16, 3.0));
+    });
+  });
 }

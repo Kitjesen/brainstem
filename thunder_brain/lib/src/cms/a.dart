@@ -15,6 +15,7 @@ sealed class A with _$A {
   /// 主动回到站立（Walking 摇杆归零超时后使用）。
   const factory A.idle() = CmdIdle;
   const factory A.gesture(String name) = CmdGesture;
+  const factory A.damp() = CmdDamp;
   const factory A.fault(String reason) = Fault;
   const factory A.done() = Done;
 }

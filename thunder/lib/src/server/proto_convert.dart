@@ -1,7 +1,14 @@
-import 'package:thunder_brain/thunder_brain.dart';
+import 'dart:math' as math;
+
 import 'package:brainstem_api/brainstem_api.dart' as proto;
+import 'package:robo_device_proto/robo_device_proto.dart' show Hi91State;
 import 'package:skinny_dog_algebra/skinny_dog_algebra.dart';
+import 'package:thunder_brain/thunder_brain.dart';
 import 'package:vector_math/vector_math.dart' as vm;
+
+/// Standard gravity ($m/s^2$) used to convert Hi91 accelerometer readings ($g$).
+const double standardGravityMps2 = 9.80665;
+const double _degToRad = math.pi / 180.0;
 
 // ─── 基础类型转换 ────────────────────────────────────────────
 
@@ -54,10 +61,32 @@ extension CommandX on Command {
           proto.Command(walk: direction.toProto()),
         // Gesture 暂无对应 proto 字段，映射为 idle + 注释标记
         GestureCommand() => proto.Command(idle: proto.Empty()),
+        DampCommand() => proto.Command(damp: proto.Empty()),
       };
 }
 
 // ─── 传感器快照转换 ──────────────────────────────────────────
+
+/// Converts a hardware [Hi91State] sample (gyro in deg/s, acceleration in g)
+/// to [proto.Imu] (gyro in rad/s, linearAcceleration in m/s²).
+proto.Imu hi91StateToProto(
+  Hi91State state, {
+  proto.Duration? timestamp,
+}) =>
+    proto.Imu(
+      gyroscope: proto.Vector3(
+        x: state.gyroscope.x * _degToRad,
+        y: state.gyroscope.y * _degToRad,
+        z: state.gyroscope.z * _degToRad,
+      ),
+      quaternion: state.quaternion.toProto(),
+      timestamp: timestamp,
+      linearAcceleration: proto.Vector3(
+        x: state.acceleration.x * standardGravityMps2,
+        y: state.acceleration.y * standardGravityMps2,
+        z: state.acceleration.z * standardGravityMps2,
+      ),
+    );
 
 /// 从 [ImuService] 当前读数构造 [proto.Imu]。
 /// [quaternion] 来自 [SimStateInjector.quaternion]（不在 ImuService 接口中）。
@@ -71,6 +100,25 @@ proto.Imu imuSnapshot(
       quaternion: quaternion.toProto(),
       timestamp: timestamp,
     );
+
+/// Converts a raw CAN report slot (`leg * 4 + (canId - 1)`, 0..15)
+/// into the canonical `JointsMatrix` flat index (0..11 legs, 12..15 wheels).
+int jointReportIdToMatrixIndex(int reportId) {
+  RangeError.checkValueInInterval(reportId, 0, 15, 'reportId');
+  final legId = reportId ~/ 4;
+  final canOffset = reportId % 4;
+  return canOffset < 3 ? legId * 3 + canOffset : 12 + legId;
+}
+
+/// Converts a canonical `JointsMatrix` flat index (0..15) back to the
+/// raw CAN report slot (`leg * 4 + (canId - 1)`, 0..15).
+int matrixIndexToJointReportId(int matrixIndex) {
+  RangeError.checkValueInInterval(matrixIndex, 0, 15, 'matrixIndex');
+  if (matrixIndex < 12) {
+    return (matrixIndex ~/ 3) * 4 + (matrixIndex % 3);
+  }
+  return (matrixIndex - 12) * 4 + 3;
+}
 
 /// 从 [JointService] 当前读数构造全量 [proto.Joint]。
 /// 仿真模式力矩始终为零（JointService 接口不含 torque）。

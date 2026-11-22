@@ -77,10 +77,23 @@ RSStateReport get _defaultReport => .new(
   errors: .new(0),
 );
 
+typedef ExternalJointTarget = ({
+  double q,
+  double dq,
+  double kp,
+  double kd,
+  double tau,
+});
+
 class RealJoint implements JointService, MotorService {
+  static const double externalPositionMax = 12.57;
+
+  final bool? _allowMotorCommandsOverride;
+
   bool get _motorCommandsAllowed =>
+      _allowMotorCommandsOverride ??
       Platform.environment['THUNDER_ALLOW_MOTOR_ENABLE']?.toLowerCase() ==
-      'true';
+          'true';
 
   bool _blockedActionLogged = false;
   final List<PcanController<RSEvent, RSState>> pcans;
@@ -173,9 +186,14 @@ class RealJoint implements JointService, MotorService {
     required PcanChannel fl,
     required PcanChannel rr,
     required PcanChannel rl,
-  }) : this.withControllers([.new(fr), .new(fl), .new(rr), .new(rl)]);
+    bool? allowMotorCommands,
+  }) : this.withControllers(
+         [.new(fr), .new(fl), .new(rr), .new(rl)],
+         allowMotorCommands: allowMotorCommands,
+       );
 
-  RealJoint.withControllers(this.pcans) {
+  RealJoint.withControllers(this.pcans, {bool? allowMotorCommands})
+    : _allowMotorCommandsOverride = allowMotorCommands {
     subscriptions = [
       _listenLeg(0),
       _listenLeg(1),
@@ -437,6 +455,122 @@ class RealJoint implements JointService, MotorService {
     rl.add(.control(2, position: a.rlThigh, kp: kp.rlThigh, kd: kd.rlThigh));
     rl.add(.control(3, position: a.rlCalf, kp: kp.rlCalf, kd: kd.rlCalf));
     rl.add(.control(4, velocity: a.rlFoot, kd: kd.rlFoot));
+  }
+
+  /// SafetyGate validation for Layer-2 External policy joint targets.
+  void validateExternalTargets(
+    List<ExternalJointTarget> targets, {
+    List<double>? lower,
+    List<double>? upper,
+  }) {
+    if (targets.length != 16) {
+      throw ArgumentError.value(
+        targets.length,
+        'targets',
+        'External frame requires 16 joints',
+      );
+    }
+    final checkProfileBounds =
+        lower != null &&
+        upper != null &&
+        lower.length >= 12 &&
+        upper.length >= 12;
+    for (var i = 0; i < 16; i++) {
+      final t = targets[i];
+      if (!t.q.isFinite ||
+          !t.dq.isFinite ||
+          !t.kp.isFinite ||
+          !t.kd.isFinite ||
+          !t.tau.isFinite ||
+          t.kp < 0 ||
+          t.kd < 0) {
+        throw ArgumentError(
+          'Joint $i external target must be finite with nonnegative kp/kd',
+        );
+      }
+      final (_, canId) = _flatIndexToLegCan(i);
+      final limits = rsMotorLimitsForCanId(canId);
+      if (t.q.abs() > externalPositionMax) {
+        throw ArgumentError(
+          'Joint $i position ${t.q} exceeds MIT limit ±$externalPositionMax rad',
+        );
+      }
+      if (t.dq.abs() > limits.velocityMax) {
+        throw ArgumentError(
+          'Joint $i velocity ${t.dq} exceeds limit ±${limits.velocityMax} rad/s',
+        );
+      }
+      if (t.tau.abs() > limits.torqueMax) {
+        throw ArgumentError(
+          'Joint $i torque ${t.tau} exceeds limit ±${limits.torqueMax} N·m',
+        );
+      }
+      if (t.kp > limits.kpMax) {
+        throw ArgumentError(
+          'Joint $i kp ${t.kp} exceeds limit ${limits.kpMax}',
+        );
+      }
+      if (t.kd > limits.kdMax) {
+        throw ArgumentError(
+          'Joint $i kd ${t.kd} exceeds limit ${limits.kdMax}',
+        );
+      }
+      if (i < 12 && t.kp > 0 && checkProfileBounds) {
+        if (t.q < lower[i] || t.q > upper[i]) {
+          throw ArgumentError(
+            'Joint $i position ${t.q} outside profile limits '
+            '[${lower[i]}, ${upper[i]}]',
+          );
+        }
+      }
+    }
+  }
+
+  /// JointCommandMux 5-term MIT output for Layer-2 External policy targets.
+  void sendExternalTargets(List<ExternalJointTarget> targets) {
+    if (_disableRequested || _disposed) return;
+    if (!_motorCommandsAllowed) {
+      if (!_blockedActionLogged) {
+        _blockedActionLogged = true;
+        _log.warning(
+          'External motor frames blocked: THUNDER_ALLOW_MOTOR_ENABLE is not true',
+        );
+      }
+      return;
+    }
+    if (targets.length != 16) {
+      _log.severe(
+        'sendExternalTargets rejected: expected 16 joints, got ${targets.length}',
+      );
+      return;
+    }
+    for (var i = 0; i < 16; i++) {
+      final t = targets[i];
+      if (!t.q.isFinite ||
+          !t.dq.isFinite ||
+          !t.kp.isFinite ||
+          !t.kd.isFinite ||
+          !t.tau.isFinite ||
+          t.kp < 0 ||
+          t.kd < 0) {
+        _log.severe('sendExternalTargets rejected: invalid values at joint $i');
+        return;
+      }
+    }
+    for (var i = 0; i < 16; i++) {
+      final (legId, canId) = _flatIndexToLegCan(i);
+      final t = targets[i];
+      pcans[legId].add(
+        RSEvent.control(
+          canId,
+          torque: t.tau,
+          position: t.q,
+          velocity: t.dq,
+          kp: t.kp,
+          kd: t.kd,
+        ),
+      );
+    }
   }
 
   // ─── Flat-index helpers ────────────────────────────────────────────────────

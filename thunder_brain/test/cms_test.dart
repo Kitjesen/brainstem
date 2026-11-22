@@ -12,6 +12,7 @@ class MockBrain extends Mock implements Brain {
   final mockIdle = MockIdle();
   final mockStandUp = MockStandUp();
   final mockSitDown = MockSitDown();
+  final mockDamp = MockDamp();
   final mockWalk = MockWalk();
   final mockMemory = MockMemory();
 }
@@ -21,6 +22,8 @@ class MockIdle extends Mock implements Idle {}
 class MockStandUp extends Mock implements StandUp {}
 
 class MockSitDown extends Mock implements SitDown {}
+
+class MockDamp extends Mock implements Damp {}
 
 class MockWalk extends Mock implements Walk {}
 
@@ -412,17 +415,17 @@ void main() {
   // ── Walk 流意外关闭 ────────────────────────────────────────
 
   () {
-    final standUpSequence = <JointsMatrix>[
-      .fromList(.filled(16, 1.0)),
-    ].map(fakeStandUp).toList();
+    final dampSequence = <JointsMatrix>[
+      .fromList(.filled(16, 0.5)),
+    ].map(fakeDamp).toList();
 
     blocTest(
-      'walk stream closes unexpectedly → fault → standUp → standing',
+      'walk stream closes unexpectedly → fault → damping → grounded',
       build: () {
         final m = TestM();
         final mockBrain = m.mockBrain;
         when(() => mockBrain.walk).thenReturn(mockBrain.mockWalk);
-        when(() => mockBrain.standUp).thenReturn(mockBrain.mockStandUp);
+        when(() => mockBrain.damp).thenReturn(mockBrain.mockDamp);
         when(() => mockBrain.idle).thenReturn(mockBrain.mockIdle);
         when(() => mockBrain.memory).thenReturn(mockBrain.mockMemory);
         // Walk stream closes immediately (simulates clock interruption)
@@ -430,8 +433,8 @@ void main() {
           () => mockBrain.mockWalk.doing(any()),
         ).thenAnswer((_) => Stream.empty());
         when(
-          () => mockBrain.mockStandUp.doing,
-        ).thenAnswer((_) => Stream.fromIterable(standUpSequence));
+          () => mockBrain.mockDamp.doing,
+        ).thenAnswer((_) => Stream.fromIterable(dampSequence));
         when(() => mockBrain.mockIdle.doing).thenAnswer((_) => Stream.empty());
         return m;
       },
@@ -445,9 +448,110 @@ void main() {
       },
       expect: () => [
         predicate((S s) => s is Walking),
-        predicate((S s) => s is Transitioning && s.target is StandUpCommand),
-        predicate((S s) => s is Standing),
+        predicate((S s) => s is Damping),
+        predicate((S s) => s is Grounded),
       ],
+      verify: (m) => expect(m.groundedPose, GesturePose.lying),
+    );
+  }();
+
+  // ── Damping 软急停路径 ───────────────────────────────────
+
+  () {
+    final dampSequence = <JointsMatrix>[
+      .fromList(.filled(16, 0.4)),
+    ].map(fakeDamp).toList();
+
+    for (final caseEntry in [
+      (
+        label: 'standing',
+        seed: () => Standing(Stream<History>.empty().listen((_) {})),
+      ),
+      (
+        label: 'walking',
+        seed: () => Walking(Stream<History>.empty().listen((_) {})),
+      ),
+      (
+        label: 'transitioning standUp',
+        seed: () => Transitioning(
+          const Command.standUp(),
+          Stream<History>.empty().listen((_) {}),
+          null,
+        ),
+      ),
+    ]) {
+      blocTest<TestM, S>(
+        '${caseEntry.label} + damp → Damping → Grounded (lying)',
+        build: () {
+          final m = TestM();
+          final mockBrain = m.mockBrain;
+          when(() => mockBrain.damp).thenReturn(mockBrain.mockDamp);
+          when(() => mockBrain.idle).thenReturn(mockBrain.mockIdle);
+          when(() => mockBrain.memory).thenReturn(mockBrain.mockMemory);
+          when(
+            () => mockBrain.mockDamp.doing,
+          ).thenAnswer((_) => Stream.fromIterable(dampSequence));
+          when(() => mockBrain.mockIdle.doing).thenAnswer((_) => Stream.empty());
+          return m;
+        },
+        seed: caseEntry.seed,
+        act: (m) => m.add(const A.damp()),
+        expect: () => [
+          predicate((S s) => s is Damping),
+          predicate((S s) => s is Grounded),
+        ],
+        verify: (m) => expect(m.groundedPose, GesturePose.lying),
+      );
+    }
+
+    blocTest<TestM, S>(
+      'damping ignores external faults and motion commands until Done',
+      build: () {
+        final m = TestM();
+        when(() => m.mockBrain.damp).thenReturn(m.mockBrain.mockDamp);
+        when(() => m.mockBrain.idle).thenReturn(m.mockBrain.mockIdle);
+        when(() => m.mockBrain.memory).thenReturn(m.mockBrain.mockMemory);
+        when(() => m.mockBrain.mockIdle.doing).thenAnswer((_) => Stream.empty());
+        return m;
+      },
+      seed: () => Damping(Stream<History>.empty().listen((_) {})),
+      act: (m) async {
+        m.add(A.fault('external sensor fault'));
+        m.add(A.walk(Vector3(1, 0, 0)));
+        m.add(const A.standUp());
+        m.add(const A.sitDown());
+        m.add(const A.idle());
+        await Future<void>.delayed(Duration.zero);
+        expect(m.state, isA<Damping>());
+        m.add(const A.done());
+      },
+      expect: () => [predicate((S s) => s is Grounded)],
+    );
+
+    blocTest<TestM, S>(
+      'damping stream error forces Grounded',
+      build: () {
+        final m = TestM();
+        final mockBrain = m.mockBrain;
+        when(() => mockBrain.damp).thenReturn(mockBrain.mockDamp);
+        when(() => mockBrain.idle).thenReturn(mockBrain.mockIdle);
+        when(() => mockBrain.memory).thenReturn(mockBrain.mockMemory);
+        when(
+          () => mockBrain.mockDamp.doing,
+        ).thenAnswer((_) => Stream<History>.error(StateError('damp broken')));
+        when(() => mockBrain.mockIdle.doing).thenAnswer((_) => Stream.empty());
+        return m;
+      },
+      seed: () => Standing(Stream<History>.empty().listen((_) {})),
+      act: (m) async {
+        m.add(const A.damp());
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      },
+      expect: () => [
+        predicate((S s) => s is Damping),
+        predicate((S s) => s is Grounded),
+      ],
+      verify: (m) => expect(m.groundedPose, GesturePose.lying),
     );
   }();
 
@@ -521,6 +625,16 @@ History fakeSitDown(JointsMatrix nextAction) => History(
   gyroscope: .zero(),
   projectedGravity: .zero(),
   command: .sitDown(),
+  jointPosition: .zero(),
+  jointVelocity: .zero(),
+  action: .zero(),
+  nextAction: nextAction,
+);
+
+History fakeDamp(JointsMatrix nextAction) => History(
+  gyroscope: .zero(),
+  projectedGravity: .zero(),
+  command: const Command.damp(),
   jointPosition: .zero(),
   jointVelocity: .zero(),
   action: .zero(),

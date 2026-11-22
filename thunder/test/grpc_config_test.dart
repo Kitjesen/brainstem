@@ -289,4 +289,73 @@ void main() {
       expect(() => peers.add('10.0.0.9'), throwsUnsupportedError);
     });
   });
+
+  group('Step 1.3 outer entry defaults and validation', () {
+    test('xbox, hot reload, and local status follow safe defaults', () {
+      final cfg = ThunderConfig(environment: const {});
+      expect(cfg.localStatusEnabled, isFalse);
+      expect(cfg.localStatusPort, 13146);
+      expect(cfg.xboxControllerEnabled, isFalse);
+      expect(cfg.profileHotReloadEnabled, isFalse);
+    });
+
+    test('validates local status port range and gRPC port collision', () {
+      expect(
+        ThunderConfig(
+          environment: const {
+            'THUNDER_LOCAL_STATUS_ENABLED': 'true',
+            'THUNDER_LOCAL_STATUS_PORT': '13146',
+          },
+        ).validate(),
+        isEmpty,
+      );
+      expect(
+        ThunderConfig(
+          environment: const {
+            'THUNDER_LOCAL_STATUS_ENABLED': 'true',
+            'THUNDER_LOCAL_STATUS_PORT': '0',
+          },
+        ).validate(),
+        contains(contains('THUNDER_LOCAL_STATUS_PORT')),
+      );
+      expect(
+        ThunderConfig(
+          environment: const {
+            'THUNDER_LOCAL_STATUS_ENABLED': 'true',
+            'THUNDER_PORT': '13145',
+            'THUNDER_LOCAL_STATUS_PORT': '13145',
+          },
+        ).validate(),
+        contains(contains('must differ from THUNDER_PORT=13145')),
+      );
+    });
+
+    test('loopback transport binds local h2c and rejects remote allowlists', () {
+      final loopbackCfg = ThunderConfig(
+        environment: const {
+          'THUNDER_GRPC_TRANSPORT': 'loopback',
+          'THUNDER_GRPC_TLS_CERT_FILE': '/etc/brainstem/tls/missing-server.pem',
+          'THUNDER_GRPC_TLS_KEY_FILE': '/etc/brainstem/tls/missing-server.key',
+          'THUNDER_GRPC_TLS_CLIENT_CA_FILE': '/etc/brainstem/tls/missing-ca.pem',
+          'THUNDER_LOCOMOTION_PRINCIPALS':
+              'doso-dev@robot=/etc/brainstem/tls/missing-client.crt',
+        },
+      );
+      expect(loopbackCfg.grpcLoopbackOnly, isTrue);
+      expect(loopbackCfg.grpcDevelopmentPlaintext, isFalse);
+      expect(loopbackCfg.grpcMutualTlsEnabled, isFalse);
+      expect(loopbackCfg.locomotionPrincipals, isEmpty);
+      expect(loopbackCfg.validate(), isEmpty);
+
+      expect(
+        ThunderConfig(
+          environment: const {
+            'THUNDER_GRPC_TRANSPORT': 'loopback',
+            'THUNDER_GRPC_ALLOWED_IPS': '192.168.66.62',
+          },
+        ).validate(),
+        contains(contains('loopback transport does not allow remote peers')),
+      );
+    });
+  });
 }

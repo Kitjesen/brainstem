@@ -174,6 +174,88 @@ class SitDown extends Behaviour {
   }
 }
 
+/// Analytic damping soft emergency stop: holds entry leg targets while Kp
+/// ramps to zero, then tracks joint.position with zeroed wheel targets until
+/// joints and body angular rate stay within stationary thresholds.
+class Damp extends Behaviour {
+  final int rampCounts;
+  final int settleCounts;
+  final double legVelocityThreshold;
+  final double wheelVelocityThreshold;
+  final double gyroThreshold;
+
+  const Damp({
+    required super.clock,
+    required super.imu,
+    required super.joint,
+    required super.memory,
+    this.rampCounts = 5,
+    this.settleCounts = 50,
+    this.legVelocityThreshold = 0.15,
+    this.wheelVelocityThreshold = 0.25,
+    this.gyroThreshold = 0.15,
+  });
+
+  bool _isStationary() {
+    final v = joint.velocity.values;
+    for (var i = 0; i < 12; i++) {
+      if (!v[i].isFinite || v[i].abs() > legVelocityThreshold) return false;
+    }
+    for (var i = 12; i < 16; i++) {
+      if (!v[i].isFinite || v[i].abs() > wheelVelocityThreshold) return false;
+    }
+    final g = imu.gyroscope;
+    if (!g.x.isFinite ||
+        !g.y.isFinite ||
+        !g.z.isFinite ||
+        g.x.abs() > gyroThreshold ||
+        g.y.abs() > gyroThreshold ||
+        g.z.abs() > gyroThreshold) {
+      return false;
+    }
+    return true;
+  }
+
+  Stream<History> get doing => Stream<History>.multi((controller) {
+    final entryPose = memory.latestAction.discardFoot();
+    var tick = 0;
+    var settledTicks = 0;
+    late final StreamSubscription<void> sub;
+    sub = ts.listen(
+      (_) {
+        final nextAction = tick < rampCounts
+            ? entryPose
+            : joint.position.discardFoot();
+        controller.addSync(
+          next(command: const Command.damp(), nextAction: nextAction),
+        );
+        tick++;
+        if (tick < rampCounts) return;
+        if (settleCounts <= 0) {
+          unawaited(sub.cancel());
+          controller.closeSync();
+          return;
+        }
+        if (_isStationary()) {
+          settledTicks++;
+        } else {
+          settledTicks = 0;
+        }
+        if (settledTicks >= settleCounts) {
+          unawaited(sub.cancel());
+          controller.closeSync();
+        }
+      },
+      onError: controller.addErrorSync,
+      onDone: controller.closeSync,
+    );
+    controller
+      ..onPause = sub.pause
+      ..onResume = sub.resume
+      ..onCancel = sub.cancel;
+  });
+}
+
 class StandUp extends Behaviour {
   final JointsMatrix standingPose;
 

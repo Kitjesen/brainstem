@@ -107,6 +107,9 @@ class _FakeCmsService extends RobotControlServiceBase {
   Future<Empty> sitDown(ServiceCall call, Empty request) async => Empty();
 
   @override
+  Future<Empty> damp(ServiceCall call, Empty request) async => Empty();
+
+  @override
   Future<Empty> step(ServiceCall call, SimState request) async => Empty();
 
   @override

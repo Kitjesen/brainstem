@@ -1,8 +1,12 @@
-import 'package:thunder_brain/thunder_brain.dart';
-import 'package:thunder/src/server/proto_convert.dart';
+import 'dart:math' as math;
+import 'dart:typed_data';
+
 import 'package:brainstem_api/brainstem_api.dart' as proto;
+import 'package:robo_device_proto/robo_device_proto.dart';
 import 'package:skinny_dog_algebra/skinny_dog_algebra.dart';
 import 'package:test/test.dart';
+import 'package:thunder/src/server/proto_convert.dart';
+import 'package:thunder_brain/thunder_brain.dart';
 import 'package:vector_math/vector_math.dart' as vm;
 
 void main() {
@@ -84,6 +88,12 @@ void main() {
       expect(p.hasSitDown(), isTrue);
     });
 
+    test('damp', () {
+      const cmd = Command.damp();
+      final p = cmd.toProto();
+      expect(p.hasDamp(), isTrue);
+    });
+
     test('walk preserves direction', () {
       final cmd = Command.walk(vm.Vector3(1, 2, 3));
       final p = cmd.toProto();
@@ -149,6 +159,43 @@ void main() {
     });
   });
 
+  group('hi91StateToProto', () {
+    test('converts gyro deg/s to rad/s, accel g to m/s^2, quaternion and ts', () {
+      const example =
+          '91 08 15 23 09 A2 C4 47 08 15 1C 00 CC E8 61 BE 9A 35 56 3E 65 EA 72 3F 31 D0 7C BD'
+          ' '
+          '75 DD C5 BB 6B D7 24 BC 89 88 FC 40 01 00 6A 41 AB 2A 70 C2 96 D4 50 41 ED 03 43 41 41 F4 F4 C2 CC CA'
+          ' '
+          'F8 BE 73 6A 19 BE F0 00 1C 3D 8D 37 5C 3F';
+      final bytes = example
+          .split(' ')
+          .map((e) => int.parse(e, radix: 16))
+          .toList();
+      final state = Hi91State.fromBytes(Uint8List.fromList(bytes));
+      final ts = proto.Duration.fromDart(
+        const Duration(seconds: 12, microseconds: 345),
+      );
+      final p = hi91StateToProto(state, timestamp: ts);
+
+      const degToRad = math.pi / 180.0;
+      expect(p.gyroscope.x, closeTo(-0.061722 * degToRad, 1e-6));
+      expect(p.gyroscope.y, closeTo(-0.0060384 * degToRad, 1e-6));
+      expect(p.gyroscope.z, closeTo(-0.0100611 * degToRad, 1e-6));
+
+      expect(p.linearAcceleration.x, closeTo(-0.220615 * standardGravityMps2, 1e-4));
+      expect(p.linearAcceleration.y, closeTo(0.209189 * standardGravityMps2, 1e-4));
+      expect(p.linearAcceleration.z, closeTo(0.948889 * standardGravityMps2, 1e-4));
+
+      expect(p.quaternion.w, closeTo(-0.485922, 1e-5));
+      expect(p.quaternion.x, closeTo(-0.14982, 1e-5));
+      expect(p.quaternion.y, closeTo(0.0380868, 1e-6));
+      expect(p.quaternion.z, closeTo(0.860223, 1e-5));
+
+      expect(p.timestamp.seconds.toInt(), 12);
+      expect(p.timestamp.nanos, 345000);
+    });
+  });
+
   group('jointSnapshot', () {
     test('builds Joint proto from service', () {
       final joint = _FakeJoint(
@@ -171,6 +218,37 @@ void main() {
       final p = jointSnapshot(joint, torque: torque);
 
       expect(p.allJoints.torque.values.first, 0.3);
+    });
+  });
+
+  group('jointReportIdToMatrixIndex', () {
+    test('maps all 16 raw CAN slots (0..15) to canonical JointsMatrix order', () {
+      // Raw CAN slot = leg * 4 + (canId - 1)
+      // Canonical matrix = 0..11 leg joints (3 per leg), 12..15 wheels
+      const expected = [
+        0, 1, 2, 12, // FR leg (can0, leg=0)
+        3, 4, 5, 13, // FL leg (can2, leg=1)
+        6, 7, 8, 14, // RR leg (can1, leg=2)
+        9, 10, 11, 15, // RL leg (can3, leg=3)
+      ];
+      for (var reportId = 0; reportId < 16; reportId++) {
+        final matrixIdx = jointReportIdToMatrixIndex(reportId);
+        expect(matrixIdx, expected[reportId], reason: 'reportId=$reportId');
+        expect(matrixIndexToJointReportId(matrixIdx), reportId);
+      }
+
+      // Specifically verify FL leg slots [4, 5, 6, 7] map to [3, 4, 5, 13]
+      expect(
+        [4, 5, 6, 7].map(jointReportIdToMatrixIndex).toList(),
+        [3, 4, 5, 13],
+      );
+    });
+
+    test('throws RangeError for out-of-range IDs', () {
+      expect(() => jointReportIdToMatrixIndex(-1), throwsRangeError);
+      expect(() => jointReportIdToMatrixIndex(16), throwsRangeError);
+      expect(() => matrixIndexToJointReportId(-1), throwsRangeError);
+      expect(() => matrixIndexToJointReportId(16), throwsRangeError);
     });
   });
 }

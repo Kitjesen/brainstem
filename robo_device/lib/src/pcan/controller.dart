@@ -15,6 +15,7 @@ class PcanController<E, S> {
   final _controller = StreamController<S>.broadcast();
   final PcanBaudRate baudRate;
   final Duration frequency;
+  final int maxReadsPerTick;
   final int maxWriteRetries;
   final Duration writeInterval;
   int _nextWriteUs = 0;
@@ -37,19 +38,23 @@ class PcanController<E, S> {
     PcanChannel channel, {
     this.baudRate = .baud1M,
     this.frequency = const .new(milliseconds: 1),
+    this.maxReadsPerTick = 64,
     this.maxWriteRetries = 3,
     this.writeInterval = Duration.zero,
-  }) : _pcan = Pcan(channel),
+  }) : assert(maxReadsPerTick > 0),
+       _pcan = Pcan(channel),
        _clock = Stopwatch()..start();
 
   PcanController.withPcan(
     this._pcan, {
     this.baudRate = PcanBaudRate.baud1M,
     this.frequency = const Duration(milliseconds: 1),
+    this.maxReadsPerTick = 64,
     this.maxWriteRetries = 3,
     this.writeInterval = Duration.zero,
     Stopwatch? clock,
-  }) : _clock = clock ?? (Stopwatch()..start());
+  }) : assert(maxReadsPerTick > 0),
+       _clock = clock ?? (Stopwatch()..start());
 
   int get pendingWrites => _pending.length;
 
@@ -80,46 +85,48 @@ class PcanController<E, S> {
     _consecutiveErrors = 0;
     _nextWriteUs = 0;
     _timer = Timer.periodic(frequency, (timer) {
-      final (message, timestamp, status) = _pcan.read();
-      if (status == .qrcvempty) {
+      for (var drained = 0; drained < maxReadsPerTick; drained++) {
+        final (message, timestamp, status) = _pcan.read();
+        if (status == .qrcvempty) {
+          _consecutiveErrors = 0;
+          break;
+        }
+        if (status == .qxmtfull) {
+          _pcan.reset();
+          _consecutiveErrors++;
+          _logger.warning(
+            'PCAN buffer full, resetting... '
+            '(consecutive errors: $_consecutiveErrors)',
+          );
+          if (_consecutiveErrors >= _maxConsecutiveErrors) {
+            _logger.severe(
+              'PCAN ${_pcan.transportName}: too many consecutive errors, '
+              'attempting full reopen...',
+            );
+            _reopen();
+          }
+          break;
+        }
+        if (status != .ok) {
+          _consecutiveErrors++;
+          _logger.severe('PCAN error: $status');
+          if (_consecutiveErrors >= _maxConsecutiveErrors) {
+            _logger.severe(
+              'PCAN ${_pcan.transportName}: too many consecutive errors, '
+              'attempting full reopen...',
+            );
+            _reopen();
+          }
+          break;
+        }
         _consecutiveErrors = 0;
-        return;
-      }
-      if (status == .qxmtfull) {
-        _pcan.reset();
-        _consecutiveErrors++;
-        _logger.warning(
-          'PCAN buffer full, resetting... '
-          '(consecutive errors: $_consecutiveErrors)',
-        );
-        if (_consecutiveErrors >= _maxConsecutiveErrors) {
-          _logger.severe(
-            'PCAN ${_pcan.transportName}: too many consecutive errors, '
-            'attempting full reopen...',
-          );
-          _reopen();
+        try {
+          _controller.add(_stateConverter(message));
+        } on UnimplementedError catch (e) {
+          _logger.fine('Skipping unsupported frame: $e');
+        } on ArgumentError catch (e) {
+          _logger.fine('Skipping malformed frame: $e');
         }
-        return;
-      }
-      if (status != .ok) {
-        _consecutiveErrors++;
-        _logger.severe('PCAN error: $status');
-        if (_consecutiveErrors >= _maxConsecutiveErrors) {
-          _logger.severe(
-            'PCAN ${_pcan.transportName}: too many consecutive errors, '
-            'attempting full reopen...',
-          );
-          _reopen();
-        }
-        return;
-      }
-      _consecutiveErrors = 0;
-      try {
-        _controller.add(_stateConverter(message));
-      } on UnimplementedError catch (e) {
-        _logger.fine('Skipping unsupported frame: $e');
-      } on ArgumentError catch (e) {
-        _logger.fine('Skipping malformed frame: $e');
       }
     });
     return true;

@@ -644,6 +644,11 @@ class UnifiedCmsServer extends proto.RobotControlServiceBase {
   // ═══════════════════════════════════════════════════════════
 
   @override
+  Future<proto.Empty> damp(ServiceCall call, proto.Empty request) async {
+    throw GrpcError.unimplemented('Damp not yet implemented');
+  }
+
+  @override
   Future<proto.Empty> setSpeedMode(
     ServiceCall call,
     proto.SpeedModeRequest request,

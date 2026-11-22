@@ -429,5 +429,68 @@ void main() {
         expect(arbiter.owner, ControlSource.yunzhuo);
       },
     );
+
+    test(
+      'loopback sidecar and LAN App caller coexist with strict lease mutual exclusion',
+      () async {
+        final localCall = _call('127.0.0.1');
+        final lanCall = _call(_peer, _first);
+
+        // 1. Local sidecar acquires lease with loopback principal while lan-dev is active.
+        final localLease = await server.acquireControl(
+          localCall,
+          proto.AcquireControlRequest(clientId: 'local-grpc@bsrl1'),
+        );
+        expect(localLease.accepted, isTrue);
+        expect(localLease.status.ownerId, 'local-grpc@bsrl1');
+
+        // 2. LAN App caller cannot acquire or hijack while local sidecar holds the lease.
+        final blockedLan = await server.acquireControl(
+          lanCall,
+          proto.AcquireControlRequest(clientId: _first),
+        );
+        expect(blockedLan.accepted, isFalse);
+        expect(
+          blockedLan.reason,
+          proto.CommandRejectReason.COMMAND_REJECT_REASON_CONTROL_BUSY,
+        );
+        await expectLater(
+          server.renewControlLease(
+            lanCall,
+            proto.ControlLeaseRequest(token: localLease.token),
+          ),
+          throwsA(
+            isA<grpc.GrpcError>().having(
+              (e) => e.code,
+              'code',
+              grpc.StatusCode.permissionDenied,
+            ),
+          ),
+        );
+
+        // 3. After local sidecar releases, LAN App caller cleanly acquires.
+        await server.releaseControl(
+          localCall,
+          proto.ControlLeaseRequest(token: localLease.token),
+        );
+        final lanLease = await server.acquireControl(
+          lanCall,
+          proto.AcquireControlRequest(clientId: _first),
+        );
+        expect(lanLease.accepted, isTrue);
+        expect(lanLease.status.ownerId, _first);
+
+        // 4. Local sidecar cannot hijack while LAN App holds the lease.
+        final blockedLocal = await server.acquireControl(
+          localCall,
+          proto.AcquireControlRequest(clientId: 'local-grpc@bsrl1'),
+        );
+        expect(blockedLocal.accepted, isFalse);
+        expect(
+          blockedLocal.reason,
+          proto.CommandRejectReason.COMMAND_REJECT_REASON_CONTROL_BUSY,
+        );
+      },
+    );
   });
 }

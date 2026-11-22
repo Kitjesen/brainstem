@@ -347,7 +347,10 @@ class RobotProfile {
 
 /// 从目录加载所有 profile JSON 文件。
 /// 返回 name → RobotProfile 映射。
-Future<Map<String, RobotProfile>> loadProfiles(String directory) async {
+Future<Map<String, RobotProfile>> loadProfiles(
+  String directory, {
+  bool quiet = false,
+}) async {
   final dir = Directory(directory);
   final profiles = <String, RobotProfile>{};
   if (!await dir.exists()) {
@@ -361,7 +364,11 @@ Future<Map<String, RobotProfile>> loadProfiles(String directory) async {
         final json = jsonDecode(content) as Map<String, dynamic>;
         final profile = RobotProfile.fromJson(json);
         profiles[profile.name] = profile;
-        _log.info('Loaded profile: ${profile.name} from ${entity.path}');
+        if (quiet) {
+          _log.fine('Loaded profile: ${profile.name} from ${entity.path}');
+        } else {
+          _log.info('Loaded profile: ${profile.name} from ${entity.path}');
+        }
       } catch (e, st) {
         _log.warning('Failed to load profile from ${entity.path}', e, st);
       }

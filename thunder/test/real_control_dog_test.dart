@@ -191,6 +191,55 @@ void main() {
       verify(() => joint.kdExt = sitDownKd).called(1);
     });
 
+    test('Transitioning(Gesture) → standUpKp/standUpKd', () async {
+      buildDog();
+      stateCtrl.add(
+        Transitioning(
+          const Command.gesture('bow'),
+          Stream<History>.empty().listen((_) {}),
+          null,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      verify(() => joint.kpExt = standUpKp).called(1);
+      verify(() => joint.kdExt = standUpKd).called(1);
+    });
+
+    test('Damping → ramps kp toward 0 and kd toward buildDampKd', () async {
+      final dog = buildDog();
+      final sub = Stream<History>.empty().listen((_) {});
+      addTearDown(sub.cancel);
+      stateCtrl.add(Damping(sub));
+      await Future<void>.delayed(Duration.zero);
+
+      for (var i = 0; i < 4; i++) {
+        dog.gains.advanceDampRamp();
+      }
+
+      final expectedKd = buildDampKd(sitDownKd).values;
+      expect(dog.gains.kp.values, List.filled(16, 0.0));
+      expect(dog.gains.kd.values, expectedKd);
+      verify(
+        () => joint.kpExt = any(
+          that: isA<JointsMatrix>().having(
+            (matrix) => matrix.values,
+            'values',
+            List.filled(16, 0.0),
+          ),
+        ),
+      ).called(1);
+      verify(
+        () => joint.kdExt = any(
+          that: isA<JointsMatrix>().having(
+            (matrix) => matrix.values,
+            'values',
+            expectedKd,
+          ),
+        ),
+      ).called(1);
+    });
+
     test('Standing/Grounded/Zero → no kp/kd change', () async {
       buildDog();
       stateCtrl.add(Standing(Stream<History>.empty().listen((_) {})));

@@ -17,6 +17,7 @@ class Brain {
   Idle idle;
   SitDown sitDown;
   StandUp standUp;
+  Damp damp;
   Walk walk;
   final _preparedWalks = <String, Walk>{};
   final StreamController<void> clock;
@@ -32,6 +33,8 @@ class Brain {
     required this.clock,
     required int standUpCounts,
     required int sitDownCounts,
+    int dampRampCounts = 5,
+    int dampSettleCounts = 50,
     required ObservationBuilder observationBuilder,
     bool forceZeroWheelOnStop = true,
     required JointsMatrix sittingPose,
@@ -53,6 +56,14 @@ class Brain {
          standingPose: observationBuilder.standingPose,
          counts: standUpCounts,
        ),
+       damp = .new(
+         clock: clock,
+         imu: imu,
+         joint: joint,
+         memory: memory,
+         rampCounts: dampRampCounts,
+         settleCounts: dampSettleCounts,
+       ),
        walk = .new(
          observationBuilder: observationBuilder,
          forceZeroWheelOnStop: forceZeroWheelOnStop,
@@ -70,6 +81,8 @@ class Brain {
     required StreamController<void> clock,
     int standUpCounts = 150,
     int sitDownCounts = 150,
+    int dampRampCounts = 5,
+    int dampSettleCounts = 50,
     required JointsMatrix standingPose,
     required JointsMatrix sittingPose,
     ObservationBuilder? observationBuilder,
@@ -99,6 +112,8 @@ class Brain {
       clock: clock,
       standUpCounts: standUpCounts,
       sitDownCounts: sitDownCounts,
+      dampRampCounts: dampRampCounts,
+      dampSettleCounts: dampSettleCounts,
       observationBuilder: builder,
       sittingPose: sittingPose,
       memory: Memory<History>(
