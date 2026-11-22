@@ -39,6 +39,7 @@ RealJoint? _jointForCleanup;
 
 HardwareRecovery? _recoveryForCleanup;
 HardwareExternal? _externalForCleanup;
+ShmProprioPublisher? _shmProprioForCleanup;
 
 WebController? _webForCleanup;
 WebControlRuntime? _webRuntimeForCleanup;
@@ -75,6 +76,7 @@ Future<void> _cleanupAfterUncaughtError() async {
     () => _webRuntimeForCleanup?.dispose(),
     () async => _webForCleanup?.close(),
     () async => _armBridgeForCleanup?.dispose(),
+    () => _shmProprioForCleanup?.dispose(),
     () async => _recoveryForCleanup?.close(),
     () async => _externalForCleanup?.close(),
     () async => _localStatusServerForCleanup?.shutdown(),
@@ -945,6 +947,69 @@ Future<void> _run() async {
   final imuBroadcast = imu.stateStream.asBroadcastStream();
   final jointBroadcast = joint.reportStream.asBroadcastStream();
   final telemetryClock = Stopwatch()..start();
+  final proprioceptiveSampler = ProprioceptiveSampler.fromHardware(
+    imu: imu,
+    joint: joint,
+    clock: telemetryClock,
+    readControl: () => ControlTelemetrySnapshot(
+      cmsState: switch (arbiter.state) {
+        Zero() => 'zero',
+        Grounded() => 'grounded',
+        Standing() => 'standing',
+        Walking() => 'walking',
+        Damping() => 'damping',
+        Transitioning() => 'transitioning',
+      },
+      motorOutputEnabled: motorOutputEnabled,
+      controlOwner: arbiter.owner?.name ?? 'none',
+      criticalMotorFault: motorHealth.criticalJoints.isNotEmpty,
+      activeProfile: profileManager?.currentName ?? defaultProfile.name,
+    ),
+  );
+  final jointStreamMode =
+      (Platform.environment['THUNDER_JOINT_STREAM_MODE'] ?? 'snapshot')
+          .trim()
+          .toLowerCase();
+  final jointSnapshotPeriodMs =
+      int.tryParse(
+        Platform.environment['THUNDER_JOINT_SNAPSHOT_PERIOD_MS'] ?? '',
+      ) ??
+      10;
+  final jointSnapshotPeriod = Duration(
+    milliseconds: jointSnapshotPeriodMs.clamp(2, 200),
+  );
+  _log.info(
+    'Joint telemetry gRPC stream mode=$jointStreamMode '
+    '(snapshotPeriodMs=${jointSnapshotPeriod.inMilliseconds})',
+  );
+
+  if (Platform.environment['THUNDER_SHM_IPC_ENABLED']?.toLowerCase() ==
+      'true') {
+    final shmName =
+        Platform.environment['THUNDER_SHM_PROPRIO_NAME'] ??
+        defaultProprioShmName;
+    final shmPeriodMs =
+        int.tryParse(Platform.environment['THUNDER_SHM_PROPRIO_PERIOD_MS'] ?? '') ??
+        5;
+    final shmPub = ShmProprioPublisher.tryOpen(shmName: shmName);
+    if (shmPub != null) {
+      _shmProprioForCleanup = shmPub;
+      _subs.add(
+        proprioceptiveSampler
+            .watch(period: Duration(milliseconds: shmPeriodMs.clamp(1, 100)))
+            .listen(shmPub.publish),
+      );
+      _log.info(
+        'POSIX SHM proprioception publisher active on "$shmName" '
+        '(periodMs=${shmPeriodMs.clamp(1, 100)})',
+      );
+    } else {
+      _log.warning(
+        'THUNDER_SHM_IPC_ENABLED=true but libdoso_shm_ipc failed to open "$shmName"; '
+        'continuing with gRPC telemetry only',
+      );
+    }
+  }
 
   msg.Duration elapsed() => msg.Duration.fromDart(telemetryClock.elapsed);
 
@@ -965,18 +1030,22 @@ Future<void> _run() async {
     imuStreamFactory: () => imuBroadcast
         .expand((s) => s)
         .map((s) => hi91StateToProto(s, timestamp: elapsed())),
-    jointStreamFactory: () => jointBroadcast.map(
-      (r) => msg.Joint(
-        singleJoint: msg.SingleJoint(
-          id: jointReportIdToMatrixIndex(r.$1),
-          position: r.$2.position,
-          velocity: r.$2.velocity,
-          torque: r.$2.torque,
-          status: r.$2.status.value,
-        ),
-        timestamp: elapsed(),
-      ),
-    ),
+    jointStreamFactory: jointStreamMode == 'single'
+        ? () => jointBroadcast.map(
+            (r) => msg.Joint(
+              singleJoint: msg.SingleJoint(
+                id: jointReportIdToMatrixIndex(r.$1),
+                position: r.$2.position,
+                velocity: r.$2.velocity,
+                torque: r.$2.torque,
+                status: r.$2.status.value,
+              ),
+              timestamp: elapsed(),
+            ),
+          )
+        : () => proprioceptiveSampler
+              .watch(period: jointSnapshotPeriod)
+              .map(proprioceptiveSnapshotToJointProto),
   );
   profileServer = cmsService;
   cmsService.profileManager = profileManager;
@@ -1042,6 +1111,16 @@ Future<void> _run() async {
   HardwareExternal? externalHw;
   if (Platform.environment['THUNDER_EXTERNAL_ENABLED']?.toLowerCase() !=
       'false') {
+    final shmEnabled =
+        Platform.environment['THUNDER_SHM_IPC_ENABLED']?.toLowerCase() ==
+        'true';
+    final shmCmdName = shmEnabled
+        ? (Platform.environment['THUNDER_SHM_CMD_NAME'] ??
+              defaultExternalCmdShmName)
+        : null;
+    final shmCmdPeriodMs =
+        int.tryParse(Platform.environment['THUNDER_SHM_CMD_PERIOD_MS'] ?? '') ??
+        5;
     externalHw = HardwareExternal.create(
       joint: joint,
       imu: imu,
@@ -1060,34 +1139,21 @@ Future<void> _run() async {
           profileManager?.hasFault != true && motorHealth.criticalJoints.isEmpty,
       lower: () => profiles[profileManager!.currentName]!.actionLowerLimits.values,
       upper: () => profiles[profileManager!.currentName]!.actionUpperLimits.values,
+      shmCmdName: shmCmdName,
+      shmPollPeriod: Duration(milliseconds: shmCmdPeriodMs.clamp(1, 20)),
     );
     _externalForCleanup = externalHw;
-    _log.info('RobotExternalControl service enabled');
+    _log.info(
+      shmCmdName != null
+          ? 'RobotExternalControl service enabled (SHM cmd="$shmCmdName", pollMs=${shmCmdPeriodMs.clamp(1, 20)})'
+          : 'RobotExternalControl service enabled',
+    );
   } else {
     _log.info(
       'RobotExternalControl disabled by THUNDER_EXTERNAL_ENABLED=false',
     );
   }
   cmsService.externalControl = externalHw?.runtime;
-  final proprioceptiveSampler = ProprioceptiveSampler.fromHardware(
-    imu: imu,
-    joint: joint,
-    clock: telemetryClock,
-    readControl: () => ControlTelemetrySnapshot(
-      cmsState: switch (arbiter.state) {
-        Zero() => 'zero',
-        Grounded() => 'grounded',
-        Standing() => 'standing',
-        Walking() => 'walking',
-        Damping() => 'damping',
-        Transitioning() => 'transitioning',
-      },
-      motorOutputEnabled: motorOutputEnabled,
-      controlOwner: arbiter.owner?.name ?? 'none',
-      criticalMotorFault: motorHealth.criticalJoints.isNotEmpty,
-      activeProfile: profileManager?.currentName ?? defaultProfile.name,
-    ),
-  );
   // ──── 7. 信号处理 + 时钟 ───────────────────────────────────
   Timer? clockTimer;
   grpc.Server? grpcServer;
@@ -1520,6 +1586,7 @@ void _registerShutdown({
     _profileReloadTimer?.cancel();
     _controllerHotplugTimer?.cancel();
     for (final disposable in [
+      _shmProprioForCleanup,
       proprioceptiveSampler,
       motorHealth,
       arbiter,
@@ -1529,10 +1596,12 @@ void _registerShutdown({
       joint,
       brain,
     ]) {
+      if (disposable == null) continue;
       try {
         (disposable as dynamic).dispose();
       } catch (_) {}
     }
+    _shmProprioForCleanup = null;
     try {
       await m.close().timeout(const Duration(seconds: 2));
     } catch (_) {}

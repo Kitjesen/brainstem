@@ -1,12 +1,16 @@
 import 'dart:async';
 
 import 'package:brainstem_api/brainstem_api.dart' as proto;
+import 'package:logging/logging.dart';
 import 'package:thunder_brain/thunder_brain.dart' show Grounded;
 
 import '../control_arbiter.dart';
 import '../real_imu.dart';
 import '../real_joint.dart';
+import '../telemetry/shm_ipc_bridge.dart';
 import 'runtime.dart';
+
+final _log = Logger('thunder.hardware_external');
 
 /// Shares the existing CAN/IMU/ControlArbiter instances.
 ///
@@ -14,11 +18,14 @@ import 'runtime.dart';
 /// parallel motor-enable flag outside Thunder's single execution kernel.
 class HardwareExternal {
   static const int _sensorStaleUs = 100000;
+  static const int _shmAttachRetryUs = 250000;
 
   final _clock = Stopwatch()..start();
   final _reports = List<int?>.filled(16, null);
   int? _imuAt;
   final _subs = <StreamSubscription<Object?>>[];
+  Timer? _shmTimer;
+  ShmExternalCmdReader? _ownedShmReader;
   late final ExternalRuntime runtime;
 
   HardwareExternal._();
@@ -33,6 +40,10 @@ class HardwareExternal {
     required bool Function() healthy,
     List<double> Function()? lower,
     List<double> Function()? upper,
+    ShmExternalCmdReader? shmCmdReader,
+    String? shmCmdName,
+    String? shmLibraryPath,
+    Duration shmPollPeriod = const Duration(milliseconds: 5),
   }) {
     final result = HardwareExternal._();
     var savedKp = joint.kpExt;
@@ -178,13 +189,85 @@ class HardwareExternal {
       nowUs: now,
     );
 
+    final lazyShmName = shmCmdName?.trim();
+    if (shmCmdReader != null || (lazyShmName != null && lazyShmName.isNotEmpty)) {
+      var activeReader = shmCmdReader;
+      var cachedSessionId = '';
+      var cachedSessionHash = 0;
+      var lastObservedWriteSeq = 0;
+      var lastAttachAttemptUs = -_shmAttachRetryUs;
+
+      result._shmTimer = Timer.periodic(shmPollPeriod, (_) {
+        if (!result.runtime.selected) {
+          cachedSessionId = '';
+          lastObservedWriteSeq = 0;
+          return;
+        }
+        if (activeReader == null && lazyShmName != null) {
+          final t = now();
+          if (t - lastAttachAttemptUs < _shmAttachRetryUs) return;
+          lastAttachAttemptUs = t;
+          activeReader = ShmExternalCmdReader.tryOpen(
+            shmName: lazyShmName,
+            libraryPath: shmLibraryPath,
+          );
+          if (activeReader != null) {
+            result._ownedShmReader = activeReader;
+            _log.info('Attached POSIX SHM external command reader on "$lazyShmName"');
+          } else {
+            return;
+          }
+        }
+        final reader = activeReader;
+        if (reader == null || !result.runtime.active) return;
+
+        final sid = result.runtime.sessionId;
+        if (sid != cachedSessionId) {
+          cachedSessionId = sid;
+          cachedSessionHash = reader.hashSessionId(sid);
+          lastObservedWriteSeq = 0;
+        }
+
+        // Single Acquire atomic check: zero copy / zero allocation when idle.
+        final w0 = reader.writeSequence;
+        if (w0 == 0 || w0 == lastObservedWriteSeq) return;
+        final frame = reader.readLatest(lastSeenSeq: 0);
+        if (frame == null) return;
+        // Advance only to the pre-read write_seq so a concurrent newer frame
+        // written during readLatest is guaranteed to be seen on the next tick.
+        lastObservedWriteSeq = w0;
+
+        try {
+          result.runtime.ingestShmFrame(
+            expectedSessionIdHash: cachedSessionHash,
+            sessionIdHash: frame.sessionIdHash,
+            inputWindow: frame.inputWindow,
+            sequence: frame.sequence,
+            q: frame.q,
+            dq: frame.dq,
+            kp: frame.kp,
+            kd: frame.kd,
+            tau: frame.tau,
+          );
+        } on ArgumentError catch (error) {
+          _log.severe('SHM external frame rejected (fail-closed): $error');
+        } on StateError catch (error) {
+          _log.severe('SHM external frame violated SafetyGate (fail-closed): $error');
+        }
+      });
+    }
+
     return result;
   }
 
   Future<void> close() async {
+    _shmTimer?.cancel();
+    _shmTimer = null;
     await runtime.shutdown();
     for (final sub in _subs) {
       await sub.cancel();
     }
+    _ownedShmReader?.dispose();
+    _ownedShmReader = null;
   }
 }
