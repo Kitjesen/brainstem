@@ -24,6 +24,7 @@ export 'src/server/proto_convert.dart';
 export 'src/server/sim_sensor.dart';
 export 'src/server/unified_cms_server.dart';
 export 'src/telemetry/proprioceptive_snapshot.dart';
+export 'src/telemetry/shm_ipc_bridge.dart';
 export 'src/xbox_controller.dart';
 export 'src/xbox_nc500_controller.dart';
 export 'src/yunzhuo_control_mode.dart';

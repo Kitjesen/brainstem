@@ -6,6 +6,7 @@ import 'package:robo_device_proto/robo_device_proto.dart';
 import 'package:skinny_dog_algebra/skinny_dog_algebra.dart';
 import 'package:test/test.dart';
 import 'package:thunder/src/server/proto_convert.dart';
+import 'package:thunder/src/telemetry/proprioceptive_snapshot.dart';
 import 'package:thunder_brain/thunder_brain.dart';
 import 'package:vector_math/vector_math.dart' as vm;
 
@@ -249,6 +250,76 @@ void main() {
       expect(() => jointReportIdToMatrixIndex(16), throwsRangeError);
       expect(() => matrixIndexToJointReportId(-1), throwsRangeError);
       expect(() => matrixIndexToJointReportId(16), throwsRangeError);
+    });
+  });
+
+  group('proprioceptiveSnapshotToJointProto', () {
+    test('packs all 16 canonical joints and monotonic timestamp atomically', () {
+      final snapshot = ProprioceptiveSnapshot(
+        sequence: 42,
+        monotonicUs: 12_345_678,
+        imu: const ImuTelemetrySnapshot(
+          qw: 1.0,
+          qx: 0.0,
+          qy: 0.0,
+          qz: 0.0,
+          gx: 0.0,
+          gy: 0.0,
+          gz: 0.0,
+          ax: 0.0,
+          ay: 0.0,
+          az: 9.81,
+          pgx: 0.0,
+          pgy: 0.0,
+          pgz: -1.0,
+          fresh: true,
+          hz: 400,
+        ),
+        joints: [
+          for (var i = 0; i < 16; i++)
+            JointTelemetrySample(
+              index: i,
+              name: 'j$i',
+              positionRad: i * 0.1,
+              velocityRadPerSec: i * -0.2,
+              torqueNm: i * 0.3,
+              temperatureC: 35.0 + i,
+              voltageV: 48.0,
+              kpCmd: 40.0,
+              kdCmd: 1.5,
+              online: true,
+              statusCode: 0x100 + i,
+              errorBits: 0,
+              hz: 200,
+            ),
+        ],
+        control: const ControlTelemetrySnapshot(
+          cmsState: 'standing',
+          motorOutputEnabled: true,
+          controlOwner: 'grpc',
+          criticalMotorFault: false,
+          activeProfile: 'flat_w5',
+        ),
+      );
+
+      final protoJoint = proprioceptiveSnapshotToJointProto(snapshot);
+      expect(protoJoint.hasAllJoints(), isTrue);
+      expect(protoJoint.hasSingleJoint(), isFalse);
+      expect(protoJoint.allJoints.position.values.length, 16);
+      expect(protoJoint.allJoints.velocity.values.length, 16);
+      expect(protoJoint.allJoints.torque.values.length, 16);
+      expect(protoJoint.allJoints.status.values.length, 16);
+      for (var i = 0; i < 16; i++) {
+        expect(protoJoint.allJoints.position.values[i], closeTo(i * 0.1, 1e-9));
+        expect(
+          protoJoint.allJoints.velocity.values[i],
+          closeTo(i * -0.2, 1e-9),
+        );
+        expect(protoJoint.allJoints.torque.values[i], closeTo(i * 0.3, 1e-9));
+        expect(protoJoint.allJoints.status.values[i], 0x100 + i);
+      }
+      expect(protoJoint.timestamp.seconds.toInt(), 12);
+      expect(protoJoint.timestamp.nanos, 345_678_000);
     });
   });
 }

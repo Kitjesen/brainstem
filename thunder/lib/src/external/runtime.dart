@@ -196,6 +196,92 @@ class ExternalRuntime {
     reason = enabled() ? 'external_running' : 'external_ready';
   }
 
+  /// Ingests one lock-free shared-memory MIT target frame for the currently
+  /// active external control session without gRPC/protobuf overhead on the
+  /// 200Hz data plane.
+  ///
+  /// Control-plane authorization (`Enter`/`Enable`/`Disable`/`Exit`), active
+  /// `session_id` binding (`expectedSessionIdHash`), active gRPC-granted
+  /// `input_window`, monotonic `sequence`, and `RealJoint` SafetyGate limits
+  /// remain strictly enforced on every frame.
+  ///
+  /// Returns `true` if the frame was accepted and applied, or `false` if the
+  /// session is inactive, the frame belongs to another/stale session, the
+  /// sequence was already applied, or the `input_window` is not currently open.
+  /// On malformed or out-of-envelope targets for the active session, this
+  /// immediately fails closed via [interrupt] and rethrows.
+  bool ingestShmFrame({
+    required int expectedSessionIdHash,
+    required int sessionIdHash,
+    required int inputWindow,
+    required int sequence,
+    required List<double> q,
+    required List<double> dq,
+    required List<double> kp,
+    required List<double> kd,
+    required List<double> tau,
+  }) {
+    if (!selected || _expired || _session.isEmpty) return false;
+    check();
+    if (!active) return false;
+    if (sessionIdHash != expectedSessionIdHash) return false;
+    if (sequence <= _sequence) return false;
+    if (!_windows.any(
+      (entry) => entry.id == inputWindow && nowUs() < entry.expires,
+    )) {
+      return false;
+    }
+
+    try {
+      if (q.length != 16 ||
+          dq.length != 16 ||
+          kp.length != 16 ||
+          kd.length != 16 ||
+          tau.length != 16) {
+        throw ArgumentError('External SHM frame requires 16 joints');
+      }
+      final targets = List<proto.ExternalJointCommand>.generate(16, (i) {
+        final qi = q[i];
+        final dqi = dq[i];
+        final kpi = kp[i];
+        final kdi = kd[i];
+        final taui = tau[i];
+        if (!qi.isFinite ||
+            !dqi.isFinite ||
+            !kpi.isFinite ||
+            !kdi.isFinite ||
+            !taui.isFinite ||
+            kpi < 0 ||
+            kdi < 0) {
+          throw ArgumentError(
+            'External SHM targets must be finite with nonnegative gains',
+          );
+        }
+        return proto.ExternalJointCommand(
+          q: qi,
+          dq: dqi,
+          kp: kpi,
+          kd: kdi,
+          tau: taui,
+        );
+      }, growable: false);
+      validateHardware(targets);
+      if (enabled()) sendHardware(targets);
+      _targets = targets;
+      _sequence = sequence;
+      _lastFrame = nowUs();
+      _expires = nowUs() + 300000;
+      reason = enabled() ? 'external_running' : 'external_ready';
+      return true;
+    } on ArgumentError {
+      interrupt('external_shm_invalid_targets');
+      rethrow;
+    } on StateError {
+      interrupt('external_shm_invalid_targets');
+      rethrow;
+    }
+  }
+
   Future<void> enable(String owner, String token) async {
     authorize(owner, token);
     if (_enabling || enabled() || !disableConfirmed) {

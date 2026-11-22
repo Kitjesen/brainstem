@@ -4,7 +4,8 @@ import 'dart:typed_data';
 
 import 'package:logging/logging.dart';
 import 'package:onnx_runtime/onnx_runtime.dart';
-import 'package:onnx_runtime/ffi/bindings.g.dart' show ONNXTensorElementDataType;
+import 'package:onnx_runtime/ffi/bindings.g.dart'
+    show ExecutionMode, GraphOptimizationLevel, ONNXTensorElementDataType;
 import 'package:skinny_dog_algebra/skinny_dog_algebra.dart';
 import 'package:vector_math/vector_math.dart';
 
@@ -408,6 +409,18 @@ class Walk extends Behaviour {
       observationBuilder is ThunderFlatObservationBuilder &&
       (observationBuilder as ThunderFlatObservationBuilder).zeroCommandWheelHistory;
 
+  /// Deterministic real-time ONNX Runtime session options for 50Hz locomotion.
+  /// Locking intra/inter op threads to 1 with sequential execution and CPU
+  /// memory arena + pattern reuse eliminates ARM64 thread-pool wake jitter.
+  static const _realtimeSessionOptions = SessionOptions(
+    intraOpNumThreads: 1,
+    interOpNumThreads: 1,
+    executionMode: ExecutionMode.ORT_SEQUENTIAL,
+    graphOptimizationLevel: GraphOptimizationLevel.ORT_ENABLE_ALL,
+    enableMemPattern: true,
+    enableCpuMemArena: true,
+  );
+
   Future<void> loadModel(String path, {String? inputName}) async {
     if (inputName != null) {
       this.inputName = inputName;
@@ -415,8 +428,11 @@ class Walk extends Behaviour {
     try {
       final modelBytes = await File(path).readAsBytes();
       _session?.dispose();
-      final session = InferenceSession.create(_env, modelBytes,
-          _isCts ? const SessionOptions(intraOpNumThreads: 1, interOpNumThreads: 1) : null);
+      final session = InferenceSession.create(
+        _env,
+        modelBytes,
+        _realtimeSessionOptions,
+      );
       // CTS requires two exact inputs, not just a different history size.
       if (_isCts) {
         final expected = [('history', 530), ('single_obs', 53)];

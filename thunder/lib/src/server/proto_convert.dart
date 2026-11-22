@@ -6,6 +6,8 @@ import 'package:skinny_dog_algebra/skinny_dog_algebra.dart';
 import 'package:thunder_brain/thunder_brain.dart';
 import 'package:vector_math/vector_math.dart' as vm;
 
+import '../telemetry/proprioceptive_snapshot.dart';
+
 /// Standard gravity ($m/s^2$) used to convert Hi91 accelerometer readings ($g$).
 const double standardGravityMps2 = 9.80665;
 const double _degToRad = math.pi / 180.0;
@@ -135,6 +137,35 @@ proto.Joint jointSnapshot(
       ),
       timestamp: timestamp,
     );
+
+/// Converts an atomic [ProprioceptiveSnapshot] into a single [proto.Joint]
+/// carrying [proto.AllJoints] in canonical `JointsMatrix` order (`0..15`).
+///
+/// Streaming 100Hz [proto.AllJoints] frames reduces gRPC frame rate 16x
+/// compared to per-motor [proto.SingleJoint] fragments (1,600/s -> 100/s)
+/// while guaranteeing all 16 joints share one aligned monotonic timestamp.
+proto.Joint proprioceptiveSnapshotToJointProto(ProprioceptiveSnapshot snapshot) {
+  final joints = snapshot.joints;
+  return proto.Joint(
+    allJoints: proto.AllJoints(
+      position: proto.Matrix4(
+        values: [for (final j in joints) j.positionRad],
+      ),
+      velocity: proto.Matrix4(
+        values: [for (final j in joints) j.velocityRadPerSec],
+      ),
+      torque: proto.Matrix4(
+        values: [for (final j in joints) j.torqueNm],
+      ),
+      status: proto.Matrix4Int32(
+        values: [for (final j in joints) j.statusCode],
+      ),
+    ),
+    timestamp: proto.Duration.fromDart(
+      Duration(microseconds: snapshot.monotonicUs),
+    ),
+  );
+}
 
 // ─── SimState 反向转换（proto → core）────────────────────────
 
