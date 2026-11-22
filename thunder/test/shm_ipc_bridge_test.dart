@@ -425,6 +425,71 @@ void main() {
           expect(motorOutputEnabled, isFalse);
         },
       );
+
+      test('zero-alloc readLatestView reuses single view instance across frames', () {
+        final shmName =
+            '/doso_dart_view_test_${pid}_${DateTime.now().microsecondsSinceEpoch}';
+        final writer = ShmExternalCmdWriter.tryOpen(
+          shmName: shmName,
+          libraryPath: libPath,
+        );
+        expect(writer, isNotNull);
+        addTearDown(writer!.dispose);
+
+        final reader = ShmExternalCmdReader.tryOpen(
+          shmName: shmName,
+          libraryPath: libPath,
+        );
+        expect(reader, isNotNull);
+        addTearDown(reader!.dispose);
+
+        expect(reader.readLatestView(), isNull);
+
+        expect(
+          writer.publish(
+            ShmExternalCmdFrame(
+              sessionIdHash: 0x1234,
+              inputWindow: 1,
+              sequence: 10,
+              monotonicUs: 1000,
+              q: List<double>.filled(16, 0.25),
+              dq: List<double>.filled(16, 0.5),
+              kp: List<double>.filled(16, 40.0),
+              kd: List<double>.filled(16, 1.5),
+              tau: List<double>.filled(16, 0.1),
+            ),
+          ),
+          isTrue,
+        );
+        final v1 = reader.readLatestView(lastSeenSeq: 0);
+        expect(v1, isNotNull);
+        expect(v1!.sequence, 10);
+        expect(v1.q[0], closeTo(0.25, 1e-9));
+
+        expect(
+          writer.publish(
+            ShmExternalCmdFrame(
+              sessionIdHash: 0x1234,
+              inputWindow: 1,
+              sequence: 11,
+              monotonicUs: 2000,
+              q: List<double>.filled(16, -0.35),
+              dq: List<double>.filled(16, -0.2),
+              kp: List<double>.filled(16, 35.0),
+              kd: List<double>.filled(16, 2.0),
+              tau: List<double>.filled(16, 0.2),
+            ),
+          ),
+          isTrue,
+        );
+        final v2 = reader.readLatestView(lastSeenSeq: 1);
+        expect(v2, isNotNull);
+        // Must return the exact same pre-allocated view instance (zero alloc).
+        expect(identical(v1, v2), isTrue);
+        expect(v2!.sequence, 11);
+        expect(v2.q[0], closeTo(-0.35, 1e-9));
+        expect(v2.kd[15], closeTo(2.0, 1e-9));
+      });
     },
     skip: hasNativeLib
         ? false

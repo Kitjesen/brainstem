@@ -116,12 +116,34 @@ class HardwareExternal {
       return true;
     }
 
+    // Reusable 16-joint scratch buffer avoids per-tick List allocations on 200Hz-1kHz SHM loops.
+    final targetScratch = List<ExternalJointTarget>.filled(
+      16,
+      (q: 0.0, dq: 0.0, kp: 0.0, kd: 0.0, tau: 0.0),
+      growable: false,
+    );
+
     List<ExternalJointTarget> toTargets(
       List<proto.ExternalJointCommand> commands,
-    ) => [
-      for (final cmd in commands)
-        (q: cmd.q, dq: cmd.dq, kp: cmd.kp, kd: cmd.kd, tau: cmd.tau),
-    ];
+    ) {
+      if (commands.length == 16) {
+        for (var i = 0; i < 16; i++) {
+          final cmd = commands[i];
+          targetScratch[i] = (
+            q: cmd.q,
+            dq: cmd.dq,
+            kp: cmd.kp,
+            kd: cmd.kd,
+            tau: cmd.tau,
+          );
+        }
+        return targetScratch;
+      }
+      return [
+        for (final cmd in commands)
+          (q: cmd.q, dq: cmd.dq, kp: cmd.kp, kd: cmd.kd, tau: cmd.tau),
+      ];
+    }
 
     Future<bool> waitForStatus(int status, int since) async {
       final deadline = now() + 1000000;
@@ -231,7 +253,7 @@ class HardwareExternal {
         // Single Acquire atomic check: zero copy / zero allocation when idle.
         final w0 = reader.writeSequence;
         if (w0 == 0 || w0 == lastObservedWriteSeq) return;
-        final frame = reader.readLatest(lastSeenSeq: 0);
+        final frame = reader.readLatestView(lastSeenSeq: 0);
         if (frame == null) return;
         // Advance only to the pre-read write_seq so a concurrent newer frame
         // written during readLatest is guaranteed to be seen on the next tick.

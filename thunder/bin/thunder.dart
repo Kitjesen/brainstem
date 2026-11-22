@@ -40,6 +40,7 @@ RealJoint? _jointForCleanup;
 HardwareRecovery? _recoveryForCleanup;
 HardwareExternal? _externalForCleanup;
 ShmProprioPublisher? _shmProprioForCleanup;
+Timer? _shmProprioTimer;
 
 WebController? _webForCleanup;
 WebControlRuntime? _webRuntimeForCleanup;
@@ -64,6 +65,8 @@ bool _hasJoystickNode(String preferredDevice) {
 
 Future<void> _cleanupAfterUncaughtError() async {
   _controllerHotplugTimer?.cancel();
+  _shmProprioTimer?.cancel();
+  _shmProprioTimer = null;
   final watchdog = _systemdWatchdogForCleanup;
   _systemdWatchdogForCleanup = null;
   await runBestEffortCleanup([
@@ -994,14 +997,38 @@ Future<void> _run() async {
     final shmPub = ShmProprioPublisher.tryOpen(shmName: shmName);
     if (shmPub != null) {
       _shmProprioForCleanup = shmPub;
-      _subs.add(
-        proprioceptiveSampler
-            .watch(period: Duration(milliseconds: shmPeriodMs.clamp(1, 100)))
-            .listen(shmPub.publish),
+      var shmSeq = 0;
+      _shmProprioTimer = Timer.periodic(
+        Duration(milliseconds: shmPeriodMs.clamp(1, 100)),
+        (_) {
+          final cmsCode = switch (arbiter.state) {
+            Zero() => 0,
+            Grounded() => 1,
+            Standing() => 2,
+            Walking() => 3,
+            Transitioning() => 4,
+            Damping() => 5,
+          };
+          final ownerCode = switch (arbiter.owner) {
+            ControlSource.grpc => 1,
+            ControlSource.yunzhuo => 2,
+            null => 0,
+          };
+          shmPub.publishHardware(
+            sequence: ++shmSeq,
+            monotonicUs: telemetryClock.elapsedMicroseconds,
+            imu: imu,
+            joint: joint,
+            cmsStateCode: cmsCode,
+            controlOwnerCode: ownerCode,
+            motorOutputEnabled: motorOutputEnabled,
+            criticalMotorFault: motorHealth.criticalJoints.isNotEmpty,
+          );
+        },
       );
       _log.info(
         'POSIX SHM proprioception publisher active on "$shmName" '
-        '(periodMs=${shmPeriodMs.clamp(1, 100)})',
+        '(periodMs=${shmPeriodMs.clamp(1, 100)}, mode=zero-alloc-direct)',
       );
     } else {
       _log.warning(
@@ -1583,6 +1610,8 @@ void _registerShutdown({
     }
     _subs.clear();
     getClockTimer()?.cancel();
+    _shmProprioTimer?.cancel();
+    _shmProprioTimer = null;
     _profileReloadTimer?.cancel();
     _controllerHotplugTimer?.cancel();
     for (final disposable in [
