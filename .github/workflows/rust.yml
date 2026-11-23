@@ -13,8 +13,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       CYCLONEDDS_ROOT: off
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@v4
+
+      - name: Setup SSH agent for private Kitjesen/DOSO-SDK dependency
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.DOSO_SDK_DEPLOY_KEY }}
+
+      - name: Rewrite DOSO-SDK git URL to SSH
+        shell: bash
+        run: |
+          git config --global url."git@github.com:Kitjesen/DOSO-SDK.git".insteadOf "https://github.com/Kitjesen/DOSO-SDK.git"
+          git config --global url."git@github.com:Kitjesen/DOSO-SDK".insteadOf "https://github.com/Kitjesen/DOSO-SDK"
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.94.0"
