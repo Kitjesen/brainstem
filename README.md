@@ -1,4 +1,4 @@
-# DOSO Brainstem (Pure Rust v3.0.0)
+# DOSO Brainstem (Rust v0.0.1)
 
 单进程、硬实时、声明式策略热部署的四足轮腿机器人主控运行时（全面取代旧版 Dart Brainstem）。
 

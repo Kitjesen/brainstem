@@ -45,8 +45,8 @@ impl Default for HotDeployConfig {
             packages_dir: None,
             admin_token: None,
             boot_id: generate_boot_id(),
-            version: "v1.0.0-rust".to_string(),
-            release_id: "v1.0.0-rust".to_string(),
+            version: "v0.0.1".to_string(),
+            release_id: "v0.0.1".to_string(),
             health_signing_key_path: None,
         }
     }
