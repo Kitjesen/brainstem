@@ -22,7 +22,10 @@ pub use serial_imu::{
     parse_imu_baud, resolve_imu_baud_from_env, ImuSerialState, DEFAULT_IMU_BAUD,
     IMU_STALE_TIMEOUT_US,
 };
+pub use socketcan::{
+    build_all_set_zero_frames, build_can_startup_frames, build_leg_set_zero_frames, BenchCanBus,
+    BenchMotorNode, RawCanBus, SocketCanCore,
+};
 #[cfg(target_os = "linux")]
-pub use socketcan::SocketCanHal;
-pub use socketcan::{build_can_startup_frames, build_leg_set_zero_frames, SocketCanCore};
+pub use socketcan::{SocketCanHal, SocketCanRawBus};
 pub use traits::*;

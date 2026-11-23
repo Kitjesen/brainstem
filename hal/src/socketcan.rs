@@ -1,11 +1,15 @@
+use std::collections::{BTreeMap, VecDeque};
+
 use anyhow::{bail, Result};
+use doso_core::kinematics::thunder_motor_model_for_can_id;
 use doso_core::{
     flat_index_to_leg_can, leg_can_to_flat_index, ImuState, JointFeedback, LegId, MitCmd16,
     ProprioFrame, NUM_JOINTS,
 };
 
 use crate::robostride::{
-    decode_rs_frame, fault_bits_to_error_u8, RawCanFrame, RsDecodedState, RsEvent, RsKey,
+    decode_rs_frame, decode_rs_frame_with_model, fault_bits_to_error_u8, float_to_u16, RawCanFrame,
+    RsDataFrame, RsDecodedState, RsEvent, RsKey, RsParamValue, DEFAULT_HOST_ID, POSITION_MAX,
 };
 use crate::traits::CanBusFrame;
 
@@ -62,6 +66,39 @@ pub fn build_leg_set_zero_frames() -> Result<Vec<CanBusFrame>> {
             out.push(CanBusFrame {
                 leg,
                 frame: RsEvent::SetZero { can_id }.encode()?,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Builds the full 48-frame 3-phase whole-robot zero calibration sequence matching Dart `RealJoint.setZero()`:
+/// - Phase 0 (16 frames): `Type 6 SetZero` across `FR/FL/RR/RL`, `can_id = 1..=4`
+/// - Phase 1 (16 frames): `Type 18 SetParam(zero_sta = 1)` (`0x7029 = 1`, signed `-π..π` range on power-up)
+/// - Phase 2 (16 frames): `Type 22 SaveData` (`[1,2,3,4,5,6,7,8]`, persists `zero_sta` & calibration to motor Flash)
+pub fn build_all_set_zero_frames() -> Result<Vec<CanBusFrame>> {
+    let mut out = Vec::with_capacity(48);
+    for leg in LegId::ALL {
+        for can_id in 1..=4 {
+            out.push(CanBusFrame {
+                leg,
+                frame: RsEvent::set_zero(can_id).encode()?,
+            });
+        }
+    }
+    for leg in LegId::ALL {
+        for can_id in 1..=4 {
+            out.push(CanBusFrame {
+                leg,
+                frame: RsEvent::set_zero_sta(can_id, true).encode()?,
+            });
+        }
+    }
+    for leg in LegId::ALL {
+        for can_id in 1..=4 {
+            out.push(CanBusFrame {
+                leg,
+                frame: RsEvent::save_data(can_id).encode()?,
             });
         }
     }
@@ -182,14 +219,16 @@ impl SocketCanCore {
                     }
                 }
             }
-            RsDecodedState::ParamFloat {
+            RsDecodedState::Param {
                 can_id,
                 key: RsKey::Vbus,
                 value,
                 ..
             } => {
-                if let Some(flat_idx) = leg_can_to_flat_index(leg, can_id) {
-                    self.joints[flat_idx].vbus_v = value;
+                if let (Some(flat_idx), Some(v)) =
+                    (leg_can_to_flat_index(leg, can_id), value.as_f32())
+                {
+                    self.joints[flat_idx].vbus_v = v;
                 }
             }
             RsDecodedState::FaultFrame {
@@ -338,7 +377,282 @@ impl SocketCanCore {
         if !self.motor_disable_confirmed() {
             bail!("calibrate_set_zero refused: motor disable is not confirmed");
         }
-        build_leg_set_zero_frames()
+        build_all_set_zero_frames()
+    }
+}
+
+/// Low-level single-bus extended-frame CAN interface used by hardware diagnostics (`scan`, `set-id`, `ping`, `param`).
+pub trait RawCanBus: Send {
+    fn iface_name(&self) -> &str;
+    fn send(&mut self, frame: RawCanFrame) -> Result<()>;
+    fn recv_nonblocking(&mut self) -> Result<Option<RawCanFrame>>;
+}
+
+/// Simulated motor entry inside [`BenchCanBus`] for offline/CI testing of `scan`, `set-id`, `ping`, `param`, `set-zero`.
+#[derive(Debug, Clone)]
+pub struct BenchMotorNode {
+    pub can_id: u8,
+    pub mcu_id: [u8; 8],
+    pub firmware_version: [u8; 4],
+    pub position: f64,
+    pub velocity: f64,
+    pub torque: f64,
+    pub temp_c: f32,
+    pub vbus_v: f32,
+    pub status_code: u8,
+    pub error_bits: u8,
+    pub reporting_enabled: bool,
+    pub saved_to_flash: bool,
+    pub params: BTreeMap<u16, RsParamValue>,
+}
+
+impl BenchMotorNode {
+    pub fn default_thunder(leg_idx: u8, can_id: u8) -> Self {
+        let is_wheel = can_id == 4;
+        let mut params = BTreeMap::new();
+        params.insert(RsKey::RunMode as u16, RsParamValue::U8(0));
+        params.insert(RsKey::Vbus as u16, RsParamValue::F32(50.4));
+        params.insert(RsKey::Iqf as u16, RsParamValue::F32(0.12));
+        params.insert(
+            RsKey::LimitCur as u16,
+            RsParamValue::F32(if is_wheel { 16.0 } else { 90.0 }),
+        );
+        params.insert(RsKey::EpscanTime as u16, RsParamValue::U16(1));
+        params.insert(
+            RsKey::CanTimeout as u16,
+            RsParamValue::U32(if is_wheel { 10_000 } else { 0 }),
+        );
+        params.insert(RsKey::ZeroSta as u16, RsParamValue::U8(1));
+        params.insert(RsKey::Damper as u16, RsParamValue::U8(0));
+        params.insert(RsKey::AddOffset as u16, RsParamValue::F32(0.0));
+        params.insert(RsKey::AlveolousOpen as u16, RsParamValue::U8(0));
+        params.insert(RsKey::IqTest as u16, RsParamValue::U8(0));
+        params.insert(RsKey::DccSet as u16, RsParamValue::F32(10.0));
+        Self {
+            can_id,
+            mcu_id: [0xD0, 0x50, 0x00, 0x01, leg_idx, can_id, 0xA0, 0x01 + can_id],
+            firmware_version: if is_wheel {
+                [0, 2, 3, 32]
+            } else {
+                [0, 4, 1, 29]
+            },
+            position: 0.0,
+            velocity: 0.0,
+            torque: 0.0,
+            temp_c: 28.0,
+            vbus_v: 50.4,
+            status_code: 0,
+            error_bits: 0,
+            reporting_enabled: false,
+            saved_to_flash: false,
+            params,
+        }
+    }
+
+    fn motion_frame(&self, mode: u8, host_id: u8) -> RawCanFrame {
+        let model =
+            thunder_motor_model_for_can_id(self.can_id).unwrap_or(doso_core::MotorModel::Rs04);
+        let limits = model.limits();
+        let pos_u16 = float_to_u16(self.position, -POSITION_MAX, POSITION_MAX);
+        let vel_u16 = float_to_u16(self.velocity, -limits.velocity_max, limits.velocity_max);
+        let tau_u16 = float_to_u16(self.torque, -limits.torque_max, limits.torque_max);
+        let temp_u16 = (self.temp_c * 10.0).round().clamp(0.0, 65535.0) as u16;
+        let mut data1 = [0u8; 8];
+        data1[0..2].copy_from_slice(&pos_u16.to_be_bytes());
+        data1[2..4].copy_from_slice(&vel_u16.to_be_bytes());
+        data1[4..6].copy_from_slice(&tau_u16.to_be_bytes());
+        data1[6..8].copy_from_slice(&temp_u16.to_be_bytes());
+        let data2 = ((self.status_code as u16 & 0x03) << 14)
+            | ((self.error_bits as u16 & 0x3F) << 8)
+            | (self.can_id as u16);
+        RsDataFrame {
+            mode,
+            data2,
+            can_id: host_id,
+            data1,
+        }
+        .to_can_frame()
+    }
+}
+
+/// Deterministic in-memory RobStride CAN bus responder for benchtop dry runs and CI unit tests.
+pub struct BenchCanBus {
+    iface: String,
+    pub motors: Vec<BenchMotorNode>,
+    rx_queue: VecDeque<RawCanFrame>,
+}
+
+impl BenchCanBus {
+    pub fn new(iface: impl Into<String>, motors: Vec<BenchMotorNode>) -> Self {
+        Self {
+            iface: iface.into(),
+            motors,
+            rx_queue: VecDeque::new(),
+        }
+    }
+
+    pub fn thunder_leg(iface: impl Into<String>, leg_idx: u8) -> Self {
+        let motors = (1..=4)
+            .map(|id| BenchMotorNode::default_thunder(leg_idx, id))
+            .collect();
+        Self::new(iface, motors)
+    }
+
+    /// Enqueues one active report frame (`mode 0x18`) from every motor with active reporting enabled.
+    pub fn emit_active_reports(&mut self) {
+        for m in &self.motors {
+            if m.reporting_enabled {
+                self.rx_queue
+                    .push_back(m.motion_frame(0x18, DEFAULT_HOST_ID));
+            }
+        }
+    }
+}
+
+impl RawCanBus for BenchCanBus {
+    fn iface_name(&self) -> &str {
+        &self.iface
+    }
+
+    fn send(&mut self, frame: RawCanFrame) -> Result<()> {
+        let df = RsDataFrame::from_can_frame(frame);
+        let host_id = (df.data2 & 0xFF) as u8;
+        let Some(motor) = self.motors.iter_mut().find(|m| m.can_id == df.can_id) else {
+            return Ok(());
+        };
+        match df.mode {
+            0x00 => {
+                self.rx_queue.push_back(
+                    RsDataFrame {
+                        mode: 0x00,
+                        data2: motor.can_id as u16,
+                        can_id: 0xFE,
+                        data1: motor.mcu_id,
+                    }
+                    .to_can_frame(),
+                );
+            }
+            0x03 => {
+                motor.status_code = 2;
+                self.rx_queue.push_back(motor.motion_frame(0x02, host_id));
+            }
+            0x04 => {
+                if df.data1[0] == 0x00 && df.data1[1] == 0xC4 {
+                    // Type 26: GetVersion
+                    let mut data1 = [0u8; 8];
+                    data1[0] = 0x00;
+                    data1[1] = 0xC4;
+                    data1[2] = 0x56;
+                    data1[3..7].copy_from_slice(&motor.firmware_version);
+                    let data2 = ((motor.status_code as u16 & 0x03) << 14)
+                        | ((motor.error_bits as u16 & 0x3F) << 8)
+                        | (motor.can_id as u16);
+                    self.rx_queue.push_back(
+                        RsDataFrame {
+                            mode: 0x02,
+                            data2,
+                            can_id: host_id,
+                            data1,
+                        }
+                        .to_can_frame(),
+                    );
+                } else {
+                    motor.status_code = 0;
+                    if df.data1[0] != 0 {
+                        motor.error_bits = 0;
+                    }
+                    self.rx_queue.push_back(motor.motion_frame(0x02, host_id));
+                }
+            }
+            0x06 => {
+                if df.data1[0] == 1 {
+                    motor.position = 0.0;
+                }
+                self.rx_queue.push_back(motor.motion_frame(0x02, host_id));
+            }
+            0x07 => {
+                let new_id = ((df.data2 >> 8) & 0xFF) as u8;
+                motor.can_id = new_id;
+                self.rx_queue.push_back(
+                    RsDataFrame {
+                        mode: 0x00,
+                        data2: motor.can_id as u16,
+                        can_id: 0xFE,
+                        data1: motor.mcu_id,
+                    }
+                    .to_can_frame(),
+                );
+            }
+            0x11 => {
+                let key_raw = u16::from_le_bytes([df.data1[0], df.data1[1]]);
+                if let Some(key) = RsKey::from_u16(key_raw) {
+                    let val =
+                        match key {
+                            RsKey::MechPos => RsParamValue::F32(motor.position as f32),
+                            RsKey::MechVel => RsParamValue::F32(motor.velocity as f32),
+                            RsKey::Vbus => RsParamValue::F32(motor.vbus_v),
+                            _ => motor.params.get(&key_raw).copied().unwrap_or(
+                                match key.value_type() {
+                                    crate::robostride::RsParamType::U8 => RsParamValue::U8(0),
+                                    crate::robostride::RsParamType::U16 => RsParamValue::U16(0),
+                                    crate::robostride::RsParamType::U32 => RsParamValue::U32(0),
+                                    crate::robostride::RsParamType::F32 => RsParamValue::F32(0.0),
+                                },
+                            ),
+                        };
+                    let mut data1 = [0u8; 8];
+                    data1[0..2].copy_from_slice(&key_raw.to_le_bytes());
+                    let mut vb = [0u8; 4];
+                    val.write_le_bytes(&mut vb);
+                    data1[4..8].copy_from_slice(&vb);
+                    self.rx_queue.push_back(
+                        RsDataFrame {
+                            mode: 0x11,
+                            data2: motor.can_id as u16,
+                            can_id: host_id,
+                            data1,
+                        }
+                        .to_can_frame(),
+                    );
+                }
+            }
+            0x12 => {
+                let key_raw = u16::from_le_bytes([df.data1[0], df.data1[1]]);
+                if let Some(key) = RsKey::from_u16(key_raw) {
+                    let val =
+                        key.decode_value([df.data1[4], df.data1[5], df.data1[6], df.data1[7]]);
+                    motor.params.insert(key_raw, val);
+                }
+                self.rx_queue.push_back(motor.motion_frame(0x02, host_id));
+            }
+            0x16 => {
+                if df.data1 == [1, 2, 3, 4, 5, 6, 7, 8] {
+                    motor.saved_to_flash = true;
+                }
+                self.rx_queue.push_back(motor.motion_frame(0x02, host_id));
+            }
+            0x18 => {
+                if df.data1[0..6] == [1, 2, 3, 4, 5, 6] {
+                    motor.reporting_enabled = df.data1[6] != 0;
+                    if motor.reporting_enabled {
+                        self.rx_queue.push_back(motor.motion_frame(0x18, host_id));
+                    }
+                }
+            }
+            0x01 => {
+                let _ = decode_rs_frame_with_model(frame, None);
+                self.rx_queue.push_back(motor.motion_frame(0x02, host_id));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn recv_nonblocking(&mut self) -> Result<Option<RawCanFrame>> {
+        if self.rx_queue.is_empty() {
+            self.emit_active_reports();
+        }
+        Ok(self.rx_queue.pop_front())
     }
 }
 
@@ -733,10 +1047,16 @@ mod linux_hal {
 
         fn calibrate_set_zero(&mut self) -> Result<()> {
             let frames = self.core.calibrate_set_zero()?;
-            for item in frames {
+            for (idx, item) in frames.iter().enumerate() {
+                // 3-phase 48-frame write (`16 SetZero`, `16 zero_sta=1`, `16 SaveData`):
+                // let CAN TX drain 2ms between phases matching Dart `RealJoint.setZero()`.
+                if idx == 16 || idx == 32 {
+                    thread::sleep(Duration::from_millis(2));
+                }
                 if !self.send_raw_checked(item.leg, item.frame) {
                     bail!(
-                        "calibrate_set_zero aborted: SocketCAN immediate write failed on {:?}",
+                        "calibrate_set_zero aborted at frame {idx}/{}: SocketCAN write failed on {:?}",
+                        frames.len(),
                         item.leg
                     );
                 }
@@ -758,7 +1078,108 @@ mod linux_hal {
             }
         }
     }
+    /// Single-interface raw Linux SocketCAN bus for `doso-cli hw scan / set-id / ping / param`.
+    pub struct SocketCanRawBus {
+        iface: String,
+        fd: i32,
+    }
+
+    impl SocketCanRawBus {
+        pub fn open(ifname: &str) -> Result<Self> {
+            let fd = SocketCanHal::open_one(ifname)?;
+            Ok(Self {
+                iface: ifname.to_string(),
+                fd,
+            })
+        }
+    }
+
+    impl Drop for SocketCanRawBus {
+        fn drop(&mut self) {
+            if self.fd >= 0 {
+                unsafe {
+                    libc::close(self.fd);
+                }
+            }
+        }
+    }
+
+    impl super::RawCanBus for SocketCanRawBus {
+        fn iface_name(&self) -> &str {
+            &self.iface
+        }
+
+        fn send(&mut self, raw: RawCanFrame) -> Result<()> {
+            let cf = LinuxCanFrame {
+                can_id: raw.id | SocketCanHal::CAN_EFF_FLAG,
+                len: 8,
+                pad: 0,
+                res0: 0,
+                len8_dlc: 0,
+                data: raw.data,
+            };
+            let written = unsafe {
+                libc::send(
+                    self.fd,
+                    (&cf as *const LinuxCanFrame).cast(),
+                    std::mem::size_of::<LinuxCanFrame>(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if written == std::mem::size_of::<LinuxCanFrame>() as isize {
+                Ok(())
+            } else {
+                bail!(
+                    "SocketCAN send failed on {}: {}",
+                    self.iface,
+                    std::io::Error::last_os_error()
+                )
+            }
+        }
+
+        fn recv_nonblocking(&mut self) -> Result<Option<RawCanFrame>> {
+            loop {
+                let mut cf = LinuxCanFrame {
+                    can_id: 0,
+                    len: 0,
+                    pad: 0,
+                    res0: 0,
+                    len8_dlc: 0,
+                    data: [0; 8],
+                };
+                let n = unsafe {
+                    libc::recv(
+                        self.fd,
+                        (&mut cf as *mut LinuxCanFrame).cast(),
+                        std::mem::size_of::<LinuxCanFrame>(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    let errno = err.raw_os_error();
+                    if errno == Some(libc::EAGAIN)
+                        || errno == Some(libc::EWOULDBLOCK)
+                        || errno == Some(libc::EINTR)
+                    {
+                        return Ok(None);
+                    }
+                    bail!("SocketCAN recv failed on {}: {err}", self.iface);
+                }
+                if (n as usize) < std::mem::size_of::<LinuxCanFrame>() {
+                    return Ok(None);
+                }
+                if (cf.can_id & SocketCanHal::CAN_EFF_FLAG) == 0 || cf.len != 8 {
+                    continue;
+                }
+                return Ok(Some(RawCanFrame {
+                    id: cf.can_id & SocketCanHal::CAN_EFF_MASK,
+                    data: cf.data,
+                }));
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_hal::SocketCanHal;
+pub use linux_hal::{SocketCanHal, SocketCanRawBus};

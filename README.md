@@ -45,19 +45,26 @@ cargo test --workspace
 sudo python3 deploy/can-up.py
 sudo bash deploy/setup-udev.sh --list
 
-# 2. 只读扫描 16 个电机在线状态、关节角、电压、IMU 与遥控器
+# 2. 扫全总线（含出厂默认 ID 127）、改电机 ID（防冲突 + MCU 校验 + 写后验证）
+doso-cli hw scan --bus can0
+doso-cli hw set-id --bus can0 --from 127 --to 1
+
+# 3. 16 电机 Ping（MCU_ID / 固件版本 / 上报 Hz / Vbus / 故障详情 + 无上报自动诊断）与参数读写/清故障
 doso-cli hw ping
+doso-cli hw param --bus can0 --id 1 get all
+doso-cli hw param --bus can0 --id 1 set zero_sta 1 --save
+doso-cli hw clear-fault
 doso-cli hw voltage
 doso-cli hw joints --count 10
 doso-cli hw verify-legs          # 失能状态下手动扳腿核对 FR/FL/RR/RL 线序
 doso-cli hw imu
 doso-cli hw remote
 
-# 3. 悬空带限幅与安全锁单轴/轮毂测试（必须显式确认已悬空，结束自动失能）
+# 4. 悬空带限幅与安全锁单轴/轮毂测试（必须显式确认已悬空，结束自动失能）
 doso-cli hw wheel-test --leg fr --dq 2.0 --kd 0.5 --i-confirm-robot-is-suspended
 doso-cli hw joint-jog --joint 0 --delta-rad 0.12 --i-confirm-robot-is-suspended
 
-# 4. 零位标定（需先就位工装并显式确认）
+# 5. 整机 16 电机标零（48 帧三阶段：SetZero + zero_sta=1 [-pi..pi] + SaveData 落盘 + 写后回读核对）
 doso-cli hw set-zero --i-confirm-calibrate-zero
 ```
 

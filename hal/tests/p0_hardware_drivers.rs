@@ -1,10 +1,16 @@
-use doso_core::{flat_index_to_leg_can, LegId, NUM_JOINTS};
-use doso_hal::robostride::{RawCanFrame, RsDataFrame, RsEvent, RsKey, DEFAULT_HOST_ID};
+use doso_core::{flat_index_to_leg_can, LegId, MotorModel, NUM_JOINTS};
+use doso_hal::robostride::{
+    decode_compressed_error_names, decode_fault_bits_32_names, decode_rs_frame,
+    decode_warning_bits_32_names, epscan_ms_to_raw, epscan_raw_to_ms, RawCanFrame, RsBaudRate,
+    RsDataFrame, RsDecodedState, RsEvent, RsKey, RsParamValue, RsProtocol, RsRunMode,
+    DEFAULT_HOST_ID,
+};
 use doso_hal::yunzhuo::{SBUS_CENTER, SBUS_HIGH, SBUS_LOW};
 use doso_hal::{
-    build_can_startup_frames, build_leg_set_zero_frames, parse_imu_baud, BenchNullHal, GSState,
-    HalBackend, ImuSerialState, JoystickPadMapper, LinuxJsEvent, SocketCanCore, YunZhuoControlMode,
-    YunZhuoModeStateMachine, YunZhuoState, JS_EVENT_AXIS, JS_EVENT_BUTTON, JS_EVENT_INIT,
+    build_all_set_zero_frames, build_can_startup_frames, build_leg_set_zero_frames, parse_imu_baud,
+    BenchNullHal, GSState, HalBackend, ImuSerialState, JoystickPadMapper, LinuxJsEvent,
+    SocketCanCore, YunZhuoControlMode, YunZhuoModeStateMachine, YunZhuoState, JS_EVENT_AXIS,
+    JS_EVENT_BUTTON, JS_EVENT_INIT,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -79,6 +85,141 @@ fn set_zero_encoding_matches_dart_robo_device_proto_bit_exact() {
             .unwrap()
         );
     }
+
+    // Whole-robot 48-frame 3-phase calibration matches Dart `RealJoint.setZero()`:
+    // Phase 0: 16x SetZero (0x06), Phase 1: 16x zero_sta=1 (0x12, 0x7029), Phase 2: 16x SaveData (0x16).
+    let full_batch = build_all_set_zero_frames().unwrap();
+    assert_eq!(full_batch.len(), 48);
+    for (i, item) in full_batch.iter().enumerate() {
+        let phase = i / 16;
+        let within = i % 16;
+        let expected_leg = LegId::from_index(within / 4).unwrap();
+        let expected_can = (within % 4 + 1) as u8;
+        assert_eq!(item.leg, expected_leg);
+        let expected = match phase {
+            0 => RsEvent::set_zero(expected_can),
+            1 => RsEvent::set_zero_sta(expected_can, true),
+            _ => RsEvent::save_data(expected_can),
+        };
+        assert_eq!(item.frame, expected.encode().unwrap());
+    }
+}
+
+#[test]
+fn complete_rs04_rs02_protocol_types_and_29_params_encode_decode() {
+    // Type 0: GetDeviceId encode + decode (MCU hex + Dart decimal)
+    let f0 = RsEvent::get_device_id(127).encode().unwrap();
+    assert_eq!(f0.id, ((DEFAULT_HOST_ID as u32) << 8) | 127);
+    let rx0 = RsDataFrame {
+        mode: 0x00,
+        data2: 127,
+        can_id: 0xFE,
+        data1: [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08],
+    }
+    .to_can_frame();
+    let RsDecodedState::DeviceId(dev) = decode_rs_frame(rx0).unwrap() else {
+        panic!("expected DeviceId");
+    };
+    assert_eq!(dev.can_id, 127);
+    assert_eq!(dev.mcu_hex(), "0102030405060708");
+    assert!(dev.matches_expected("0x0102030405060708"));
+
+    // Type 5: Calibration (`mode=0x05, data2=0xFD`)
+    let f5 = RsEvent::calibration(1).encode().unwrap();
+    assert_eq!(f5.id, (0x05 << 24) | (0x00FD << 8) | 1);
+    assert_eq!(f5.data, [0u8; 8]);
+
+    // Type 7: SetId (`data2 = host_id | (new_id << 8)`)
+    let f7 = RsEvent::set_id(127, 2).encode().unwrap();
+    assert_eq!(f7.id, (0x07 << 24) | (((2u32 << 8) | 0xFF) << 8) | 127);
+    assert_eq!(f7.data, [0u8; 8]);
+
+    // Type 22: SaveData (`[1,2,3,4,5,6,7,8]`)
+    let f22 = RsEvent::save_data(3).encode().unwrap();
+    assert_eq!(f22.id, (0x16 << 24) | (0xFF << 8) | 3);
+    assert_eq!(f22.data, [1, 2, 3, 4, 5, 6, 7, 8]);
+
+    // Type 23: SetBaudRate
+    let f23 = RsEvent::set_baud_rate(1, RsBaudRate::Rate1M)
+        .encode()
+        .unwrap();
+    assert_eq!(f23.id, (0x17 << 24) | (0xFF << 8) | 1);
+    assert_eq!(f23.data, [1, 2, 3, 4, 5, 6, 1, 0]);
+
+    // Type 25: SetProtocol
+    let f25 = RsEvent::set_protocol(1, RsProtocol::Mit).encode().unwrap();
+    assert_eq!(f25.id, (0x19 << 24) | (0xFF << 8) | 1);
+    assert_eq!(f25.data, [1, 2, 3, 4, 5, 6, 2, 0]);
+
+    // Type 26: GetVersion request (`0x04, [0x00, 0xC4, ...]`) & response (`0x02, [0x00, 0xC4, 0x56, v0..v3]`)
+    let f26 = RsEvent::get_version(4).encode().unwrap();
+    assert_eq!(f26.id, (0x04 << 24) | (0xFF << 8) | 4);
+    assert_eq!(f26.data, [0x00, 0xC4, 0, 0, 0, 0, 0, 0]);
+    let rx26 = RsDataFrame {
+        mode: 0x02,
+        data2: 4,
+        can_id: DEFAULT_HOST_ID,
+        data1: [0x00, 0xC4, 0x56, 0, 2, 3, 32, 0],
+    }
+    .to_can_frame();
+    let RsDecodedState::FirmwareVersion(ver) = decode_rs_frame(rx26).unwrap() else {
+        panic!("expected FirmwareVersion (must not be misdecoded as Motion!)");
+    };
+    assert_eq!(ver.can_id, 4);
+    assert_eq!(ver.display_string(), "0.2.3.32");
+    assert!(ver.supports_modern_protocol(MotorModel::Rs02));
+    assert!(!ver.supports_modern_protocol(MotorModel::Rs04));
+
+    // Type 17/18 typed params across u8 / u16 / u32 / f32 + all 29 RsKey roundtrip
+    assert_eq!(RsKey::ALL.len(), 29);
+    for key in RsKey::ALL {
+        assert_eq!(RsKey::from_u16(key as u16), Some(key));
+        assert_eq!(RsKey::parse_name_or_hex(key.name()), Some(key));
+    }
+    assert_eq!(epscan_raw_to_ms(epscan_ms_to_raw(25)), 25);
+    let set_zs = RsEvent::set_zero_sta(2, true).encode().unwrap();
+    assert_eq!(set_zs.id, (0x12 << 24) | (0xFF << 8) | 2);
+    assert_eq!(set_zs.data, [0x29, 0x70, 0, 0, 1, 0, 0, 0]);
+    let set_rm = RsEvent::set_run_mode(1, RsRunMode::Csp).encode().unwrap();
+    assert_eq!(set_rm.data, [0x05, 0x70, 0, 0, 5, 0, 0, 0]);
+    // Read-only key must reject SetParam
+    assert!(RsEvent::set_param(1, RsKey::Vbus, RsParamValue::F32(48.0))
+        .encode()
+        .is_err());
+
+    // Type 21 fault + warning decode
+    let mut f21_data = [0u8; 8];
+    let fault_word = (1u32 << 0) | (1u32 << 14) | (1u32 << 16);
+    let warn_word = 1u32;
+    f21_data[0..4].copy_from_slice(&fault_word.to_le_bytes());
+    f21_data[4..8].copy_from_slice(&warn_word.to_le_bytes());
+    let rx21 = RsDataFrame {
+        mode: 0x15,
+        data2: 2,
+        can_id: DEFAULT_HOST_ID,
+        data1: f21_data,
+    }
+    .to_can_frame();
+    let RsDecodedState::FaultFrame {
+        fault_bits,
+        warning_bits,
+        ..
+    } = decode_rs_frame(rx21).unwrap()
+    else {
+        panic!("expected FaultFrame");
+    };
+    assert_eq!(
+        decode_fault_bits_32_names(fault_bits),
+        vec!["overTemperature", "stallOverload", "phaseAOverCurrent"]
+    );
+    assert_eq!(
+        decode_warning_bits_32_names(warning_bits),
+        vec!["overTemperatureWarning"]
+    );
+    assert_eq!(
+        decode_compressed_error_names((1 << 0) | (1 << 5)),
+        vec!["underVoltage", "uncalibrated"]
+    );
 }
 
 #[test]
@@ -427,7 +568,7 @@ fn verified_disable_vbus_polling_fault_decode_and_set_zero_gates() {
         core.ingest_rx_frame(leg, make_motion_report_frame(can_id, 0, 0), 10_000);
     }
     let zero_frames = core.calibrate_set_zero().unwrap();
-    assert_eq!(zero_frames.len(), 12);
+    assert_eq!(zero_frames.len(), 48);
 
     // Enable motors -> status_code becomes 2 (`RSStatus.motor`)
     let enable_tx = core.enable_motors().unwrap();

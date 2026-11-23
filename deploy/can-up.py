@@ -61,7 +61,7 @@ def main() -> None:
     parser.add_argument(
         "--strict-usb",
         default=os.environ.get("DOSO_CAN_USB_ROUTES", ""),
-        help="Optional USB parent topology check, e.g. can0=1-1.2,can1=1-2.1,can2=1-1.3,can3=1-1.4",
+        help="Optional USB parent topology check, e.g. can0=1-1.1,can1=1-2.1,can2=1-1.2,can3=1-1.3",
     )
     parser.add_argument("--wait-sec", type=float, default=30.0, help="Device wait timeout when bringing up")
     args = parser.parse_args()

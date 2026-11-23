@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -5,10 +6,15 @@ use anyhow::{bail, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use doso_core::kinematics::thunder_motor_model_for_can_id;
 use doso_core::{
-    flat_index_to_leg_can, MitCmd16, MitTarget, ProprioFrame, NUM_JOINTS, NUM_LEGS,
-    WHEEL_START_INDEX,
+    flat_index_to_leg_can, leg_can_to_flat_index, LegId, MitCmd16, MitTarget, MotorModel,
+    ProprioFrame, NUM_JOINTS, NUM_LEGS, WHEEL_START_INDEX,
 };
-use doso_hal::{BenchNullHal, HalBackend};
+use doso_hal::robostride::{
+    decode_compressed_error_names, decode_fault_bits_32_names, decode_rs_frame_with_model,
+    decode_warning_bits_32_names, RsDecodedState, RsDeviceId, RsEvent, RsFirmwareVersion, RsKey,
+    RsParamValue,
+};
+use doso_hal::{BenchCanBus, BenchNullHal, HalBackend, RawCanBus};
 use doso_safety::{SafetyConfig, SafetyGate};
 
 pub const CANONICAL_JOINT_NAMES: [&str; NUM_JOINTS] = [
@@ -64,14 +70,74 @@ pub struct HwArgs {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ParamAction {
+    /// Read one parameter by name/hex (e.g. `vbus`, `zero_sta`, `iqf`, `0x7029`) or `all` common diagnostics.
+    Get { key: String },
+    /// Write a writable `0x70xx` parameter (pass `--save` to also send Type-22 SaveData to Flash).
+    Set {
+        key: String,
+        value: String,
+        #[arg(long, default_value_t = false)]
+        save: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum HwCommand {
-    /// Scan all 16 motors (`can0..can3`, IDs 1..=4) and report online status, angle, voltage, temp, and faults.
+    /// Scan CAN IDs (`0..=127`, including factory default `127`) via Type-0 GetDeviceId + Type-26 GetVersion.
+    Scan {
+        /// Optional single CAN interface (e.g. `can0`). Omit to scan all 4 interfaces from `--can-ifaces`.
+        #[arg(long)]
+        bus: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        min_id: u8,
+        #[arg(long, default_value_t = 127)]
+        max_id: u8,
+        /// Pacing delay between ID probes in milliseconds (slower helps noisy single-bus bench setups).
+        #[arg(long, default_value_t = 6)]
+        delay_ms: u64,
+        /// Skip Type-26 firmware version query after discovering motors.
+        #[arg(long, default_value_t = false)]
+        no_version: bool,
+    },
+    /// Safely change one motor's CAN ID (`Type 7 SetId`) with collision check and post-write verification.
+    SetId {
+        /// Target CAN interface (e.g. `can0`).
+        #[arg(long)]
+        bus: String,
+        /// Current motor CAN ID (e.g. `127` for a factory-default motor).
+        #[arg(long)]
+        from: u8,
+        /// New motor CAN ID (`1..=127`).
+        #[arg(long)]
+        to: u8,
+        /// Optional MCU ID (hex or Dart decimal) guard to ensure the intended motor is modified.
+        #[arg(long)]
+        expected_mcu: Option<String>,
+    },
+    /// Ping all 16 motors (`GetDeviceId`, `GetVersion`, active reporting Hz, Vbus, faults) with auto-diag on silent nodes.
     Ping {
         #[arg(long, default_value_t = 1500)]
         timeout_ms: u64,
         /// Return exit 0 even when fewer than 16 motors respond.
         #[arg(long, default_value_t = false)]
         allow_partial: bool,
+    },
+    /// Read or write RobStride `0x70xx` parameters (`Type 17/18/22`) and firmware version on one motor.
+    Param {
+        #[arg(long)]
+        bus: String,
+        #[arg(long)]
+        id: u8,
+        #[command(subcommand)]
+        op: ParamAction,
+    },
+    /// Clear faults (`Type 4 Disable + clearErrors`) across all 16 motors or a single `--bus`/`--id`.
+    ClearFault {
+        #[arg(long)]
+        bus: Option<String>,
+        #[arg(long)]
+        id: Option<u8>,
     },
     /// Stream 16-axis joint angles, velocities, torques, temperatures, and faults.
     Joints {
@@ -147,9 +213,9 @@ pub enum HwCommand {
         #[arg(long, default_value_t = 10.0)]
         hz: f64,
     },
-    /// Write hardware zero offset to all 12 leg joints (requires explicit confirmation flag).
+    /// Whole-robot zero calibration: 48-frame 3-phase `SetZero + zero_sta=1 (-pi..pi) + SaveData` with read-back.
     SetZero {
-        /// Mandatory calibration safety lock — writes mechanical zero to leg motor flash/RAM.
+        /// Mandatory calibration confirmation flag — writes zero & saves Flash across all 16 motors.
         #[arg(long, default_value_t = false)]
         i_confirm_calibrate_zero: bool,
     },
@@ -205,13 +271,785 @@ fn open_hal(
     }
 }
 
+fn open_raw_bus(backend: HwBackendKind, ifname: &str, leg_idx: u8) -> Result<Box<dyn RawCanBus>> {
+    match backend {
+        HwBackendKind::Bench => Ok(Box::new(BenchCanBus::thunder_leg(ifname, leg_idx))),
+        HwBackendKind::Socketcan => {
+            #[cfg(target_os = "linux")]
+            {
+                Ok(Box::new(doso_hal::SocketCanRawBus::open(ifname)?))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (ifname, leg_idx);
+                bail!(
+                    "SocketCAN hardware backend is only available on Linux (RDK S100P). Use `--backend bench` for offline dry-run tests on this host."
+                );
+            }
+        }
+    }
+}
+
 fn elapsed_us(t0: Instant) -> u64 {
     t0.elapsed().as_micros().max(1) as u64
 }
 
+fn drain_bus_rx(bus: &mut dyn RawCanBus) -> Vec<RsDecodedState> {
+    let mut out = Vec::new();
+    for _ in 0..512 {
+        match bus.recv_nonblocking() {
+            Ok(Some(raw)) => {
+                // Allow non-1..4 CAN IDs (e.g. factory 127) to decode motion frames with RS04 fallback
+                let decoded = decode_rs_frame_with_model(raw, None)
+                    .or_else(|_| decode_rs_frame_with_model(raw, Some(MotorModel::Rs04)));
+                if let Ok(state) = decoded {
+                    out.push(state);
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    out
+}
+
+fn query_device_ids_on_bus(
+    bus: &mut dyn RawCanBus,
+    ids: &[u8],
+    delay: Duration,
+    tail_wait: Duration,
+) -> Result<BTreeMap<u8, RsDeviceId>> {
+    let _ = drain_bus_rx(bus);
+    let mut found = BTreeMap::new();
+    for &id in ids {
+        bus.send(RsEvent::get_device_id(id).encode()?)?;
+        if !delay.is_zero() {
+            thread::sleep(delay);
+        }
+        for ev in drain_bus_rx(bus) {
+            if let RsDecodedState::DeviceId(dev) = ev {
+                found.insert(dev.can_id, dev);
+            }
+        }
+    }
+    let deadline = Instant::now() + tail_wait;
+    while Instant::now() < deadline && found.len() < ids.len() {
+        for ev in drain_bus_rx(bus) {
+            if let RsDecodedState::DeviceId(dev) = ev {
+                found.insert(dev.can_id, dev);
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(found)
+}
+
+fn query_versions_on_bus(
+    bus: &mut dyn RawCanBus,
+    ids: &[u8],
+    timeout: Duration,
+) -> Result<BTreeMap<u8, RsFirmwareVersion>> {
+    let mut versions = BTreeMap::new();
+    if ids.is_empty() {
+        return Ok(versions);
+    }
+    for &id in ids {
+        bus.send(RsEvent::get_version(id).encode()?)?;
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline && versions.len() < ids.len() {
+        for ev in drain_bus_rx(bus) {
+            if let RsDecodedState::FirmwareVersion(v) = ev {
+                versions.insert(v.can_id, v);
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(versions)
+}
+
+fn query_param_on_bus(
+    bus: &mut dyn RawCanBus,
+    can_id: u8,
+    key: RsKey,
+    timeout: Duration,
+) -> Result<Option<RsParamValue>> {
+    let _ = drain_bus_rx(bus);
+    bus.send(RsEvent::get_param(can_id, key).encode()?)?;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        for ev in drain_bus_rx(bus) {
+            if let RsDecodedState::Param {
+                can_id: rx_id,
+                key: rx_key,
+                value,
+                ..
+            } = ev
+            {
+                if rx_id == can_id && rx_key == key {
+                    return Ok(Some(value));
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Clone)]
+pub struct ScannedMotor {
+    pub bus: String,
+    pub device: RsDeviceId,
+    pub version: Option<RsFirmwareVersion>,
+}
+
+pub fn run_scan_bus(
+    bus: &mut dyn RawCanBus,
+    min_id: u8,
+    max_id: u8,
+    delay_ms: u64,
+    query_version: bool,
+) -> Result<Vec<ScannedMotor>> {
+    if min_id > max_id {
+        bail!("--min-id ({min_id}) must be <= --max-id ({max_id})");
+    }
+    let ids: Vec<u8> = (min_id..=max_id).collect();
+    let tail_wait = Duration::from_millis(if delay_ms == 0 { 30 } else { 200 });
+    let found = query_device_ids_on_bus(bus, &ids, Duration::from_millis(delay_ms), tail_wait)?;
+    let found_ids: Vec<u8> = found.keys().copied().collect();
+    let versions = if query_version {
+        query_versions_on_bus(bus, &found_ids, Duration::from_millis(250))?
+    } else {
+        BTreeMap::new()
+    };
+    let mut results = Vec::with_capacity(found.len());
+    for (id, device) in found {
+        results.push(ScannedMotor {
+            bus: bus.iface_name().to_string(),
+            device,
+            version: versions.get(&id).copied(),
+        });
+    }
+    Ok(results)
+}
+
+pub fn run_set_id(
+    bus: &mut dyn RawCanBus,
+    from: u8,
+    to: u8,
+    expected_mcu: Option<&str>,
+    verify_delay: Duration,
+) -> Result<RsDeviceId> {
+    if to == 0 || to > 127 {
+        bail!("Target CAN ID --to must be in 1..=127, got {to}");
+    }
+    if from == to {
+        bail!("--from ({from}) and --to ({to}) are identical");
+    }
+    let probe_ids = [from, to];
+    let before = query_device_ids_on_bus(bus, &probe_ids, Duration::from_millis(5), verify_delay)?;
+    if let Some(existing) = before.get(&to) {
+        bail!(
+            "Refusing set-id on {}: target ID {to} is already occupied by MCU {}",
+            bus.iface_name(),
+            existing.mcu_hex()
+        );
+    }
+    let Some(source) = before.get(&from).copied() else {
+        bail!(
+            "No motor responded at CAN ID {from} on {} (run `doso-cli hw scan --bus {}` first)",
+            bus.iface_name(),
+            bus.iface_name()
+        );
+    };
+    if let Some(exp) = expected_mcu {
+        if !source.matches_expected(exp) {
+            bail!(
+                "MCU mismatch at {}:{} — expected '{exp}', found hex={} dec={}",
+                bus.iface_name(),
+                from,
+                source.mcu_hex(),
+                source.mcu_dart_decimal()
+            );
+        }
+    }
+    println!(
+        "SET_ID WRITE: {} id={from} -> {to} (mcu={} / {})",
+        bus.iface_name(),
+        source.mcu_hex(),
+        source.mcu_dart_decimal()
+    );
+    bus.send(RsEvent::set_id(from, to).encode()?)?;
+    thread::sleep(verify_delay);
+
+    let after = query_device_ids_on_bus(bus, &probe_ids, Duration::from_millis(5), verify_delay)?;
+    if after.contains_key(&from) {
+        bail!(
+            "Verification failed on {}: old ID {from} still responds after set-id",
+            bus.iface_name()
+        );
+    }
+    let Some(updated) = after.get(&to).copied() else {
+        bail!(
+            "Verification failed on {}: new ID {to} did not respond after set-id",
+            bus.iface_name()
+        );
+    };
+    if updated.mcu_id != source.mcu_id {
+        bail!(
+            "Verification failed on {}: new ID {to} MCU {} != original {}",
+            bus.iface_name(),
+            updated.mcu_hex(),
+            source.mcu_hex()
+        );
+    }
+    println!(
+        "SET_ID_OK: {} now responds at ID {to} (mcu={})",
+        bus.iface_name(),
+        updated.mcu_hex()
+    );
+    Ok(updated)
+}
+
+#[derive(Debug, Default)]
+struct PingMotorRow {
+    device: Option<RsDeviceId>,
+    version: Option<RsFirmwareVersion>,
+    report_count: u32,
+    q: f64,
+    dq: f64,
+    tau: f64,
+    temp_c: f32,
+    vbus_v: f32,
+    status_code: u8,
+    error_bits: u8,
+    full_fault_bits: u32,
+    warning_bits: u32,
+}
+
+pub fn run_ping_buses(
+    buses: &mut [Option<Box<dyn RawCanBus>>; 4],
+    ifaces: &[String; 4],
+    timeout_ms: u64,
+    allow_partial: bool,
+) -> Result<usize> {
+    let mut rows: [PingMotorRow; NUM_JOINTS] = std::array::from_fn(|_| PingMotorRow::default());
+
+    // Step 1: Type-0 GetDeviceId + Type-26 GetVersion across all open buses
+    for (leg_idx, slot) in buses.iter_mut().enumerate() {
+        let Some(bus) = slot.as_deref_mut() else {
+            continue;
+        };
+        let leg = LegId::from_index(leg_idx).unwrap();
+        let ids = [1u8, 2, 3, 4];
+        let devs = query_device_ids_on_bus(
+            bus,
+            &ids,
+            Duration::from_millis(2),
+            Duration::from_millis(120),
+        )?;
+        let vers = query_versions_on_bus(bus, &ids, Duration::from_millis(120))?;
+        for id in ids {
+            let flat = leg_can_to_flat_index(leg, id).unwrap();
+            rows[flat].device = devs.get(&id).copied();
+            rows[flat].version = vers.get(&id).copied();
+        }
+    }
+
+    // Step 2: Disable (safe Reset state) + enable active reporting (Type 24) x3 + query Vbus
+    for slot in buses.iter_mut() {
+        let Some(bus) = slot.as_deref_mut() else {
+            continue;
+        };
+        for id in 1u8..=4u8 {
+            let _ = bus.send(RsEvent::disable(id, false).encode()?);
+            let _ = bus.send(RsEvent::get_vbus(id).encode()?);
+        }
+        for _ in 0..3 {
+            for id in 1u8..=4u8 {
+                let _ = bus.send(RsEvent::set_reporting(id, true).encode()?);
+            }
+        }
+    }
+
+    let t0 = Instant::now();
+    let window = Duration::from_millis(timeout_ms.max(150));
+    while t0.elapsed() < window {
+        for (leg_idx, slot) in buses.iter_mut().enumerate() {
+            let Some(bus) = slot.as_deref_mut() else {
+                continue;
+            };
+            let leg = LegId::from_index(leg_idx).unwrap();
+            for ev in drain_bus_rx(bus) {
+                match ev {
+                    RsDecodedState::Motion(m) => {
+                        if let Some(flat) = leg_can_to_flat_index(leg, m.can_id) {
+                            let r = &mut rows[flat];
+                            r.q = m.position;
+                            r.dq = m.velocity;
+                            r.tau = m.torque;
+                            r.temp_c = m.temperature_c;
+                            r.status_code = m.status_code;
+                            r.error_bits = m.error_bits;
+                            if m.is_report {
+                                r.report_count += 1;
+                            }
+                        }
+                    }
+                    RsDecodedState::Param {
+                        can_id,
+                        key: RsKey::Vbus,
+                        value,
+                        ..
+                    } => {
+                        if let (Some(flat), Some(v)) =
+                            (leg_can_to_flat_index(leg, can_id), value.as_f32())
+                        {
+                            rows[flat].vbus_v = v;
+                        }
+                    }
+                    RsDecodedState::FaultFrame {
+                        can_id,
+                        fault_bits,
+                        warning_bits,
+                        ..
+                    } => {
+                        if let Some(flat) = leg_can_to_flat_index(leg, can_id) {
+                            rows[flat].full_fault_bits = fault_bits;
+                            rows[flat].warning_bits = warning_bits;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let elapsed_s = t0.elapsed().as_secs_f64().max(0.05);
+
+    println!(
+        "{:<3} {:<10} {:<8} {:<5} {:<6} {:<10} {:<16} {:>5} {:>8} {:>7} {:>6} {:<4} ERR",
+        "IDX",
+        "JOINT",
+        "BUS:ID",
+        "MODEL",
+        "STATE",
+        "FW",
+        "MCU",
+        "HZ",
+        "Q(rad)",
+        "VBUS",
+        "TEMP",
+        "MODE"
+    );
+    let mut online_count = 0usize;
+    let mut legacy_fw_warnings = Vec::new();
+    let mut silent_report_nodes = Vec::new();
+
+    for (idx, r) in rows.iter().enumerate() {
+        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+        let bus_name = &ifaces[leg as usize];
+        let model = thunder_motor_model_for_can_id(can_id).unwrap();
+        let model_str = match model {
+            MotorModel::Rs04 => "RS04",
+            MotorModel::Rs02 => "RS02",
+        };
+        let dev_ok = r.device.is_some();
+        let rep_ok = r.report_count > 0;
+        let state = if dev_ok && rep_ok {
+            online_count += 1;
+            "ONLINE"
+        } else if dev_ok {
+            silent_report_nodes.push((leg, can_id, idx));
+            "NO_REP"
+        } else if rep_ok {
+            online_count += 1;
+            "ONLINE"
+        } else if buses[leg as usize].is_none() {
+            "BUSERR"
+        } else {
+            "OFF"
+        };
+        let fw = r
+            .version
+            .map(|v| {
+                if !v.supports_modern_protocol(model) {
+                    legacy_fw_warnings.push(format!(
+                        "{} ({bus_name}:{can_id}) fw={} < recommended",
+                        CANONICAL_JOINT_NAMES[idx],
+                        v.display_string()
+                    ));
+                }
+                v.display_string()
+            })
+            .unwrap_or_else(|| "-".to_string());
+        let mcu = r
+            .device
+            .map(|d| d.mcu_hex())
+            .unwrap_or_else(|| "-".to_string());
+        let hz = (r.report_count as f64 / elapsed_s).round() as u32;
+        let err_desc = format_motor_faults(r.error_bits, r.full_fault_bits, r.warning_bits);
+        println!(
+            "{:<3} {:<10} {:<8} {:<5} {:<6} {:<10} {:<16} {:>5} {:>8.4} {:>6.2}V {:>5.1}C {:<4} {}",
+            idx,
+            CANONICAL_JOINT_NAMES[idx],
+            format!("{bus_name}:{can_id}"),
+            model_str,
+            state,
+            fw,
+            mcu,
+            hz,
+            r.q,
+            r.vbus_v,
+            r.temp_c,
+            r.status_code,
+            err_desc
+        );
+    }
+
+    // Step 3: Auto-diagnose any motor that answered GetDeviceId but sent 0 active reports
+    if !silent_report_nodes.is_empty() {
+        println!(
+            "\nAuto-diagnosing {} motor(s) with DeviceId OK but no active report:",
+            silent_report_nodes.len()
+        );
+        for (leg, can_id, idx) in silent_report_nodes {
+            if let Some(bus) = buses[leg as usize].as_deref_mut() {
+                let mut parts = Vec::new();
+                for key in [
+                    RsKey::EpscanTime,
+                    RsKey::RunMode,
+                    RsKey::ZeroSta,
+                    RsKey::MechPos,
+                    RsKey::Vbus,
+                ] {
+                    match query_param_on_bus(bus, can_id, key, Duration::from_millis(120))? {
+                        Some(val) => {
+                            parts.push(format!("{}={}", key.name(), val.format_for_key(key)))
+                        }
+                        None => parts.push(format!("{}=TIMEOUT", key.name())),
+                    }
+                }
+                println!(
+                    "  {} ({}:{can_id}): {}",
+                    CANONICAL_JOINT_NAMES[idx],
+                    ifaces[leg as usize],
+                    parts.join(" ")
+                );
+            }
+        }
+    }
+
+    for warn in legacy_fw_warnings {
+        println!("WARN_LEGACY_FW: {warn}");
+    }
+
+    // Cleanly turn off active reporting before exit
+    for slot in buses.iter_mut() {
+        if let Some(bus) = slot.as_deref_mut() {
+            for id in 1u8..=4u8 {
+                let _ = bus.send(RsEvent::set_reporting(id, false).encode()?);
+            }
+        }
+    }
+
+    println!("PING_SUMMARY: online={online_count}/{NUM_JOINTS}");
+    if !allow_partial && online_count < NUM_JOINTS {
+        bail!(
+            "Only {online_count}/{NUM_JOINTS} motors online with active reporting (pass --allow-partial to ignore missing motors)"
+        );
+    }
+    Ok(online_count)
+}
+
+fn format_motor_faults(error_bits: u8, full_fault_bits: u32, warning_bits: u32) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if full_fault_bits != 0 {
+        let names = decode_fault_bits_32_names(full_fault_bits);
+        if names.is_empty() {
+            parts.push(format!("fault=0x{full_fault_bits:08X}"));
+        } else {
+            parts.push(format!("fault=0x{full_fault_bits:X}[{}]", names.join(",")));
+        }
+    } else if error_bits != 0 {
+        let names = decode_compressed_error_names(error_bits);
+        parts.push(format!("0x{error_bits:02X}[{}]", names.join(",")));
+    }
+    if warning_bits != 0 {
+        let warns = decode_warning_bits_32_names(warning_bits);
+        parts.push(format!("warn=[{}]", warns.join(",")));
+    }
+    if parts.is_empty() {
+        "OK".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+pub fn run_param(bus: &mut dyn RawCanBus, can_id: u8, op: &ParamAction) -> Result<()> {
+    match op {
+        ParamAction::Get { key } => {
+            if key.eq_ignore_ascii_case("all") {
+                let vers = query_versions_on_bus(bus, &[can_id], Duration::from_millis(150))?;
+                if let Some(v) = vers.get(&can_id) {
+                    println!("firmware_version = {}", v.display_string());
+                } else {
+                    println!("firmware_version = TIMEOUT");
+                }
+                for k in [
+                    RsKey::RunMode,
+                    RsKey::Vbus,
+                    RsKey::MechPos,
+                    RsKey::MechVel,
+                    RsKey::Iqf,
+                    RsKey::LimitCur,
+                    RsKey::LimitTorque,
+                    RsKey::EpscanTime,
+                    RsKey::CanTimeout,
+                    RsKey::ZeroSta,
+                    RsKey::Damper,
+                    RsKey::AddOffset,
+                    RsKey::AlveolousOpen,
+                    RsKey::IqTest,
+                ] {
+                    match query_param_on_bus(bus, can_id, k, Duration::from_millis(150))? {
+                        Some(val) => {
+                            println!(
+                                "0x{:04X} {:<15} = {}",
+                                k as u16,
+                                k.name(),
+                                val.format_for_key(k)
+                            );
+                        }
+                        None => println!("0x{:04X} {:<15} = TIMEOUT", k as u16, k.name()),
+                    }
+                }
+                return Ok(());
+            }
+            if key.eq_ignore_ascii_case("version") || key.eq_ignore_ascii_case("fw") {
+                let vers = query_versions_on_bus(bus, &[can_id], Duration::from_millis(200))?;
+                if let Some(v) = vers.get(&can_id) {
+                    println!(
+                        "{} id={can_id} firmware_version={}",
+                        bus.iface_name(),
+                        v.display_string()
+                    );
+                    return Ok(());
+                }
+                bail!(
+                    "No firmware version response from {}:{can_id}",
+                    bus.iface_name()
+                );
+            }
+            let Some(rs_key) = RsKey::parse_name_or_hex(key) else {
+                let valid: Vec<&str> = RsKey::ALL.iter().map(|k| k.name()).collect();
+                bail!(
+                    "Unknown parameter '{key}'. Valid keys: version, all, {}",
+                    valid.join(", ")
+                );
+            };
+            match query_param_on_bus(bus, can_id, rs_key, Duration::from_millis(250))? {
+                Some(val) => {
+                    println!(
+                        "{}:{can_id} 0x{:04X} {} = {}",
+                        bus.iface_name(),
+                        rs_key as u16,
+                        rs_key.name(),
+                        val.format_for_key(rs_key)
+                    );
+                    Ok(())
+                }
+                None => bail!(
+                    "Timeout reading {} from {}:{can_id}",
+                    rs_key.name(),
+                    bus.iface_name()
+                ),
+            }
+        }
+        ParamAction::Set { key, value, save } => {
+            let Some(rs_key) = RsKey::parse_name_or_hex(key) else {
+                bail!("Unknown parameter '{key}'");
+            };
+            if !rs_key.is_writable() {
+                bail!(
+                    "Parameter {} (0x{:04X}) is read-only",
+                    rs_key.name(),
+                    rs_key as u16
+                );
+            }
+            let parsed = rs_key.parse_value_str(value)?;
+            bus.send(RsEvent::set_param(can_id, rs_key, parsed).encode()?)?;
+            if *save {
+                thread::sleep(Duration::from_millis(5));
+                bus.send(RsEvent::save_data(can_id).encode()?)?;
+            }
+            thread::sleep(Duration::from_millis(20));
+            let readback = query_param_on_bus(bus, can_id, rs_key, Duration::from_millis(200))?;
+            println!(
+                "PARAM_SET_OK: {}:{can_id} {}={} saved={} readback={}",
+                bus.iface_name(),
+                rs_key.name(),
+                parsed.format_for_key(rs_key),
+                save,
+                readback
+                    .map(|v| v.format_for_key(rs_key))
+                    .unwrap_or_else(|| "N/A".to_string())
+            );
+            Ok(())
+        }
+    }
+}
+
+pub fn run_clear_fault_buses(buses: &mut [Option<Box<dyn RawCanBus>>], ids: &[u8]) -> Result<()> {
+    for slot in buses.iter_mut() {
+        let Some(bus) = slot.as_deref_mut() else {
+            continue;
+        };
+        let _ = drain_bus_rx(bus);
+        for &id in ids {
+            bus.send(RsEvent::disable(id, true).encode()?)?;
+        }
+        thread::sleep(Duration::from_millis(80));
+        let mut replies = BTreeMap::new();
+        for ev in drain_bus_rx(bus) {
+            if let RsDecodedState::Motion(m) = ev {
+                replies.insert(m.can_id, m);
+            }
+        }
+        for &id in ids {
+            if let Some(m) = replies.get(&id) {
+                println!(
+                    "  {}:{id:<3} mode={} err={}",
+                    bus.iface_name(),
+                    m.status_code,
+                    format_motor_faults(m.error_bits, 0, 0)
+                );
+            } else {
+                println!("  {}:{id:<3} NO_REPLY", bus.iface_name());
+            }
+        }
+    }
+    println!("CLEAR_FAULT_DONE");
+    Ok(())
+}
+
+/// Whole-robot 16-motor zero calibration matching Dart `RealJoint.setZero()`:
+/// 1. Disable all 16 motors & print BEFORE angles
+/// 2. Phase 0: 16x Type-6 `SetZero` -> 2ms
+/// 3. Phase 1: 16x Type-18 `zero_sta = 1` (`-pi..pi`) -> 2ms
+/// 4. Phase 2: 16x Type-22 `SaveData` (persist to Flash)
+/// 5. Sample & print AFTER angles (flagging any motor still > 0.02 rad or offline)
+pub fn run_set_zero_buses(
+    buses: &mut [Box<dyn RawCanBus>; 4],
+    ifaces: &[String; 4],
+    confirmed: bool,
+) -> Result<()> {
+    if !confirmed {
+        bail!(
+            "Refusing to write mechanical zero without `--i-confirm-calibrate-zero` (verify physical zero jig first!)"
+        );
+    }
+
+    let sample_positions =
+        |buses: &mut [Box<dyn RawCanBus>; 4], wait_ms: u64| -> Result<[Option<f64>; NUM_JOINTS]> {
+            for bus in buses.iter_mut() {
+                let _ = drain_bus_rx(bus.as_mut());
+                for id in 1u8..=4u8 {
+                    bus.send(RsEvent::disable(id, false).encode()?)?;
+                    bus.send(RsEvent::set_reporting(id, true).encode()?)?;
+                }
+            }
+            let t0 = Instant::now();
+            let mut pos = [None; NUM_JOINTS];
+            while t0.elapsed() < Duration::from_millis(wait_ms) {
+                for (leg_idx, bus) in buses.iter_mut().enumerate() {
+                    let leg = LegId::from_index(leg_idx).unwrap();
+                    for ev in drain_bus_rx(bus.as_mut()) {
+                        if let RsDecodedState::Motion(m) = ev {
+                            if let Some(flat) = leg_can_to_flat_index(leg, m.can_id) {
+                                pos[flat] = Some(m.position);
+                            }
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(pos)
+        };
+
+    let before = sample_positions(buses, 250)?;
+    println!("Joint angles BEFORE 48-frame set-zero:");
+    for (idx, name) in CANONICAL_JOINT_NAMES.iter().enumerate() {
+        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+        let val = before[idx]
+            .map(|q| format!("{q:+.4} rad"))
+            .unwrap_or_else(|| "OFFLINE".to_string());
+        println!(
+            "  [{idx:02}] {name:<10} {}:{can_id}  {val}",
+            ifaces[leg as usize]
+        );
+    }
+
+    // 3-phase 48-frame calibration sequence: SetZero -> zero_sta=1 -> SaveData
+    for phase in 0..3 {
+        if phase > 0 {
+            thread::sleep(Duration::from_millis(2));
+        }
+        for bus in buses.iter_mut() {
+            for can_id in 1u8..=4u8 {
+                let ev = match phase {
+                    0 => RsEvent::set_zero(can_id),
+                    1 => RsEvent::set_zero_sta(can_id, true),
+                    _ => RsEvent::save_data(can_id),
+                };
+                bus.send(ev.encode()?)?;
+            }
+        }
+    }
+
+    let after = sample_positions(buses, 350)?;
+    for bus in buses.iter_mut() {
+        for can_id in 1u8..=4u8 {
+            let _ = bus.send(RsEvent::set_reporting(can_id, false).encode()?);
+        }
+    }
+
+    println!("Joint angles AFTER 48-frame set-zero (SetZero + zero_sta=1 + SaveData):");
+    let mut bad = Vec::new();
+    for (idx, name) in CANONICAL_JOINT_NAMES.iter().enumerate() {
+        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+        match after[idx] {
+            Some(q) => {
+                let mark = if q.abs() <= 0.02 { "OK" } else { "CHECK" };
+                if q.abs() > 0.02 {
+                    bad.push(format!("{name}={q:+.4}"));
+                }
+                println!(
+                    "  [{idx:02}] {name:<10} {}:{can_id}  {q:+.4} rad  [{mark}]",
+                    ifaces[leg as usize]
+                );
+            }
+            None => {
+                bad.push(format!("{name}=OFFLINE"));
+                println!(
+                    "  [{idx:02}] {name:<10} {}:{can_id}  OFFLINE  [WARN]",
+                    ifaces[leg as usize]
+                );
+            }
+        }
+    }
+    if !bad.is_empty() {
+        bail!(
+            "SET_ZERO_INCOMPLETE: motors not verified near 0: {}",
+            bad.join(", ")
+        );
+    }
+    println!("SET_ZERO_OK: all 16 motors zeroed, zero_sta=1 (-pi..pi) set, and SaveData sent.");
+    Ok(())
+}
+
 fn print_joint_table(frame: &ProprioFrame, ifaces: &[String; 4]) -> usize {
     println!(
-        "{:<3} {:<10} {:<9} {:<5} {:<6} {:>9} {:>9} {:>8} {:>7} {:>6} {:<4} {:<4}",
+        "{:<3} {:<10} {:<9} {:<5} {:<6} {:>9} {:>9} {:>8} {:>7} {:>6} {:<4} ERR",
         "IDX",
         "JOINT",
         "BUS:ID",
@@ -222,23 +1060,22 @@ fn print_joint_table(frame: &ProprioFrame, ifaces: &[String; 4]) -> usize {
         "TAU(Nm)",
         "VBUS(V)",
         "TEMP",
-        "MODE",
-        "ERR"
+        "MODE"
     );
     let mut online_count = 0usize;
     for (idx, j) in frame.joints.iter().enumerate() {
         let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
         let bus = &ifaces[leg as usize];
         let model = match thunder_motor_model_for_can_id(can_id) {
-            Some(doso_core::MotorModel::Rs04) => "RS04",
-            Some(doso_core::MotorModel::Rs02) => "RS02",
+            Some(MotorModel::Rs04) => "RS04",
+            Some(MotorModel::Rs02) => "RS02",
             None => "?",
         };
         if j.online {
             online_count += 1;
         }
         println!(
-            "{:<3} {:<10} {:<9} {:<5} {:<6} {:>9.4} {:>9.3} {:>8.3} {:>7.2} {:>5.1}C {:<4} 0x{:02X}",
+            "{:<3} {:<10} {:<9} {:<5} {:<6} {:>9.4} {:>9.3} {:>8.3} {:>7.2} {:>5.1}C {:<4} {}",
             idx,
             CANONICAL_JOINT_NAMES[idx],
             format!("{bus}:{can_id}"),
@@ -250,40 +1087,10 @@ fn print_joint_table(frame: &ProprioFrame, ifaces: &[String; 4]) -> usize {
             j.vbus_v,
             j.temp_c,
             j.status_code,
-            j.error_bits
+            format_motor_faults(j.error_bits, 0, 0)
         );
     }
     online_count
-}
-
-pub fn run_ping(
-    hal: &mut dyn HalBackend,
-    ifaces: &[String; 4],
-    timeout_ms: u64,
-    allow_partial: bool,
-) -> Result<usize> {
-    let t0 = Instant::now();
-    let deadline = Duration::from_millis(timeout_ms.max(100));
-    let mut latest = ProprioFrame::default();
-    while t0.elapsed() < deadline {
-        latest = hal.sample_proprio(elapsed_us(t0));
-        if latest.online_mask() == 0xFFFF && t0.elapsed() >= Duration::from_millis(250) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    let online = print_joint_table(&latest, ifaces);
-    let diag = hal.diagnostics();
-    println!(
-        "PING_SUMMARY: backend={} online={online}/{NUM_JOINTS} imu_online={} rx_frames={} tx_frames={}",
-        diag.backend_name, latest.imu.online, diag.rx_frames, diag.tx_frames
-    );
-    if !allow_partial && online < NUM_JOINTS {
-        bail!(
-            "Only {online}/{NUM_JOINTS} motors responded within {timeout_ms}ms (pass --allow-partial to ignore missing motors)"
-        );
-    }
-    Ok(online)
 }
 
 pub fn run_joints(
@@ -376,7 +1183,6 @@ pub fn run_verify_legs(
     timeout_s: u64,
 ) -> Result<()> {
     let t0 = Instant::now();
-    // Collect baseline angles while motors remain strictly disabled.
     let mut baseline = ProprioFrame::default();
     for _ in 0..10 {
         baseline = hal.sample_proprio(elapsed_us(t0));
@@ -453,7 +1259,7 @@ pub fn run_wheel_test(
     let (safe_dq, safe_kd) = validate_wheel_test_params(dq, kd, confirmed)?;
     let mut gate = SafetyGate::new(SafetyConfig {
         allow_motor_enable: true,
-        min_upright_cos: -1.0, // suspended orientation may tilt slightly
+        min_upright_cos: -1.0,
         ..SafetyConfig::default()
     });
     let t0 = Instant::now();
@@ -470,7 +1276,6 @@ pub fn run_wheel_test(
             let now_us = elapsed_us(t0);
             let p = hal.sample_proprio(now_us);
             let mut cmd = passive_damping_cmd(1.5, 0.5);
-            // Hold leg joints gently at initial angles while spinning selected wheels with kp = 0.0
             for i in 0..NUM_LEGS {
                 cmd.0[i] = MitTarget {
                     q: p0.joints[i].q,
@@ -503,7 +1308,6 @@ pub fn run_wheel_test(
         Ok(())
     })();
 
-    // Always damp & disable motors before returning
     let _ = hal.disable_motors(false);
     run_res?;
     println!("WHEEL_TEST_OK: wheels stopped and motors disabled.");
@@ -566,7 +1370,6 @@ pub fn run_joint_jog(
         for step in 0..=steps {
             let now_us = elapsed_us(t0);
             let p = hal.sample_proprio(now_us);
-            // Smooth triangle wave: 0 -> +delta -> 0 so joint always returns to q0
             let frac = step as f64 / steps as f64;
             let s = if frac <= 0.5 {
                 frac * 2.0
@@ -601,39 +1404,121 @@ pub fn run_joint_jog(
     Ok(())
 }
 
-pub fn run_set_zero(hal: &mut dyn HalBackend, ifaces: &[String; 4], confirmed: bool) -> Result<()> {
-    if !confirmed {
-        bail!(
-            "Refusing to write mechanical zero without `--i-confirm-calibrate-zero` (verify physical zero jig first!)"
-        );
-    }
-    let t0 = Instant::now();
-    let p = hal.sample_proprio(elapsed_us(t0));
-    println!("Current leg angles BEFORE set-zero:");
-    for (idx, joint_name) in CANONICAL_JOINT_NAMES.iter().enumerate().take(NUM_LEGS) {
-        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
-        println!(
-            "  idx={idx:<2} {:<10} {}:{} q={:+.4} rad online={}",
-            joint_name, ifaces[leg as usize], can_id, p.joints[idx].q, p.joints[idx].online
-        );
-    }
-    hal.disable_motors(false)?;
-    hal.calibrate_set_zero()?;
-    println!("SET_ZERO_OK: 12 leg joints zero-calibrated.");
-    Ok(())
-}
-
 pub fn run_hw(args: HwArgs) -> Result<()> {
     let ifaces = parse_can_ifaces(&args.can_ifaces)?;
     match args.action {
+        HwCommand::Scan {
+            bus,
+            min_id,
+            max_id,
+            delay_ms,
+            no_version,
+        } => {
+            let targets: Vec<(String, u8)> = if let Some(b) = bus {
+                vec![(b, 0)]
+            } else {
+                ifaces
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.clone(), i as u8))
+                    .collect()
+            };
+            println!(
+                "{:<8} {:<6} {:<18} {:<24} FW",
+                "BUS", "CAN_ID", "MCU_HEX", "MCU_DEC"
+            );
+            let mut total = 0usize;
+            for (name, leg_idx) in targets {
+                match open_raw_bus(args.backend, &name, leg_idx) {
+                    Ok(mut raw_bus) => {
+                        let found =
+                            run_scan_bus(raw_bus.as_mut(), min_id, max_id, delay_ms, !no_version)?;
+                        for item in found {
+                            total += 1;
+                            println!(
+                                "{:<8} {:<6} {:<18} {:<24} {}",
+                                item.bus,
+                                item.device.can_id,
+                                item.device.mcu_hex(),
+                                item.device.mcu_dart_decimal(),
+                                item.version
+                                    .map(|v| v.display_string())
+                                    .unwrap_or_else(|| "-".to_string())
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("WARN: cannot open {name}: {e}");
+                    }
+                }
+            }
+            println!("SCAN_SUMMARY: found={total} range={min_id}..={max_id}");
+        }
+        HwCommand::SetId {
+            bus,
+            from,
+            to,
+            expected_mcu,
+        } => {
+            let mut raw_bus = open_raw_bus(args.backend, &bus, 0)?;
+            run_set_id(
+                raw_bus.as_mut(),
+                from,
+                to,
+                expected_mcu.as_deref(),
+                Duration::from_millis(250),
+            )?;
+        }
         HwCommand::Ping {
             timeout_ms,
             allow_partial,
         } => {
-            // Enable reporting query frames (TX enabled for bringup/Vbus, motors stay disabled)
-            let mut hal = open_hal(args.backend, &ifaces, true)?;
-            let _ = hal.disable_motors(false);
-            run_ping(hal.as_mut(), &ifaces, timeout_ms, allow_partial)?;
+            let mut buses: [Option<Box<dyn RawCanBus>>; 4] = [None, None, None, None];
+            let mut opened_any = false;
+            for (i, iface) in ifaces.iter().enumerate() {
+                match open_raw_bus(args.backend, iface, i as u8) {
+                    Ok(b) => {
+                        buses[i] = Some(b);
+                        opened_any = true;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "WARN: cannot open {} ({iface}): {e}",
+                            LegId::from_index(i).unwrap().label()
+                        );
+                    }
+                }
+            }
+            if !opened_any {
+                bail!("Failed to open any CAN interface from {:?}", ifaces);
+            }
+            run_ping_buses(&mut buses, &ifaces, timeout_ms, allow_partial)?;
+        }
+        HwCommand::Param { bus, id, op } => {
+            let mut raw_bus = open_raw_bus(args.backend, &bus, 0)?;
+            run_param(raw_bus.as_mut(), id, &op)?;
+        }
+        HwCommand::ClearFault { bus, id } => {
+            if let Some(bus_name) = bus {
+                let raw_bus = open_raw_bus(args.backend, &bus_name, 0)?;
+                let ids: Vec<u8> = match id {
+                    Some(single) => vec![single],
+                    None => vec![1, 2, 3, 4],
+                };
+                let mut single_bus = [Some(raw_bus)];
+                run_clear_fault_buses(&mut single_bus, &ids)?;
+            } else {
+                let mut buses: Vec<Option<Box<dyn RawCanBus>>> = ifaces
+                    .iter()
+                    .enumerate()
+                    .map(|(i, iface)| open_raw_bus(args.backend, iface, i as u8).ok())
+                    .collect();
+                let ids: Vec<u8> = match id {
+                    Some(single) => vec![single],
+                    None => vec![1, 2, 3, 4],
+                };
+                run_clear_fault_buses(&mut buses, &ids)?;
+            }
         }
         HwCommand::Joints {
             count,
@@ -831,8 +1716,12 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
                     "Refusing to write mechanical zero without `--i-confirm-calibrate-zero` (verify physical zero jig first!)"
                 );
             }
-            let mut hal = open_hal(args.backend, &ifaces, true)?;
-            run_set_zero(hal.as_mut(), &ifaces, i_confirm_calibrate_zero)?;
+            let b0 = open_raw_bus(args.backend, &ifaces[0], 0)?;
+            let b1 = open_raw_bus(args.backend, &ifaces[1], 1)?;
+            let b2 = open_raw_bus(args.backend, &ifaces[2], 2)?;
+            let b3 = open_raw_bus(args.backend, &ifaces[3], 3)?;
+            let mut buses = [b0, b1, b2, b3];
+            run_set_zero_buses(&mut buses, &ifaces, i_confirm_calibrate_zero)?;
         }
     }
     Ok(())
@@ -841,27 +1730,118 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use doso_hal::BenchMotorNode;
 
     #[test]
-    fn bench_ping_voltage_and_safety_gates_pass() {
+    fn bench_scan_set_id_ping_param_clear_fault_and_set_zero_pass() {
         let ifaces = parse_can_ifaces("can0,can2,can1,can3").unwrap();
-        let mut hal = BenchNullHal::new(true);
-        let online = run_ping(&mut hal, &ifaces, 260, false).unwrap();
+
+        // 1. Scan factory-default ID 127 + existing ID 2 on one bus
+        let mut m127 = BenchMotorNode::default_thunder(0, 127);
+        m127.mcu_id = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let m2 = BenchMotorNode::default_thunder(0, 2);
+        let mut bus = BenchCanBus::new("can0", vec![m127, m2]);
+
+        let scanned = run_scan_bus(&mut bus, 0, 127, 0, true).unwrap();
+        assert_eq!(scanned.len(), 2);
+        assert_eq!(scanned[0].device.can_id, 2);
+        assert_eq!(scanned[1].device.can_id, 127);
+        assert_eq!(scanned[1].version.unwrap().display_string(), "0.4.1.29");
+
+        // 2. set-id rejects collision (127 -> 2 already occupied) and wrong MCU guard
+        assert!(run_set_id(&mut bus, 127, 2, None, Duration::from_millis(30)).is_err());
+        assert!(run_set_id(
+            &mut bus,
+            127,
+            1,
+            Some("DEADBEEF"),
+            Duration::from_millis(30)
+        )
+        .is_err());
+
+        // 3. set-id succeeds (127 -> 1) with matching hex MCU guard and re-verifies on bus
+        let updated = run_set_id(
+            &mut bus,
+            127,
+            1,
+            Some("1122334455667788"),
+            Duration::from_millis(30),
+        )
+        .unwrap();
+        assert_eq!(updated.can_id, 1);
+        assert_eq!(updated.mcu_hex(), "1122334455667788");
+
+        // 4. param get/set/save roundtrip (including u8 zero_sta, f32 add_offset, u16 epscan_time)
+        run_param(
+            &mut bus,
+            1,
+            &ParamAction::Set {
+                key: "add_offset".into(),
+                value: "0.25".into(),
+                save: true,
+            },
+        )
+        .unwrap();
+        assert!(bus.motors[0].saved_to_flash);
+        let read_off = query_param_on_bus(&mut bus, 1, RsKey::AddOffset, Duration::from_millis(80))
+            .unwrap()
+            .unwrap();
+        assert!((read_off.as_f32().unwrap() - 0.25).abs() < 1e-5);
+        run_param(&mut bus, 1, &ParamAction::Get { key: "all".into() }).unwrap();
+
+        // 5. clear-fault clears simulated compressed error bits
+        bus.motors[0].error_bits = 1 << 2; // overTemperature
+        let mut single: [Option<Box<dyn RawCanBus>>; 1] = [Some(Box::new(bus))];
+        run_clear_fault_buses(&mut single, &[1, 2]).unwrap();
+
+        // 6. Full 4-bus upgraded ping (DeviceId + Version + active reporting + Vbus)
+        let mut ping_buses: [Option<Box<dyn RawCanBus>>; 4] = [
+            Some(Box::new(BenchCanBus::thunder_leg(&ifaces[0], 0))),
+            Some(Box::new(BenchCanBus::thunder_leg(&ifaces[1], 1))),
+            Some(Box::new(BenchCanBus::thunder_leg(&ifaces[2], 2))),
+            Some(Box::new(BenchCanBus::thunder_leg(&ifaces[3], 3))),
+        ];
+        let online = run_ping_buses(&mut ping_buses, &ifaces, 160, false).unwrap();
         assert_eq!(online, NUM_JOINTS);
 
-        let (min_v, max_v) = run_voltage(&mut hal, &ifaces, 16).unwrap();
-        assert!(
-            min_v >= 40.0 && max_v <= 60.0,
-            "vbus out of range: {min_v}..{max_v}"
-        );
+        // 7. 48-frame 3-phase set-zero zeroes non-zero angles, sets zero_sta=1, and saves to flash!
+        let mut z0 = BenchCanBus::thunder_leg(&ifaces[0], 0);
+        let mut z1 = BenchCanBus::thunder_leg(&ifaces[1], 1);
+        let mut z2 = BenchCanBus::thunder_leg(&ifaces[2], 2);
+        let mut z3 = BenchCanBus::thunder_leg(&ifaces[3], 3);
+        for b in [&mut z0, &mut z1, &mut z2, &mut z3] {
+            for m in &mut b.motors {
+                m.position = 0.75;
+                m.params.insert(RsKey::ZeroSta as u16, RsParamValue::U8(0));
+                m.saved_to_flash = false;
+            }
+        }
+        let mut zero_buses: [Box<dyn RawCanBus>; 4] =
+            [Box::new(z0), Box::new(z1), Box::new(z2), Box::new(z3)];
+        assert!(run_set_zero_buses(&mut zero_buses, &ifaces, false).is_err());
+        run_set_zero_buses(&mut zero_buses, &ifaces, true).unwrap();
+        for b in &mut zero_buses {
+            for id in 1u8..=4u8 {
+                let zs =
+                    query_param_on_bus(b.as_mut(), id, RsKey::ZeroSta, Duration::from_millis(80))
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(zs, RsParamValue::U8(1));
+                let pos =
+                    query_param_on_bus(b.as_mut(), id, RsKey::MechPos, Duration::from_millis(80))
+                        .unwrap()
+                        .unwrap();
+                assert!(pos.as_f32().unwrap().abs() < 1e-4);
+            }
+        }
 
-        // Safety confirmation locks must refuse unconfirmed motor tests & set-zero
+        // 8. Voltage + wheel-test + joint-jog safety gates
+        let mut hal = BenchNullHal::new(true);
+        let (min_v, max_v) = run_voltage(&mut hal, &ifaces, 16).unwrap();
+        assert!(min_v >= 40.0 && max_v <= 60.0);
         assert!(validate_wheel_test_params(2.0, 0.5, false).is_err());
         assert!(validate_joint_jog_params(0, 0.1, 20.0, 2.0, false).is_err());
         assert!(validate_joint_jog_params(12, 0.1, 20.0, 2.0, true).is_err());
-        assert!(run_set_zero(&mut hal, &ifaces, false).is_err());
-
-        // Clamping checks
         let (dq, kd) = validate_wheel_test_params(99.0, 99.0, true).unwrap();
         assert_eq!(dq, MAX_SAFE_WHEEL_TEST_DQ);
         assert_eq!(kd, MAX_SAFE_WHEEL_TEST_KD);
@@ -869,8 +1849,6 @@ mod tests {
         assert_eq!(delta, -MAX_SAFE_JOG_DELTA_RAD);
         assert_eq!(kp, MAX_SAFE_JOG_KP);
         assert_eq!(jkd, MAX_SAFE_JOG_KD);
-
-        // Confirmed benchtop wheel-test & joint-jog pass cleanly and leave motors disabled
         run_wheel_test(&mut hal, LegSelector::Fr, 2.0, 0.5, 200, true).unwrap();
         run_joint_jog(&mut hal, 0, 0.1, 20.0, 2.0, 400, true).unwrap();
         assert!(hal.motor_disable_confirmed());
