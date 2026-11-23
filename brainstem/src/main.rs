@@ -88,8 +88,8 @@ struct Args {
     #[arg(long, env = "DOSO_DEVICE_ID", default_value = "THUNDER-RUST-001")]
     device_id: String,
 
-    #[arg(long, env = "DOSO_FIRMWARE_VERSION", default_value = "v0.0.1")]
-    firmware_version: String,
+    #[arg(long, env = "DOSO_FIRMWARE_VERSION")]
+    firmware_version: Option<String>,
 
     #[arg(long, env = "DOSO_RELEASE_ID")]
     release_id: Option<String>,
@@ -239,6 +239,55 @@ fn optional_listen_addr(raw: &str) -> Option<&str> {
     } else {
         Some(trimmed)
     }
+}
+
+fn read_manifest_version_near_exe(exe_path: &Path) -> Option<(String, Option<String>)> {
+    let manifest_path = exe_path.parent()?.parent()?.join("manifest.json");
+    let raw = std::fs::read_to_string(manifest_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let version = val
+        .get("version")
+        .or_else(|| val.get("release"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)?;
+    let release_id = val
+        .get("release_id")
+        .or_else(|| val.get("release"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some((version, release_id))
+}
+
+fn resolve_runtime_version(
+    cli_fw: Option<&str>,
+    cli_release_id: Option<&str>,
+    exe_path: Option<&Path>,
+) -> (String, String) {
+    let manifest_meta = exe_path.and_then(read_manifest_version_near_exe);
+    let manifest_ver = manifest_meta.as_ref().map(|(v, _)| v.clone());
+    let manifest_rel = manifest_meta.and_then(|(_, r)| r);
+
+    // Sibling release `manifest.json` takes precedence over static fallback so OTA swaps
+    // update `/health` version automatically without editing `/etc/doso/brainstem.env`.
+    let version = manifest_ver
+        .or_else(|| {
+            cli_fw
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION")));
+    let release_id = cli_release_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(manifest_rel)
+        .unwrap_or_else(|| version.clone());
+    (version, release_id)
 }
 
 #[tokio::main]
@@ -409,6 +458,13 @@ async fn main() -> Result<()> {
         (None, None)
     };
 
+    let current_exe = std::env::current_exe().ok();
+    let (resolved_version, resolved_release_id) = resolve_runtime_version(
+        args.firmware_version.as_deref(),
+        args.release_id.as_deref(),
+        current_exe.as_deref(),
+    );
+
     // 3. Start unified customer-facing `doso.v1` BaseGateway (:5052) in the SAME single process!
     let gw_listener = TcpListener::bind(&args.gateway_listen).await?;
     let askme_cfg = args.askme_endpoint.as_ref().map(|ep| AskMeVoiceConfig {
@@ -423,7 +479,7 @@ async fn main() -> Result<()> {
         listen_addr: args.gateway_listen.clone(),
         robot_id: Some(args.device_id.clone()),
         robot_model: "thunder".into(),
-        firmware_version: args.firmware_version.clone(),
+        firmware_version: resolved_version.clone(),
         shm_enabled: args.shm_enabled,
         shm_proprio_name: args.shm_proprio_name.clone(),
         shm_cmd_name: args.shm_cmd_name.clone(),
@@ -437,22 +493,17 @@ async fn main() -> Result<()> {
         gw_shutdown_rx,
     )
     .await?;
-    info!(addr = %gw_addr, "Unified doso.v1 Base Gateway listening (single-process Rust)");
+    info!(addr = %gw_addr, version = %resolved_version, "Unified doso.v1 Base Gateway listening (single-process Rust)");
 
     // 4. Start <10s Zero-Restart Policy Hot-Deploy & `/health` HTTP API (:5054)
     let admin_listener = TcpListener::bind(&args.admin_listen).await?;
     let admin_addr = admin_listener.local_addr()?;
-    let release_id = args
-        .release_id
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| args.firmware_version.clone());
     let hot_cfg = HotDeployConfig {
         packages_dir: Some(args.packages_dir.clone()),
         admin_token: args.admin_token.clone(),
         boot_id: boot_id.clone(),
-        version: args.firmware_version.clone(),
-        release_id,
+        version: resolved_version,
+        release_id: resolved_release_id,
         health_signing_key_path: args.health_signing_key.clone(),
     };
     let router = build_hot_deploy_router_with_config(shared.clone(), hot_cfg);
@@ -519,4 +570,31 @@ async fn main() -> Result<()> {
     }
     let _ = tokio::time::timeout(Duration::from_secs(2), bs_handle).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sibling_manifest_json_overrides_default_version_for_ota() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_exe = bin_dir.join("doso-brainstem");
+        std::fs::write(&fake_exe, b"").unwrap();
+        std::fs::write(
+            tmp.path().join("manifest.json"),
+            r#"{"release":"v0.0.2","version":"v0.0.2"}"#,
+        )
+        .unwrap();
+
+        let (ver, rel) = resolve_runtime_version(Some("v0.0.1"), None, Some(&fake_exe));
+        assert_eq!(ver, "v0.0.2");
+        assert_eq!(rel, "v0.0.2");
+
+        let (fallback_ver, fallback_rel) = resolve_runtime_version(Some("v0.0.1"), None, None);
+        assert_eq!(fallback_ver, "v0.0.1");
+        assert_eq!(fallback_rel, "v0.0.1");
+    }
 }

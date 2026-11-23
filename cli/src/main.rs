@@ -1,3 +1,5 @@
+mod hw;
+
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -12,12 +14,16 @@ use tokio::net::TcpStream;
 #[derive(Debug, Parser)]
 #[command(
     name = "doso-cli",
-    about = "Fast <10s zero-restart policy deployment CLI for DOSO Brainstem"
+    about = "Unified policy hot-deploy & hardware/motor diagnostic CLI for DOSO Brainstem"
 )]
 struct Cli {
     /// Policy admin HTTP endpoint (`host:port` or `http://host:port`).
     #[arg(long, env = "DOSO_ADMIN_URL", default_value = "http://127.0.0.1:5054")]
     admin_url: String,
+
+    /// Optional Bearer token for authenticated `:5054` policy endpoints.
+    #[arg(long, env = "DOSO_POLICY_ADMIN_TOKEN")]
+    admin_token: Option<String>,
 
     #[command(subcommand)]
     cmd: Command,
@@ -27,6 +33,8 @@ struct Cli {
 enum Command {
     /// List loaded policies and slot bindings on the robot.
     List,
+    /// Query `/health` on `:5054` (boot_id, version, readiness, active profile).
+    Health,
     /// Inspect `policy.yaml` dimensions, joint mapping, and (if ONNX is present) warmup + Golden parity.
     Inspect { pkg_dir: PathBuf },
     /// Locally validate `policy.yaml` + ONNX + `golden.json` before uploading.
@@ -46,6 +54,8 @@ enum Command {
         #[arg(long)]
         slot: String,
     },
+    /// Direct motor, CAN bus, IMU, YunZhuo remote, and calibration diagnostics (`doso-cli hw ...`).
+    Hw(hw::HwArgs),
 }
 
 fn joint_order_name(joint_map: &[usize; 16]) -> &'static str {
@@ -76,14 +86,20 @@ async fn raw_http(
     admin_url: &str,
     path: &str,
     json_body: Option<&str>,
+    bearer_token: Option<&str>,
 ) -> Result<(u16, String)> {
     let (addr, host_hdr) = parse_host_port(admin_url)?;
     let mut stream = TcpStream::connect(&addr)
         .await
         .with_context(|| format!("failed connecting to {addr}"))?;
     let body_bytes = json_body.unwrap_or("").as_bytes();
+    let auth_hdr = bearer_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body_bytes.len()
     );
     stream.write_all(req.as_bytes()).await?;
@@ -115,12 +131,20 @@ fn esc_json(s: &str) -> String {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let token = cli.admin_token.as_deref();
     match cli.cmd {
         Command::List => {
-            let (code, body) = raw_http("GET", &cli.admin_url, "/v1/policies", None).await?;
+            let (code, body) = raw_http("GET", &cli.admin_url, "/v1/policies", None, token).await?;
             println!("HTTP {code}: {body}");
             if code >= 400 {
                 bail!("List failed with HTTP {code}");
+            }
+        }
+        Command::Health => {
+            let (code, body) = raw_http("GET", &cli.admin_url, "/health", None, None).await?;
+            println!("HTTP {code}: {body}");
+            if code >= 400 {
+                bail!("Health check failed with HTTP {code}");
             }
         }
         Command::Inspect { pkg_dir } => {
@@ -233,8 +257,14 @@ async fn main() -> Result<()> {
                 shadow_frames,
                 activate
             );
-            let (code, body) =
-                raw_http("POST", &cli.admin_url, "/v1/policies/push", Some(&payload)).await?;
+            let (code, body) = raw_http(
+                "POST",
+                &cli.admin_url,
+                "/v1/policies/push",
+                Some(&payload),
+                token,
+            )
+            .await?;
             println!(
                 "HOT_DEPLOY_RESULT (HTTP {code}, {:.1}ms): {body}",
                 t0.elapsed().as_secs_f64() * 1000.0
@@ -250,12 +280,16 @@ async fn main() -> Result<()> {
                 &cli.admin_url,
                 "/v1/policies/rollback",
                 Some(&payload),
+                token,
             )
             .await?;
             println!("ROLLBACK_RESULT (HTTP {code}): {body}");
             if code >= 400 {
                 bail!("Rollback failed (HTTP {code})");
             }
+        }
+        Command::Hw(hw_args) => {
+            hw::run_hw(hw_args)?;
         }
     }
     Ok(())

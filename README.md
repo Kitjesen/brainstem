@@ -38,6 +38,29 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+## 硬件与电机装调测试（`doso-cli hw`）
+
+```bash
+# 1. 拉起 4 路 1Mbps SocketCAN + 绑定 /dev/imu 与 /dev/yunzhuo
+sudo python3 deploy/can-up.py
+sudo bash deploy/setup-udev.sh --list
+
+# 2. 只读扫描 16 个电机在线状态、关节角、电压、IMU 与遥控器
+doso-cli hw ping
+doso-cli hw voltage
+doso-cli hw joints --count 10
+doso-cli hw verify-legs          # 失能状态下手动扳腿核对 FR/FL/RR/RL 线序
+doso-cli hw imu
+doso-cli hw remote
+
+# 3. 悬空带限幅与安全锁单轴/轮毂测试（必须显式确认已悬空，结束自动失能）
+doso-cli hw wheel-test --leg fr --dq 2.0 --kd 0.5 --i-confirm-robot-is-suspended
+doso-cli hw joint-jog --joint 0 --delta-rad 0.12 --i-confirm-robot-is-suspended
+
+# 4. 零位标定（需先就位工装并显式确认）
+doso-cli hw set-zero --i-confirm-calibrate-zero
+```
+
 ## 一条命令热推新模型
 
 ```bash
