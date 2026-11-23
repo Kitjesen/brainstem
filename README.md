@@ -1,445 +1,49 @@
-# brainstem
+# DOSO Brainstem (Pure Rust v3.0.0)
 
-四足机器人控制系统。基于 ONNX 强化学习推理，支持真实硬件和 MuJoCo 仿真两种运行模式。
+单进程、硬实时、声明式策略热部署的四足轮腿机器人主控运行时（全面取代旧版 Dart Brainstem）。
 
-## 快速开始
+> 历史 Dart v2 代码已完整归档于不可变标签 [`v2.2.0-dart-final`](../../tree/v2.2.0-dart-final)（以及 `archive/dart-bodyheightctrl`、`archive/dart-sync-w5-recovery`）。
 
-```bash
-# 安装依赖（需要 Flutter SDK，因为 workspace 含 sirius）
-flutter pub get
+## 架构与目录（扁平两层 Rust Workspace）
 
-# 代码检查（strict 模式）
-dart analyze han_dog_brain/ han_dog/
-
-# 运行测试（232 个）
-dart test han_dog/ han_dog_brain/ frequency_watch/ skinny_dog_algebra/
-```
-
-### 新机器一键部署
-
-```bash
-sudo bash scripts/setup_brainstem.sh
-```
-
-自动完成：USB 串口驱动、CAN 接口自启、libcserialport 编译、libpcanbasic/libonnxruntime 链接、Dart SDK 检查。
-
-### 真机运行
-
-```bash
-# 遥控器 + IMU + 电机全接好
-HAN_DOG_IMU_PORT=/dev/imu dart run han_dog/bin/han_dog.dart
-
-# 无遥控器（gRPC-only 模式，遥控器可选）
-HAN_DOG_IMU_PORT=/dev/imu dart run han_dog/bin/han_dog.dart
-```
-
-### MuJoCo 仿真
-
-```bash
-# 终端 1: Dart server
-dart run han_dog/bin/server.dart
-
-# 终端 2: MuJoCo 闭环测试
-python sim/walk_test.py --vx 0.5 --duration 5
-python sim/walk_test.py --vx 0.5 --render   # 带可视化
-python sim/walk_test.py --host 192.168.66.190  # 连接远程 Dart server
-```
-
-### 诊断工具
-
-```bash
-dart run han_dog/bin/ping.dart            # 16 电机连接检测
-dart run han_dog/bin/calibrate_can.dart   # CAN 通道↔腿映射校准（手动转关节）
-dart run han_dog/bin/ping_raw.dart        # 原始 4 路 CAN 全扫描
-dart run han_dog/bin/test_grpc.dart       # gRPC 接口测试
-```
-
----
-
-## 代码结构
-
-```
+```text
 brainstem/
-├── han_dog/                          ← 主程序包
-│   ├── bin/
-│   │   ├── han_dog.dart              ← 真机主程序（50Hz Timer 驱动）
-│   │   ├── server.dart               ← 仿真主程序（MuJoCo gRPC 驱动）
-│   │   ├── ping.dart                 ← 电机连接诊断
-│   │   ├── ping_raw.dart             ← 原始 CAN 全扫描
-│   │   ├── calibrate_can.dart        ← CAN↔腿映射校准
-│   │   └── test_grpc.dart            ← gRPC 接口测试
-│   ├── lib/src/
-│   │   ├── app/                      ← 应用层（配置、监控、策略管理）
-│   │   │   ├── config.dart           ←   环境变量配置
-│   │   │   ├── profile_manager.dart  ←   策略热加载（每 30s 扫描）
-│   │   │   ├── motor_health.dart     ←   电机健康管理（故障检测+恢复）
-│   │   │   └── monitoring.dart       ←   传感器监控、调试 TUI
-│   │   ├── server/                   ← gRPC 服务层
-│   │   │   ├── unified_cms_server.dart ← 统一 gRPC 服务（仿真/硬件通用）
-│   │   │   ├── gain_manager.dart     ←   PD 增益管理（按状态自动切换）
-│   │   │   ├── proto_convert.dart    ←   Dart ↔ Protobuf 转换
-│   │   │   └── sim_sensor.dart       ←   仿真传感器（SimSensorService）
-│   │   ├── control_arbiter.dart      ← 控制权仲裁（遥控器优先级 > gRPC）
-│   │   ├── real_control_dog.dart     ← YUNZHUO 遥控器桥接（速度强关联，无衰减）
-│   │   ├── real_controller.dart      ← YUNZHUO 串口驱动（SBUS 协议）
-│   │   ├── real_imu.dart             ← HI91 IMU 驱动（CP210x）
-│   │   └── real_joint.dart           ← Robstride 电机驱动（PCAN/SocketCAN）
-│   ├── profiles/                     ← 策略配置
-│   │   ├── default.json              ←   默认策略（standingPose/kp/kd/modelPath）
-│   │   └── mini.json                 ←   Mini Dog 策略
-│   └── test/                         ← 测试
-│
-├── han_dog_brain/                    ← 推理核心（纯逻辑，无网络/硬件依赖）
-│   ├── lib/src/
-│   │   ├── brain.dart                ← Brain facade（外层只与它交互）
-│   │   ├── cms/                      ← FSM 状态机（Zero→Grounded→Standing→Walking）
-│   │   ├── behaviour.dart            ← 行为层（Walk/StandUp/SitDown/Idle/Gesture）
-│   │   ├── observation_builder.dart  ← 57 维观测张量构建（与 Isaac Lab 训练对齐）
-│   │   ├── gesture.dart              ← 动作 SDK（关键帧插值、动作库）
-│   │   ├── memory.dart               ← 历史帧滑动窗口（historySize=5）
-│   │   ├── model_info.dart           ← ONNX 模型元数据推断
-│   │   └── sensor.dart               ← 接口定义（ImuService/JointService）
-│   └── test/
-│
-├── pcan/                             ← CAN 通信包
-│   └── lib/src/
-│       ├── pcan.dart                 ← 自动选择后端（PCAN Basic / SocketCAN）
-│       ├── socketcan.dart            ← Linux SocketCAN 后端（AF_CAN socket）
-│       ├── pcan_library.dart         ← PCAN Basic FFI 绑定
-│       └── pcan_basic.dart           ← PCAN Basic API 封装
-│
-├── skinny_dog_algebra/               ← 数学库（JointsMatrix 16 关节矩阵）
-├── onnx_runtime/                     ← ONNX 推理 FFI 绑定
-├── serial_port/                      ← 串口通信（CSerialPort FFI）
-├── robo_device/                      ← 设备抽象（PcanController/SerialPortController）
-├── robo_device_proto/                ← 设备协议（Robstride/HiPNUC/YUNZHUO 编解码）
-├── frequency_watch/                  ← 频率统计工具
-├── han_dog_message/                  ← Protobuf/gRPC 协议（protoc 生成，勿手改）
-├── protoframe/                       ← 帧协议解析
-│
-├── sim/                              ← MuJoCo 仿真
-│   ├── robot/                        ← 机器人模型（URDF/XML/STL）
-│   │   ├── quadruped.xml             ←   MuJoCo 模型
-│   │   ├── quadruped.urdf            ←   URDF 模型
-│   │   └── meshes/                   ←   STL 模型文件
-│   ├── scripts/                      ← Python 仿真脚本
-│   │   ├── verify_gestures.py        ←   动作验证（离线，不走 gRPC）
-│   │   ├── walk_ref.py               ←   参考步态
-│   │   ├── xbox_remote.py            ←   Xbox 手柄远程控制真机
-│   │   └── xbox_config.py            ←   Xbox 配置工具
-│   └── model/                        ← 仿真用 ONNX 策略
-│
-├── sirius/                           ← Flutter 桌面控制 App
-├── scripts/                          ← 部署脚本
-│   └── setup_brainstem.sh            ← 一键部署（新机器跑一次即可）
-├── docs/                             ← 文档归档
-│   ├── HANDOFF_CMS_APP_SYNC_*.md     ←   工作交接记录
-│   └── sim_archive/                  ←   旧仿真脚本存档
-├── _archive/                         ← 旧版代码/资源归档（untracked，不入 git）
-└── CLAUDE.md                         ← AI 工作指南
+├── Cargo.toml                  # Rust Workspace (thin-LTO + strip release)
+├── core/                       # L0 (doso-core) 16 轴运动学、FSM、控制租约仲裁
+├── hal/                        # L1 (doso-hal) SocketCAN RS04/RS02、Hi91 IMU、云卓、Bench/Replay
+├── safety/                     # L2 (doso-safety) #![forbid(unsafe_code)] 唯一硬件下发门控
+├── policy/                     # L3 (doso-policy) blocks.rs 积木总表、预绑零分配 ORT、Golden/Shadow
+├── brain/                      # L4 (doso-brain) 200Hz/50Hz 主控、动作库、站高、11 阶段跌倒恢复
+├── brainstem/                  # (doso-brainstem) 单进程服务 (:5052 / :5054 / :13145 / :13146 / SHM)
+├── cli/                        # (doso-cli) 策略校验、热推送与一键回滚 CLI
+├── deploy/                     # 板端 /opt/doso + /etc/doso + Core 4-5 硬实时配置
+├── models/packages/            # 4 套声明式基准策略包 (flat_w5 / stairs_cts_v39 / height_v2 / recovery_v89)
+└── tools/export_doso_policy.py # 一条命令自动嗅探 ONNX -> 生成 Golden -> 零重启热推送
 ```
 
----
+## 核心特性
 
-## 架构
+- **单进程全栈 Rust**：集成 `:5052`（DOSO-SDK Base Gateway）、`:5054`（策略热部署与 `/health` OTA 健康门禁）、`:13145`（兼容 gRPC）、`:13146`（只读状态给 `doso-cloud-link`）、`/dev/shm/doso_proprio_v1`（`MAP_POPULATE + mlock` 无锁共享内存）与 AskMe 语音代理。
+- **硬实时确定性**：`mlockall` + 主控线程 `SCHED_FIFO 80` + `clock_nanosleep(TIMER_ABSTIME)` + 预绑零分配 `OrtValue`；无锁 Shadow 评估不阻塞 200Hz 主控环。
+- **零重启毫秒级热推策略**：热推模型经 SHA-256 + Golden（`< 1e-4`）+ 50 帧影子试跑后原子生效并落盘持久化，支持一键回滚。
 
-### 分层设计
-
-```
-┌─────────────────────────────────────────────────────┐
-│  入口层                                              │
-│  han_dog.dart（真机 50Hz）  server.dart（仿真 gRPC）  │
-├─────────────────────────────────────────────────────┤
-│  gRPC 服务层                                         │
-│  UnifiedCmsServer · ControlArbiter · ProfileManager  │
-├─────────────────────────────────────────────────────┤
-│  硬件适配层                                          │
-│  RealImu(Hi91) · RealJoint(Robstride) · RealController│
-│  SimSensorService（仿真模式替代）                      │
-├─────────────────────────────────────────────────────┤
-│  推理核心（han_dog_brain，纯逻辑无硬件依赖）          │
-│  Brain · FSM(M) · Behaviour · ObservationBuilder     │
-│  Gesture SDK · Memory · ONNX Runtime                 │
-├─────────────────────────────────────────────────────┤
-│  通信层                                              │
-│  pcan（PCAN Basic / SocketCAN 自动切换）              │
-│  serial_port（CSerialPort FFI）                      │
-├─────────────────────────────────────────────────────┤
-│  基础层                                              │
-│  skinny_dog_algebra · onnx_runtime · frequency_watch │
-└─────────────────────────────────────────────────────┘
-```
-
-**核心原则**：Brain 不知道自己跑在真机还是仿真——所有硬件差异在传感器接口层隔离。
-
-### 数据流
-
-```
-传感器 → ImuService/JointService
-              ↓
-ObservationBuilder.build(History) → 57 维 float[]
-              ↓
-      ONNX policy 推理 → 16 维 action
-              ↓
-   toRealAction(action) → 关节目标角度
-              ↓
-MotorService.sendAction() → CAN 总线 / MuJoCo
-```
-
-### 观测张量布局（57 维，与 Isaac Lab 训练对齐）
-
-```
-obs[0:3]   = gyroscope × 0.25          (body frame 角速度)
-obs[3:6]   = projectedGravity          (body frame 重力投影)
-obs[6:9]   = command [vx, vy, vyaw]    (速度命令)
-obs[9:25]  = jointPosition - standing  (关节位置偏差，foot 归零)
-obs[25:41] = jointVelocity × 0.05      (关节速度)
-obs[41:57] = (lastAction - standing) / actionScale  (上一步动作)
-```
-
-### FSM 状态转换
-
-```
-Zero ──Init──> Grounded ──StandUp──> Transitioning ──Done──> Standing
-                   ^                                          │  ^
-                   │ SitDown Done                       Walk  │  │ Gesture Done
-                   │                                          v  │
-              Transitioning(SitDown)                     Walking ─┘
-```
-
----
-
-## gRPC 接口
-
-端口 `13145`，proto 定义在 `han_dog_message/han_dog_message/cms.proto`。
-
-### 运动控制
-
-| RPC | 参数 | 说明 |
-|-----|------|------|
-| `Walk(Vector3)` | x=前后, y=左右, z=旋转 | 行走命令，范围 [-1, 1] |
-| `StandUp()` | - | 从坐姿站起 |
-| `SitDown()` | - | 从站立坐下 |
-| `Enable()` / `Disable()` | - | 电机使能/禁用 |
-
-### 状态查询
-
-| RPC | 返回 | 说明 |
-|-----|------|------|
-| `GetCmsState()` | CmsState | FSM 当前状态 |
-| `ListenCmsState()` | stream CmsState | FSM 状态变化推送 |
-| `GetProfile()` | ProfileInfo | 当前策略信息 |
-| `SwitchProfile(name)` | ProfileInfo | 切换策略（Grounded 状态） |
-| `GetStartTime()` | Timestamp | 服务启动时间 |
-| `GetParams()` | Params | 机器人模型参数 |
-
-### 传感器数据流
-
-| RPC | 返回 | 频率 |
-|-----|------|------|
-| `ListenHistory()` | stream History | 50Hz（推理帧） |
-| `ListenImu()` | stream Imu | ~100Hz |
-| `ListenJoint()` | stream Joint | ~115Hz |
-
-### 诊断接口
-
-| RPC | 返回 | 说明 |
-|-----|------|------|
-| `GetVoltage()` | Voltage | 16 电机总线电压 (V) |
-| `GetMotorStatus()` | MotorStatusResponse | 16 电机状态（在线/温度/力矩/故障码） |
-| `ClearMotorFault(joint_ids)` | - | 清除电机故障（空=全部） |
-
-### 仿真专用
-
-| RPC | 说明 |
-|-----|------|
-| `Step(SimState)` | 注入传感器数据（MuJoCo → Dart） |
-| `Tick()` → History | 触发一帧推理（Dart → MuJoCo） |
-
----
-
-## 关节索引
-
-所有 `Matrix4` 消息和 `JointsMatrix` 使用统一的 16 关节顺序：
-
-```
- 0 FR_hip     3 FL_hip     6 RR_hip     9 RL_hip
- 1 FR_thigh   4 FL_thigh   7 RR_thigh  10 RL_thigh
- 2 FR_calf    5 FL_calf    8 RR_calf   11 RL_calf
-12 FR_foot   13 FL_foot   14 RR_foot   15 RL_foot
-```
-
-## 坐标约定
-
-全链路统一，与 Isaac Lab 训练一致：
-
-```
-Body frame: X=前, Y=左, Z=上
-Walk 命令: x>0 前进, y>0 向左, z>0 逆时针
-四元数: Hi91 IMU 输出 → quaternion.rotate([0,0,-1]) = projected gravity
-关节: Dart 值直接用（真机）; MuJoCo 需取反（dart_to_mujoco）
-PD gains: 不取反（dart_gains_to_mujoco 只重排顺序）
-```
-
----
-
-## 遥控器
-
-YUNZHUO 遥控器通过 SBUS 协议（CH340 USB 串口），udev 规则映射到 `/dev/yunzhuo`。
-
-| 控件 | 功能 |
-|------|------|
-| 左摇杆 Y | 前后速度（前推=前进） |
-| 左摇杆 X | 左右速度（左推=向左） |
-| 旋钮 + 右摇杆 X | 偏航旋转 |
-| CH5 (H) | 电机使能开关 |
-| L1 | StandUp |
-| L2 | SitDown |
-| R1 | StandUp |
-| R2 | 策略切换 |
-| 红键 | 紧急停止（disable + clear errors） |
-| LT | 精确模式（速度×0.5） |
-| RT | 冲刺模式（速度×1.5） |
-
-遥控器可选——未接时以 gRPC-only 模式启动。摇杆速度强关联：松手即归零，无衰减。
-
----
-
-## 策略配置 (Profile)
-
-`han_dog/profiles/*.json`：
-
-```json
-{
-  "name": "default",
-  "modelPath": "model/policy_260106.onnx",
-  "standingPose": [-0.1, -0.8, 1.8, 0.1, 0.8, -1.8, ...],
-  "sittingPose": [0, 0, 0, ...],
-  "standUpCounts": 150,
-  "sitDownCounts": 150,
-  "inferKp": [65, 95, 120, 65, 95, 120, ...],
-  "inferKd": [20, 20, 20, ...],
-  "imuGyroscopeScale": 0.25,
-  "jointVelocityScale": [0.05, 0.05, 0.05, 0.05],
-  "actionScale": [0.125, 0.25, 0.25, 5.0]
-}
-```
-
-支持运行时热切换（Grounded 状态下通过 gRPC `SwitchProfile` 或遥控器 R2）。
-
----
-
-## 环境变量
-
-### 真机 (`han_dog.dart`)
-
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `HAN_DOG_PORT` | `13145` | gRPC 端口 |
-| `HAN_DOG_IMU_PORT` | `/dev/ttyUSB1` | IMU 串口（建议用 `/dev/imu`） |
-| `HAN_DOG_YUNZHUO_PORT` | `/dev/yunzhuo` | 遥控器串口 |
-| `HAN_DOG_PROFILE_DIR` | `han_dog/profiles` | 策略目录 |
-| `HAN_DOG_DEFAULT_PROFILE` | (第一个) | 默认策略名 |
-| `HAN_DOG_ARBITER_TIMEOUT` | `3` | 仲裁器超时（秒） |
-| `HAN_DOG_STARTUP_TIMEOUT` | `10` | FSM 启动超时（秒） |
-| `HAN_DOG_SHUTDOWN_TIMEOUT` | `8` | 关机超时（秒） |
-| `HAN_DOG_LOG` | `INFO` | 日志级别 |
-
-### 仿真 (`server.dart`)
-
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `MEDULLA_PORT` | `13145` | gRPC 端口 |
-| `MEDULLA_PROFILE_DIR` | `han_dog/profiles` | 策略目录 |
-| `MEDULLA_DEFAULT_PROFILE` | (第一个) | 默认策略名 |
-| `MEDULLA_HISTORY_SIZE` | (自动推断) | 历史帧数 |
-| `MEDULLA_LOG` | `INFO` | 日志级别 |
-| `ONNXRUNTIME_DLL_PATH` | (系统搜索) | ONNX Runtime 动态库路径 |
-
----
-
-## CAN 通信
-
-pcan 包自动选择后端：
-- **有 `/sys/class/pcan`**（chardev 驱动）→ PCAN Basic API
-- **无 chardev**（SocketCAN 驱动）→ Linux AF_CAN socket
-
-默认通道映射（`han_dog.dart`）：
-
-```dart
-RealJoint(fr: .usbbus3, fl: .usbbus1, rr: .usbbus4, rl: .usbbus2)
-// usbbus1 → can0, usbbus2 → can1, usbbus3 → can2, usbbus4 → can3
-```
-
-使用 `calibrate_can.dart` 校准实际接线映射。
-
----
-
-## 部署
-
-### systemd 服务
-
-`scripts/setup_brainstem.sh` 自动配置：
-
-| 服务 | 说明 |
-|------|------|
-| `can-setup.service` | CAN 接口自启（1Mbps, txqueuelen 100） |
-| `han_dog.service` | brainstem 主程序（需手动创建） |
-
-### udev 规则
-
-```
-/dev/imu      → CP210x (Hi91 IMU)
-/dev/yunzhuo  → CH340 (YUNZHUO 遥控器)
-```
-
-### 依赖
-
-| 库 | 来源 | 说明 |
-|----|------|------|
-| `libcserialport.so` | 编译自 CSerialPort | IMU/遥控器串口 |
-| `libpcanbasic.so` | PEAK 提供 | PCAN Basic（可选，SocketCAN 可替代） |
-| `libonnxruntime.so` | pip onnxruntime 或手动安装 | ONNX 推理 |
-
----
-
-## 动作 SDK（Gesture）
-
-Thunder V4 的机上动作库不进这个仓库。`thunder` 启动时从
-`THUNDER_GESTURE_CATALOG` / `THUNDER_GESTURE_LIBRARY` 加载（默认
-`/home/sunrise/gesture-library/gestures/index.json` 和 `library.json`），
-并保留内置 `bow` / `nod` / `wiggle` / `stretch` / `dance`。
-
-客户端只调用已有的 `RobotControl.ListGestures` 和 `PlayGesture(name)`。
-列表字段是 proto 里的 `name`、`description`、`duration_ms`。官方 `StandUp`
-和 `SitDown` 仍是姿态 RPC。狗还在 `GROUNDED` 且动作要求站立时，先走官方
-`StandUp`，再播被点名的那条；`wake_stand` 和 `stand_up` 只是普通片段。
-
-关键帧：`counts = 0` 下一拍到位，`counts = N` 按 `t = 1/N … 1` 插值 N 拍
-（20 ms / 拍）。`playback = joint_lerp_keep_wheels` 的片段保留轮子目标。
-
----
-
-## 测试
+## 构建与测试
 
 ```bash
-dart test han_dog/              # ControlArbiter, RealControlDog, UnifiedCmsServer, ProtoConvert...
-dart test han_dog_brain/        # FSM 全路径, Memory, Behaviour, ObservationBuilder, Gesture...
-dart test frequency_watch/      # 频率统计
-dart test skinny_dog_algebra/   # JointsMatrix, clamp, NaN 检测
+export CYCLONEDDS_ROOT=off
+export ONNXRUNTIME_DLL_PATH=/path/to/libonnxruntime.so
+
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-全部 232 个测试必须通过。每次改动后运行 `dart analyze han_dog_brain/ han_dog/` 确保零 issue。
+## 一条命令热推新模型
 
----
-
-## 关键接口
-
-推理核心通过接口与硬件解耦：
-
-| 接口 | 真机实现 | 仿真实现 |
-|------|---------|---------|
-| `ImuService` | `RealImu` (Hi91) | `SimSensorService` |
-| `JointService` | `RealJoint` (Robstride) | `SimSensorService` |
-| `MotorService` | `RealJoint` | 不需要 |
-| `SimStateInjector` | 不需要 | `SimSensorService` |
+```bash
+python tools/export_doso_policy.py deploy ./new_model.onnx \
+  --preset flat_53d \
+  --joint-order thunder_leg_major \
+  --admin-url http://192.168.66.13:5054 \
+  --slot flat --shadow-frames 50 --activate
+```
