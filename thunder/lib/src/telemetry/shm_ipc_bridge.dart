@@ -1,9 +1,12 @@
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:logging/logging.dart';
 
+import '../real_imu.dart';
+import '../real_joint.dart';
 import 'proprioceptive_snapshot.dart';
 
 final _log = Logger('thunder.shm_ipc_bridge');
@@ -201,14 +204,17 @@ class DosoShmIpcBindings {
   late final _PublishProprioDart _proprioPublish = library
       .lookupFunction<_PublishProprioNative, _PublishProprioDart>(
         'doso_shm_proprio_publish',
+        isLeaf: true,
       );
   late final _ReadProprioDart _proprioReadLatest = library
       .lookupFunction<_ReadProprioNative, _ReadProprioDart>(
         'doso_shm_proprio_read_latest',
+        isLeaf: true,
       );
   late final _WriteSeqProprioDart _proprioWriteSeq = library
       .lookupFunction<_WriteSeqProprioNative, _WriteSeqProprioDart>(
         'doso_shm_proprio_write_seq',
+        isLeaf: true,
       );
 
   late final _OpenCmdDart _cmdOpenWriter = library
@@ -220,16 +226,24 @@ class DosoShmIpcBindings {
   late final _PublishCmdDart _cmdPublish = library
       .lookupFunction<_PublishCmdNative, _PublishCmdDart>(
         'doso_shm_cmd_publish',
+        isLeaf: true,
       );
   late final _ReadCmdDart _cmdReadLatest = library
-      .lookupFunction<_ReadCmdNative, _ReadCmdDart>('doso_shm_cmd_read_latest');
+      .lookupFunction<_ReadCmdNative, _ReadCmdDart>(
+        'doso_shm_cmd_read_latest',
+        isLeaf: true,
+      );
   late final _WriteSeqCmdDart _cmdWriteSeq = library
       .lookupFunction<_WriteSeqCmdNative, _WriteSeqCmdDart>(
         'doso_shm_cmd_write_seq',
+        isLeaf: true,
       );
 
   late final _Fnv1a64Dart _fnv1a64Raw = library
-      .lookupFunction<_Fnv1a64Native, _Fnv1a64Dart>('doso_shm_fnv1a_64');
+      .lookupFunction<_Fnv1a64Native, _Fnv1a64Dart>(
+        'doso_shm_fnv1a_64',
+        isLeaf: true,
+      );
 
   DosoShmIpcBindings._(this.library);
 
@@ -348,6 +362,21 @@ class ShmExternalCmdFrame {
   });
 }
 
+/// Reusable zero-allocation view over a `DosoExternalCmdPayload` decoded from
+/// shared memory. Backed by fixed-length [Float64List] buffers so 200Hz–1kHz
+/// readers incur zero Dart heap allocations per tick.
+class ShmExternalCmdView {
+  int sessionIdHash = 0;
+  int inputWindow = 0;
+  int sequence = 0;
+  int monotonicUs = 0;
+  final Float64List q = Float64List(dosoShmJointCount);
+  final Float64List dq = Float64List(dosoShmJointCount);
+  final Float64List kp = Float64List(dosoShmJointCount);
+  final Float64List kd = Float64List(dosoShmJointCount);
+  final Float64List tau = Float64List(dosoShmJointCount);
+}
+
 /// Zero-GC-churn POSIX/Win32 shared-memory writer for [ProprioceptiveSnapshot].
 ///
 /// Reuses one pre-allocated [NativeDosoProprioPayload] buffer across every
@@ -431,6 +460,61 @@ class ShmProprioPublisher {
     ref.controlOwner = encodeShmControlOwner(ctrl.controlOwner);
     ref.motorOutputEnabled = ctrl.motorOutputEnabled ? 1 : 0;
     ref.criticalMotorFault = ctrl.criticalMotorFault ? 1 : 0;
+
+    return _bindings._proprioPublish(_handle, _staging) == 0;
+  }
+
+  /// Zero-allocation direct hardware publish straight into the pre-allocated
+  /// native [NativeDosoProprioPayload] staging buffer. Eliminates per-frame
+  /// [ProprioceptiveSnapshot] / [JointTelemetrySample] Dart heap allocations
+  /// on 200Hz–1kHz real-time loops.
+  bool publishHardware({
+    required int sequence,
+    required int monotonicUs,
+    required RealImu imu,
+    required RealJoint joint,
+    required int cmsStateCode,
+    required int controlOwnerCode,
+    required bool motorOutputEnabled,
+    required bool criticalMotorFault,
+  }) {
+    if (_disposed) return false;
+    final ref = _staging.ref;
+    ref.sequence = sequence;
+    ref.monotonicUs = monotonicUs;
+
+    final q = imu.quaternion;
+    final g = imu.gyroscope;
+    final a = imu.linearAcceleration;
+    ref.imuQuatWxyz[0] = q.w;
+    ref.imuQuatWxyz[1] = q.x;
+    ref.imuQuatWxyz[2] = q.y;
+    ref.imuQuatWxyz[3] = q.z;
+    ref.imuGyroRadS[0] = g.x;
+    ref.imuGyroRadS[1] = g.y;
+    ref.imuGyroRadS[2] = g.z;
+    ref.imuAccelMS2[0] = a.x;
+    ref.imuAccelMS2[1] = a.y;
+    ref.imuAccelMS2[2] = a.z;
+
+    var onlineMask = 0;
+    for (var i = 0; i < dosoShmJointCount; i++) {
+      final report = joint.latestReport(i);
+      ref.jointQ[i] = report?.position ?? 0.0;
+      ref.jointDq[i] = report?.velocity ?? 0.0;
+      ref.jointTau[i] = report?.torque ?? 0.0;
+      ref.jointTempC[i] = report?.temperature ?? 0.0;
+      ref.jointStatus[i] = (report?.status.value ?? 0) & 0xFFFF;
+      if (joint.isOnline(i)) {
+        onlineMask |= (1 << i);
+      }
+    }
+    ref.jointOnlineMask = onlineMask;
+    ref.imuFresh = imu.isStale ? 0 : 1;
+    ref.cmsState = cmsStateCode;
+    ref.controlOwner = controlOwnerCode;
+    ref.motorOutputEnabled = motorOutputEnabled ? 1 : 0;
+    ref.criticalMotorFault = criticalMotorFault ? 1 : 0;
 
     return _bindings._proprioPublish(_handle, _staging) == 0;
   }
@@ -596,6 +680,7 @@ class ShmExternalCmdReader {
   final DosoShmIpcBindings _bindings;
   final Pointer<_DosoExternalCmdShmHandle> _handle;
   final Pointer<NativeDosoExternalCmdPayload> _staging;
+  final ShmExternalCmdView _reusableView = ShmExternalCmdView();
   final String shmName;
   bool _disposed = false;
 
@@ -630,6 +715,28 @@ class ShmExternalCmdReader {
   }
 
   int hashSessionId(String sessionId) => _bindings.fnv1a64(sessionId);
+
+  /// Zero-allocation read into a reusable [ShmExternalCmdView] owned by this
+  /// reader. The returned view is overwritten on the next successful call.
+  ShmExternalCmdView? readLatestView({int lastSeenSeq = 0}) {
+    if (_disposed) return null;
+    final rc = _bindings._cmdReadLatest(_handle, lastSeenSeq, _staging);
+    if (rc != 0) return null;
+    final ref = _staging.ref;
+    final view = _reusableView;
+    view.sessionIdHash = ref.sessionIdHash;
+    view.inputWindow = ref.inputWindow;
+    view.sequence = ref.sequence;
+    view.monotonicUs = ref.monotonicUs;
+    for (var i = 0; i < dosoShmJointCount; i++) {
+      view.q[i] = ref.q[i];
+      view.dq[i] = ref.dq[i];
+      view.kp[i] = ref.kp[i];
+      view.kd[i] = ref.kd[i];
+      view.tau[i] = ref.tau[i];
+    }
+    return view;
+  }
 
   ShmExternalCmdFrame? readLatest({int lastSeenSeq = 0}) {
     if (_disposed) return null;

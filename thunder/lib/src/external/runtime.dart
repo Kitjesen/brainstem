@@ -31,6 +31,13 @@ class ExternalRuntime {
   int _streamEpoch = 0;
   bool _streamOpen = false;
   List<proto.ExternalJointCommand>? _targets;
+  // Pre-allocated 16-joint target pool reused on 200Hz-1kHz SHM ticks (zero GC churn).
+  final List<proto.ExternalJointCommand> _shmTargetsPool =
+      List<proto.ExternalJointCommand>.generate(
+        16,
+        (_) => proto.ExternalJointCommand(),
+        growable: false,
+      );
 
   ExternalRuntime({
     required this.canEnter,
@@ -240,7 +247,8 @@ class ExternalRuntime {
           tau.length != 16) {
         throw ArgumentError('External SHM frame requires 16 joints');
       }
-      final targets = List<proto.ExternalJointCommand>.generate(16, (i) {
+      // Validate all 16 joints before mutating the pre-allocated target pool.
+      for (var i = 0; i < 16; i++) {
         final qi = q[i];
         final dqi = dq[i];
         final kpi = kp[i];
@@ -257,14 +265,16 @@ class ExternalRuntime {
             'External SHM targets must be finite with nonnegative gains',
           );
         }
-        return proto.ExternalJointCommand(
-          q: qi,
-          dq: dqi,
-          kp: kpi,
-          kd: kdi,
-          tau: taui,
-        );
-      }, growable: false);
+      }
+      final targets = _shmTargetsPool;
+      for (var i = 0; i < 16; i++) {
+        final slot = targets[i];
+        slot.q = q[i];
+        slot.dq = dq[i];
+        slot.kp = kp[i];
+        slot.kd = kd[i];
+        slot.tau = tau[i];
+      }
       validateHardware(targets);
       if (enabled()) sendHardware(targets);
       _targets = targets;
