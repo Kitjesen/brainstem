@@ -1,4 +1,7 @@
-use doso_core::{flat_index_to_leg_can, LegId, MotorModel, NUM_JOINTS};
+use doso_core::{
+    flat_index_to_leg_can, leg_can_to_flat_index, LegId, MitCmd16, MitTarget, MotorModel,
+    NUM_JOINTS,
+};
 use doso_hal::robostride::{
     decode_compressed_error_names, decode_fault_bits_32_names, decode_rs_frame,
     decode_warning_bits_32_names, epscan_ms_to_raw, epscan_raw_to_ms, RawCanFrame, RsBaudRate,
@@ -8,9 +11,10 @@ use doso_hal::robostride::{
 use doso_hal::yunzhuo::{SBUS_CENTER, SBUS_HIGH, SBUS_LOW};
 use doso_hal::{
     build_all_set_zero_frames, build_can_startup_frames, build_leg_set_zero_frames, parse_imu_baud,
-    shape_signed_command, BenchNullHal, GSState, HalBackend, ImuSerialState, JoystickPadMapper,
-    LinuxJsEvent, SocketCanCore, YunZhuoControlMode, YunZhuoModeStateMachine, YunZhuoState,
-    JS_EVENT_AXIS, JS_EVENT_BUTTON, JS_EVENT_INIT,
+    partition_mit_cmd_by_leg, shape_signed_command, BenchNullHal, GSState, HalBackend,
+    ImuSerialState, JoystickPadMapper, LinuxJsEvent, MaintenanceFrameBuf, SocketCanCore,
+    YunZhuoControlMode, YunZhuoModeStateMachine, YunZhuoState, JS_EVENT_AXIS, JS_EVENT_BUTTON,
+    JS_EVENT_INIT, MAX_MAINTENANCE_FRAMES_PER_TICK, MOTORS_PER_LEG, RX_MMSG_BATCH,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -502,8 +506,8 @@ fn unreachable_check_edges(sm: &mut YunZhuoModeStateMachine) {
 #[test]
 fn can_startup_sequence_frame_count_and_order_match_thunder_dart() {
     let frames = build_can_startup_frames().unwrap();
-    // 16 disable(false) + 16 disable(true) + 4 set_cantimeout_us(4, 500_000) + 3*16 set_reporting(true) = 84
-    assert_eq!(frames.len(), 84);
+    // 16 disable(false) + 16 disable(true) + 16 set_run_mode(Control) + 4 set_cantimeout_us(4, 500_000) + 3*16 set_reporting(true) = 100
+    assert_eq!(frames.len(), 100);
 
     let mut cursor = 0usize;
     for leg in LegId::ALL {
@@ -522,6 +526,18 @@ fn can_startup_sequence_frame_count_and_order_match_thunder_dart() {
             assert_eq!(
                 frames[cursor].frame,
                 RsEvent::disable(can_id, true).encode().unwrap()
+            );
+            cursor += 1;
+        }
+    }
+    for leg in LegId::ALL {
+        for can_id in 1..=4 {
+            assert_eq!(frames[cursor].leg, leg);
+            assert_eq!(
+                frames[cursor].frame,
+                RsEvent::set_run_mode(can_id, RsRunMode::Control)
+                    .encode()
+                    .unwrap()
             );
             cursor += 1;
         }
@@ -546,7 +562,7 @@ fn can_startup_sequence_frame_count_and_order_match_thunder_dart() {
             }
         }
     }
-    assert_eq!(cursor, 84);
+    assert_eq!(cursor, 100);
 }
 
 #[test]
@@ -557,9 +573,9 @@ fn verified_disable_vbus_polling_fault_decode_and_set_zero_gates() {
     assert!(passive.motor_disable_confirmed());
     assert!(passive.calibrate_set_zero().is_err());
 
-    // Active mode (`tx_enabled = true`) emits all 84 startup frames
+    // Active mode (`tx_enabled = true`) emits all 100 startup frames
     let (mut core, startup) = SocketCanCore::new(true).unwrap();
-    assert_eq!(startup.len(), 84);
+    assert_eq!(startup.len(), 100);
     assert!(core.motor_disable_confirmed());
 
     // Bring all 16 motors online in reset status (0), verify calibrate_set_zero succeeds while disabled
@@ -611,12 +627,80 @@ fn verified_disable_vbus_polling_fault_decode_and_set_zero_gates() {
     assert!(!core.disable_pending());
     assert!(core.motor_disable_confirmed());
 
-    // Verify 16 ticks of sample_proprio_step poll get_vbus across all 16 motors + decode Vbus & Type-21 Fault!
+    // Verify initial boot sweep polls get_vbus across all 16 motors, then stays silent for 10s,
+    // then starts a fresh 16-motor sweep at >= VBUS_POLL_INTERVAL_US (Dart parity).
     let mut vbus_polled = Vec::new();
     for step in 0..16u64 {
         core.sample_proprio_step(45_000 + step * 5_000, |f| vbus_polled.push(f));
     }
     assert_eq!(vbus_polled.len(), 16);
+    let sweep_end_us = 45_000 + 15 * 5_000;
+
+    let mut vbus_silent = Vec::new();
+    for step in 1..=20u64 {
+        core.sample_proprio_step(sweep_end_us + step * 400_000, |f| vbus_silent.push(f));
+    }
+    assert!(
+        vbus_silent.is_empty(),
+        "Vbus must not spam CAN before 10s interval elapses, got {} frames",
+        vbus_silent.len()
+    );
+
+    let mut vbus_second_sweep = Vec::new();
+    let second_start_us = sweep_end_us + doso_hal::VBUS_POLL_INTERVAL_US;
+    for step in 0..16u64 {
+        core.sample_proprio_step(second_start_us + step * 5_000, |f| {
+            vbus_second_sweep.push(f)
+        });
+    }
+    assert_eq!(vbus_second_sweep.len(), 16);
+
+    // 1. Type-26 GetVersion mode 0x02 reply ([0x00, 0xC4, 0x56, ...]) records firmware version and NEVER overwrites joints[idx].q!
+    // 2. Host TX mode 0x01 echo is ignored cleanly and NEVER overwrites joints[idx].q!
+    // 3. Valid mode 0x02 200Hz MIT/disable reply DOES update joints[idx].q so closed-loop runs at full 200Hz.
+    let prev_q = core.joints()[0].q;
+    let ver_mode2 = RsDataFrame {
+        mode: 0x02,
+        data2: 1,
+        can_id: DEFAULT_HOST_ID,
+        data1: [0x00, 0xC4, 0x56, 0, 4, 1, 38, 0],
+    }
+    .to_can_frame();
+    core.ingest_rx_frame(LegId::Fr, ver_mode2, second_start_us + 90_000);
+    assert_eq!(core.firmware_versions()[0], Some([0, 4, 1, 38]));
+    assert!(
+        (core.joints()[0].q - prev_q).abs() < 1e-12,
+        "GetVersion mode 0x02 frame must not overwrite joint q"
+    );
+
+    let loopback_mode1 = RsEvent::Control {
+        can_id: 1,
+        torque: 10.0,
+        position: 2.5,
+        velocity: 1.0,
+        kp: 100.0,
+        kd: 5.0,
+    }
+    .encode()
+    .unwrap();
+    core.ingest_rx_frame(LegId::Fr, loopback_mode1, second_start_us + 91_000);
+    assert!(
+        (core.joints()[0].q - prev_q).abs() < 1e-12,
+        "mode 0x01 TX loopback frame must not overwrite joint q"
+    );
+
+    let motor_reply_mode2 = RsDataFrame {
+        mode: 0x02,
+        data2: 1,
+        can_id: DEFAULT_HOST_ID,
+        data1: [0x90, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x2C],
+    }
+    .to_can_frame();
+    core.ingest_rx_frame(LegId::Fr, motor_reply_mode2, second_start_us + 92_000);
+    assert!(
+        core.joints()[0].q > prev_q + 0.5,
+        "valid mode 0x02 200Hz reply must update joint q"
+    );
 
     // Inject Vbus getter response (51.2V) on FL thigh (can_id = 2, flat_idx = 4)
     let mut vbus_payload = [0u8; 8];
@@ -776,4 +860,120 @@ fn shape_signed_command_and_yunzhuo_additive_yaw_mixing_match_dart() {
         u0 + 350_000,
     );
     assert!((clamped.pad.rx - 1.0).abs() < 1e-9);
+}
+
+fn build_distinct_mit_cmd16() -> MitCmd16 {
+    MitCmd16(std::array::from_fn(|idx| {
+        if idx < 12 {
+            let sign = if idx % 2 == 0 { 1.0 } else { -1.0 };
+            MitTarget {
+                q: sign * (0.15 + 0.23 * idx as f64),
+                dq: -sign * (0.4 + 0.65 * idx as f64),
+                kp: 45.0 + 12.5 * idx as f64,
+                kd: 2.2 + 0.75 * idx as f64,
+                tau: sign * (1.8 + 3.1 * idx as f64),
+            }
+        } else {
+            let w = (idx - 12) as f64;
+            let sign = if idx % 2 == 0 { 1.0 } else { -1.0 };
+            MitTarget {
+                q: sign * (0.05 + 0.11 * w),
+                dq: sign * (5.5 + 6.25 * w),
+                kp: 8.0 * w,
+                kd: 0.85 + 0.65 * w,
+                tau: -sign * (1.25 + 2.15 * w),
+            }
+        }
+    }))
+}
+
+#[test]
+fn mit_cmd_leg_batch_partitioning_order_and_control_payloads_are_exact() {
+    assert_eq!(MOTORS_PER_LEG, 4);
+    assert_eq!(RX_MMSG_BATCH, 16);
+
+    let cmd = build_distinct_mit_cmd16();
+    let batches = partition_mit_cmd_by_leg(&cmd).unwrap();
+
+    for (leg_idx, expected_leg) in LegId::ALL.into_iter().enumerate() {
+        let batch = &batches[leg_idx];
+        assert_eq!(batch.leg, expected_leg);
+        for slot in 0..4usize {
+            let can_id = (slot + 1) as u8;
+            let flat_idx = leg_can_to_flat_index(expected_leg, can_id).unwrap();
+            let t = &cmd.0[flat_idx];
+            let expected = RsEvent::Control {
+                can_id,
+                torque: t.tau,
+                position: t.q,
+                velocity: t.dq,
+                kp: t.kp,
+                kd: t.kd,
+            }
+            .encode()
+            .unwrap();
+            assert_eq!(batch.frames[slot], expected);
+        }
+    }
+}
+
+#[test]
+fn socketcan_core_encode_mit_cmd_by_leg_respects_safety_gates() {
+    let cmd = build_distinct_mit_cmd16();
+
+    let (passive, _) = SocketCanCore::new(false).unwrap();
+    assert!(passive.encode_mit_cmd_by_leg(&cmd).unwrap().is_none());
+
+    let (mut core, _) = SocketCanCore::new(true).unwrap();
+    assert!(core.encode_mit_cmd_by_leg(&cmd).unwrap().is_none());
+
+    for idx in 0..NUM_JOINTS {
+        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+        core.ingest_rx_frame(leg, make_motion_report_frame(can_id, 0, 0), 10_000);
+    }
+    core.enable_motors().unwrap();
+
+    let batched = core.encode_mit_cmd_by_leg(&cmd).unwrap().unwrap();
+    let flat = core.encode_mit_cmd(&cmd).unwrap();
+    assert_eq!(flat.len(), NUM_JOINTS);
+    for item in &flat {
+        let can_id = RsDataFrame::from_can_frame(item.frame).can_id;
+        assert_eq!(
+            batched[item.leg as usize].frames[(can_id - 1) as usize],
+            item.frame
+        );
+    }
+
+    for idx in 0..NUM_JOINTS {
+        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+        core.ingest_rx_frame(leg, make_motion_report_frame(can_id, 2, 0), 20_000);
+    }
+    core.disable_motors(false).unwrap();
+    assert!(core.disable_pending());
+    assert!(core.encode_mit_cmd_by_leg(&cmd).unwrap().is_none());
+}
+
+#[test]
+fn maintenance_frame_buf_holds_worst_case_17_frames_without_heap_alloc() {
+    assert_eq!(MAX_MAINTENANCE_FRAMES_PER_TICK, NUM_JOINTS + 1);
+    let mut buf = MaintenanceFrameBuf::new();
+    assert!(buf.is_empty());
+
+    let (mut core, _) = SocketCanCore::new(true).unwrap();
+    for idx in 0..NUM_JOINTS {
+        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+        core.ingest_rx_frame(leg, make_motion_report_frame(can_id, 2, 0), 10_000);
+    }
+    core.disable_motors(true).unwrap();
+    assert!(core.disable_pending());
+
+    let _ = core.sample_proprio_step(15_000, |cb| {
+        assert!(buf.push(cb), "16 disable retries must fit in stack buffer");
+    });
+    assert_eq!(buf.len(), NUM_JOINTS);
+
+    let extra = buf.as_slice()[0];
+    assert!(buf.push(extra));
+    assert_eq!(buf.len(), MAX_MAINTENANCE_FRAMES_PER_TICK);
+    assert!(!buf.push(extra));
 }

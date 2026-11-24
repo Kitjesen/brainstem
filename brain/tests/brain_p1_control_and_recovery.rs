@@ -642,12 +642,19 @@ fn remote_pad_rising_edge_transitions_and_stick_mapping() {
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
     assert_eq!(engine.walk_command(), WalkCommand::default());
 
-    // 3. Rising L2 when Walking -> SitDown -> Grounded (and auto-disables motors on completion!)
+    // 3. Rising L2 when Walking -> chains StandUp -> SitDown -> Grounded (and auto-disables motors on completion!)
     mock_state.lock().unwrap().pad.l2 = true;
     step_200hz(&mut engine, &mut now_us, 1);
     assert_eq!(
         engine.status_snapshot(now_us).fsm_state,
         FsmState::Transitioning
+    );
+    step_200hz(&mut engine, &mut now_us, 155 * 4);
+    let mid_chain = engine.status_snapshot(now_us);
+    assert_eq!(mid_chain.fsm_state, FsmState::Transitioning);
+    assert!(
+        mid_chain.motor_output_enabled,
+        "Chained StandUp completion must enter SitDown with motors still enabled"
     );
     step_200hz(&mut engine, &mut now_us, 155 * 4);
     let after_sit = engine.status_snapshot(now_us);
@@ -1289,4 +1296,258 @@ fn yunzhuo_h_interlock_and_stairs_cts_entry_secondary_slew_limit() {
     let snap = engine.status_snapshot(now_us);
     assert!(!snap.motor_output_enabled);
     assert_eq!(snap.fsm_state, FsmState::Grounded);
+}
+
+#[test]
+fn dart_parity_grounded_hold_enable_guards_and_joint_limit_trip() {
+    struct ProprioOverrideHal {
+        inner: BenchNullHal,
+        override_joints: Arc<Mutex<[JointFeedback; 16]>>,
+        last_cmd: Arc<Mutex<MitCmd16>>,
+        mit_send_count: Arc<Mutex<usize>>,
+    }
+
+    impl HalBackend for ProprioOverrideHal {
+        fn name(&self) -> &'static str {
+            "proprio-override-mock"
+        }
+
+        fn sample_proprio(&mut self, now_us: u64) -> ProprioFrame {
+            let mut p = self.inner.sample_proprio(now_us);
+            p.joints = *self.override_joints.lock().unwrap();
+            p
+        }
+
+        fn sample_remote(&mut self, now_us: u64) -> RemotePadState {
+            self.inner.sample_remote(now_us)
+        }
+
+        fn set_tx_enabled(&mut self, enabled: bool) {
+            self.inner.set_tx_enabled(enabled);
+        }
+
+        fn tx_enabled(&self) -> bool {
+            self.inner.tx_enabled()
+        }
+
+        fn enable_motors(&mut self) -> Result<()> {
+            self.inner.enable_motors()
+        }
+
+        fn disable_motors(&mut self, clear_errors: bool) -> Result<()> {
+            self.inner.disable_motors(clear_errors)
+        }
+
+        fn send_mit_verified(&mut self, cmd: &MitCmd16) -> Result<()> {
+            *self.last_cmd.lock().unwrap() = *cmd;
+            *self.mit_send_count.lock().unwrap() += 1;
+            self.inner.send_mit_verified(cmd)
+        }
+
+        fn diagnostics(&self) -> HalDiagnostics {
+            self.inner.diagnostics()
+        }
+    }
+
+    let make_healthy_joints = || {
+        let mut joints = [JointFeedback::default(); 16];
+        for (idx, j) in joints.iter_mut().enumerate() {
+            j.online = true;
+            j.status_code = 0;
+            j.error_bits = 0;
+            j.q = if idx < 12 {
+                if idx == 1 {
+                    -0.55
+                } else {
+                    0.12
+                }
+            } else {
+                2.5
+            };
+        }
+        joints
+    };
+
+    let joints_state = Arc::new(Mutex::new(make_healthy_joints()));
+    let last_cmd = Arc::new(Mutex::new(MitCmd16::default()));
+    let mit_send_count = Arc::new(Mutex::new(0usize));
+
+    let mut engine = BrainEngine::new(
+        Box::new(ProprioOverrideHal {
+            inner: BenchNullHal::new(true),
+            override_joints: joints_state.clone(),
+            last_cmd: last_cmd.clone(),
+            mit_send_count: mit_send_count.clone(),
+        }),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    load_baseline_packages(&mut engine);
+
+    let mut now_us = 10_000u64;
+    let tick = |eng: &mut BrainEngine, t: &mut u64| {
+        *t += 5_000;
+        eng.tick_200hz(*t);
+    };
+
+    // 1. Enable pre-check rejects offline motor, motor fault, unsafe status_code (1/3), and |q| > 3.14
+    joints_state.lock().unwrap()[3].online = false;
+    tick(&mut engine, &mut now_us);
+    assert!(
+        engine.enable_motors().is_err(),
+        "offline motor must block enable"
+    );
+
+    *joints_state.lock().unwrap() = make_healthy_joints();
+    joints_state.lock().unwrap()[4].error_bits = 0x4;
+    tick(&mut engine, &mut now_us);
+    assert!(
+        engine.enable_motors().is_err(),
+        "motor fault must block enable"
+    );
+
+    *joints_state.lock().unwrap() = make_healthy_joints();
+    joints_state.lock().unwrap()[5].status_code = 1;
+    tick(&mut engine, &mut now_us);
+    assert!(
+        engine.enable_motors().is_err(),
+        "status_code=1 (calibrating) must block enable"
+    );
+
+    *joints_state.lock().unwrap() = make_healthy_joints();
+    joints_state.lock().unwrap()[1].q = -3.20;
+    tick(&mut engine, &mut now_us);
+    assert!(
+        engine.enable_motors().is_err(),
+        "leg |q|>3.14 must block enable"
+    );
+
+    // 2. Healthy proprio allows enable_motors and latches Grounded 50Hz position hold (legs held, wheels zeroed)
+    *joints_state.lock().unwrap() = make_healthy_joints();
+    tick(&mut engine, &mut now_us);
+    engine.enable_motors().unwrap();
+
+    let count_before = *mit_send_count.lock().unwrap();
+    for _ in 0..8 {
+        tick(&mut engine, &mut now_us);
+    }
+    let count_after = *mit_send_count.lock().unwrap();
+    assert!(
+        count_after >= count_before + 2,
+        "Grounded enabled state must transmit 50Hz MIT hold frames"
+    );
+    {
+        let cmd = *last_cmd.lock().unwrap();
+        assert!((cmd.0[1].q - (-0.55)).abs() < 1e-9);
+        assert!((cmd.0[1].kp - 80.0).abs() < 1e-9);
+        assert!((cmd.0[1].kd - 6.93).abs() < 1e-9);
+        for w in 12..16 {
+            assert_eq!(cmd.0[w].q, 0.0);
+            assert_eq!(cmd.0[w].kp, 0.0);
+            assert!((cmd.0[w].kd - 1.0).abs() < 1e-9);
+        }
+    }
+
+    // 3. Exceeding ±3.14 rad on a leg joint while enabled trips JointLimitExceeded and disables motors
+    joints_state.lock().unwrap()[1].q = -3.25;
+    for _ in 0..4 {
+        tick(&mut engine, &mut now_us);
+    }
+    let snap = engine.status_snapshot(now_us);
+    assert!(!snap.motor_output_enabled);
+    assert!(snap.critical_motor_fault);
+    assert_eq!(snap.fsm_state, FsmState::Grounded);
+}
+
+#[test]
+fn walking_sit_down_chains_stand_up_then_sit_down_and_l2_interrupts_stand_up() {
+    let mock_state = Arc::new(Mutex::new(SharedMockState::default()));
+    let mut engine = BrainEngine::new(
+        Box::new(ControllableHal::new(true, mock_state.clone())),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    load_baseline_packages(&mut engine);
+
+    let mut now_us = 10_000u64;
+    let tick4 = |eng: &mut BrainEngine, t: &mut u64| {
+        for _ in 0..4 {
+            *t += 5_000;
+            eng.tick_200hz(*t);
+        }
+    };
+
+    engine.enable_motors().unwrap();
+    engine.tick_200hz(now_us);
+    engine.stand_up().unwrap();
+    for _ in 0..=155 {
+        tick4(&mut engine, &mut now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+
+    // Interrupting active StandUp with sit_down() / remote L2 transitions directly into SitDown -> Grounded
+    engine
+        .set_walk_velocity(WalkCommand {
+            vx: 0.25,
+            vy: 0.0,
+            yaw: 0.0,
+        })
+        .unwrap();
+    tick4(&mut engine, &mut now_us);
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+
+    // Walking -> sit_down() chains StandUp -> SitDown -> Grounded (disabling motors at end)
+    engine.sit_down().unwrap();
+    assert_eq!(
+        engine.status_snapshot(now_us).fsm_state,
+        FsmState::Transitioning
+    );
+    for _ in 0..=155 {
+        tick4(&mut engine, &mut now_us);
+    }
+    // Midway after StandUp completes, engine must be in Transitioning (SitDown) with motors still enabled
+    let mid = engine.status_snapshot(now_us);
+    assert_eq!(mid.fsm_state, FsmState::Transitioning);
+    assert!(mid.motor_output_enabled);
+
+    for _ in 0..=155 {
+        tick4(&mut engine, &mut now_us);
+    }
+    let end = engine.status_snapshot(now_us);
+    assert_eq!(end.fsm_state, FsmState::Grounded);
+    assert!(!end.motor_output_enabled);
+
+    // Now test StandUp interrupted mid-way via remote L2
+    mock_state.lock().unwrap().pad = RemotePadState {
+        active: true,
+        h_enabled: Some(true),
+        ..RemotePadState::default()
+    };
+    engine.enable_motors().unwrap();
+    engine.tick_200hz(now_us);
+    mock_state.lock().unwrap().pad.l1 = true;
+    now_us += 5_000;
+    engine.tick_200hz(now_us);
+    mock_state.lock().unwrap().pad.l1 = false;
+    for _ in 0..10 {
+        tick4(&mut engine, &mut now_us);
+    }
+    assert_eq!(
+        engine.status_snapshot(now_us).fsm_state,
+        FsmState::Transitioning
+    );
+
+    // Trigger remote L2 mid-StandUp -> completes SitDown (one sit cycle, not a full StandUp) -> Grounded
+    mock_state.lock().unwrap().pad.l2 = true;
+    now_us += 5_000;
+    engine.tick_200hz(now_us);
+    mock_state.lock().unwrap().pad.l2 = false;
+    for _ in 0..=155 {
+        tick4(&mut engine, &mut now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Grounded);
 }

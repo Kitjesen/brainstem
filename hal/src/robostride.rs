@@ -1057,7 +1057,9 @@ pub fn decode_rs_frame_with_model(
             can_id: (df.data2 & 0xFF) as u8,
             mcu_id: df.data1,
         })),
-        0x01 | 0x02 | 0x18 => {
+        // Only decode Type-2 / Type-24 motor responses/reports as feedback; never decode
+        // Type-1 (0x01) host TX frames (targets) if echoed back on the CAN bus.
+        0x02 | 0x18 => {
             let can_id = (df.data2 & 0xFF) as u8;
             let status_code = ((df.data2 >> 14) & 0x03) as u8;
             let error_bits = ((df.data2 >> 8) & 0x3F) as u8;

@@ -8,21 +8,130 @@ use doso_core::{
 };
 
 use crate::robostride::{
-    decode_rs_frame, decode_rs_frame_with_model, fault_bits_to_error_u8, float_to_u16, RawCanFrame,
-    RsDataFrame, RsDecodedState, RsEvent, RsKey, RsParamValue, DEFAULT_HOST_ID, POSITION_MAX,
+    decode_compressed_error_names, decode_fault_bits_32_names, decode_rs_frame,
+    decode_rs_frame_with_model, decode_warning_bits_32_names, fault_bits_to_error_u8, float_to_u16,
+    RawCanFrame, RsDataFrame, RsDecodedState, RsEvent, RsKey, RsParamValue, RsRunMode,
+    DEFAULT_HOST_ID, POSITION_MAX,
 };
 use crate::traits::CanBusFrame;
 
 pub const WHEEL_CAN_TIMEOUT_US: u32 = 500_000;
 pub const JOINT_STALE_TIMEOUT_US: u64 = 200_000;
+/// Periodic Vbus sweep cadence matching Dart `thunder.dart` (10s low-voltage poll).
+pub const VBUS_POLL_INTERVAL_US: u64 = 10_000_000;
+pub const MOTORS_PER_LEG: usize = 4;
+pub const RX_MMSG_BATCH: usize = 16;
+/// Worst-case per-tick maintenance TX count: up to 16 disable retries + 1 round-robin `get_vbus`.
+pub const MAX_MAINTENANCE_FRAMES_PER_TICK: usize = NUM_JOINTS + 1;
 
-/// Builds the canonical 84-frame Thunder CAN bringup sequence matching `thunder.dart`:
+/// Stack-allocated 4-frame CAN batch for a single leg (`can_id = 1..=4` in order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegCanBatch {
+    pub leg: LegId,
+    pub frames: [RawCanFrame; MOTORS_PER_LEG],
+}
+
+/// Zero-allocation stack buffer holding per-tick CAN maintenance frames emitted by [`SocketCanCore::sample_proprio_step`].
+#[derive(Debug, Clone, Copy)]
+pub struct MaintenanceFrameBuf {
+    frames: [CanBusFrame; MAX_MAINTENANCE_FRAMES_PER_TICK],
+    len: usize,
+}
+
+impl MaintenanceFrameBuf {
+    const EMPTY_FRAME: CanBusFrame = CanBusFrame {
+        leg: LegId::Fr,
+        frame: RawCanFrame {
+            id: 0,
+            data: [0; 8],
+        },
+    };
+
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            frames: [Self::EMPTY_FRAME; MAX_MAINTENANCE_FRAMES_PER_TICK],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, item: CanBusFrame) -> bool {
+        if self.len >= MAX_MAINTENANCE_FRAMES_PER_TICK {
+            return false;
+        }
+        self.frames[self.len] = item;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[CanBusFrame] {
+        &self.frames[..self.len]
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Default for MaintenanceFrameBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Encodes and partitions a 16-joint [`MitCmd16`] into 4 leg-grouped batches ordered
+/// `[FR, FL, RR, RL]`, where each leg receives `can_id = 1..=4` (`[Hip, Thigh, Calf, Wheel]`)
+/// with exact [`RsEvent::Control`] payloads and zero heap allocation.
+pub fn partition_mit_cmd_by_leg(cmd: &MitCmd16) -> Result<[LegCanBatch; 4]> {
+    let zero_frame = RawCanFrame {
+        id: 0,
+        data: [0; 8],
+    };
+    let mut batches = [LegCanBatch {
+        leg: LegId::Fr,
+        frames: [zero_frame; MOTORS_PER_LEG],
+    }; 4];
+
+    for (leg_idx, leg) in LegId::ALL.into_iter().enumerate() {
+        let mut leg_frames = [zero_frame; MOTORS_PER_LEG];
+        for can_id in 1u8..=4u8 {
+            let flat_idx = leg_can_to_flat_index(leg, can_id)
+                .ok_or_else(|| anyhow::anyhow!("Missing joint for ({leg:?}, can_id={can_id})"))?;
+            let t = &cmd.0[flat_idx];
+            leg_frames[(can_id - 1) as usize] = RsEvent::Control {
+                can_id,
+                torque: t.tau,
+                position: t.q,
+                velocity: t.dq,
+                kp: t.kp,
+                kd: t.kd,
+            }
+            .encode()?;
+        }
+        batches[leg_idx] = LegCanBatch {
+            leg,
+            frames: leg_frames,
+        };
+    }
+    Ok(batches)
+}
+
+/// Builds the 100-frame Thunder CAN bringup sequence:
 /// 1. `disable_all(false)` across `FR/FL/RR/RL` `can_id = 1..=4` (16 frames)
 /// 2. `disable_all(true)` (clear faults) across `FR/FL/RR/RL` `can_id = 1..=4` (16 frames)
-/// 3. `set_cantimeout_us(4, 500_000)` on all 4 legs' wheel motors `can_id = 4` (4 frames)
-/// 4. `3x set_reporting(can_id, true)` for `can_id = 1..=4` across all 4 legs (48 frames)
+/// 3. `set_run_mode(can_id, RsRunMode::Control)` (`0x7005 = 0`) across `FR/FL/RR/RL` `can_id = 1..=4` (16 frames)
+/// 4. `set_cantimeout_us(4, 500_000)` on all 4 legs' wheel motors `can_id = 4` (4 frames)
+/// 5. `3x set_reporting(can_id, true)` for `can_id = 1..=4` across all 4 legs (48 frames)
 pub fn build_can_startup_frames() -> Result<Vec<CanBusFrame>> {
-    let mut out = Vec::with_capacity(84);
+    let mut out = Vec::with_capacity(100);
     for leg in LegId::ALL {
         for can_id in 1..=4 {
             out.push(CanBusFrame {
@@ -36,6 +145,14 @@ pub fn build_can_startup_frames() -> Result<Vec<CanBusFrame>> {
             out.push(CanBusFrame {
                 leg,
                 frame: RsEvent::disable(can_id, true).encode()?,
+            });
+        }
+    }
+    for leg in LegId::ALL {
+        for can_id in 1..=4 {
+            out.push(CanBusFrame {
+                leg,
+                frame: RsEvent::set_run_mode(can_id, RsRunMode::Control).encode()?,
             });
         }
     }
@@ -114,9 +231,12 @@ pub struct SocketCanCore {
     disable_clear_errors: bool,
     pending_disable_mask: u16,
     vbus_cursor: usize,
+    vbus_sweep_remaining: usize,
+    vbus_next_sweep_us: u64,
     seq: u64,
     imu: ImuState,
     joints: [JointFeedback; NUM_JOINTS],
+    firmware_versions: [Option<[u8; 4]>; NUM_JOINTS],
     rx_frames: u64,
 }
 
@@ -130,9 +250,12 @@ impl SocketCanCore {
             disable_clear_errors: false,
             pending_disable_mask: 0,
             vbus_cursor: 0,
+            vbus_sweep_remaining: NUM_JOINTS,
+            vbus_next_sweep_us: 0,
             seq: 0,
             imu: ImuState::default(),
             joints: [JointFeedback::default(); NUM_JOINTS],
+            firmware_versions: [None; NUM_JOINTS],
             rx_frames: 0,
         };
         let startup = core.maybe_take_startup_frames()?;
@@ -157,6 +280,10 @@ impl SocketCanCore {
 
     pub fn joints(&self) -> &[JointFeedback; NUM_JOINTS] {
         &self.joints
+    }
+
+    pub fn firmware_versions(&self) -> &[Option<[u8; 4]>; NUM_JOINTS] {
+        &self.firmware_versions
     }
 
     pub fn set_imu(&mut self, imu: ImuState) {
@@ -205,6 +332,17 @@ impl SocketCanCore {
             RsDecodedState::Motion(m) => {
                 if let Some(flat_idx) = leg_can_to_flat_index(leg, m.can_id) {
                     let slot = &mut self.joints[flat_idx];
+                    let prev_err = slot.error_bits;
+                    if m.error_bits != 0 && m.error_bits != prev_err {
+                        let names = decode_compressed_error_names(m.error_bits);
+                        tracing::warn!(
+                            leg = ?leg,
+                            can_id = m.can_id,
+                            error_bits = format_args!("0x{:02x}", m.error_bits),
+                            faults = ?names,
+                            "RobStride motor feedback reported error bits"
+                        );
+                    }
                     slot.q = m.position;
                     slot.dq = m.velocity;
                     slot.tau = m.torque;
@@ -231,17 +369,40 @@ impl SocketCanCore {
                     self.joints[flat_idx].vbus_v = v;
                 }
             }
+            RsDecodedState::FirmwareVersion(v) => {
+                if let Some(flat_idx) = leg_can_to_flat_index(leg, v.can_id) {
+                    self.firmware_versions[flat_idx] = Some(v.version);
+                }
+            }
             RsDecodedState::FaultFrame {
-                can_id, fault_bits, ..
+                can_id,
+                fault_bits,
+                warning_bits,
+                ..
             } => {
                 if let Some(flat_idx) = leg_can_to_flat_index(leg, can_id) {
                     let slot = &mut self.joints[flat_idx];
-                    slot.error_bits = fault_bits_to_error_u8(fault_bits);
+                    let prev_err = slot.error_bits;
+                    let folded = fault_bits_to_error_u8(fault_bits);
+                    if (fault_bits != 0 && folded != prev_err) || warning_bits != 0 {
+                        let fault_names = decode_fault_bits_32_names(fault_bits);
+                        let warning_names = decode_warning_bits_32_names(warning_bits);
+                        tracing::warn!(
+                            leg = ?leg,
+                            can_id,
+                            fault_bits = format_args!("0x{fault_bits:08x}"),
+                            warning_bits = format_args!("0x{warning_bits:08x}"),
+                            faults = ?fault_names,
+                            warnings = ?warning_names,
+                            "RobStride Type-21 fault/warning frame"
+                        );
+                    }
+                    slot.error_bits = folded;
                     slot.last_seen_us = now_us;
                     slot.online = true;
                 }
             }
-            _ => {}
+            RsDecodedState::DeviceId(_) | RsDecodedState::Param { .. } => {}
         }
     }
 
@@ -275,14 +436,24 @@ impl SocketCanCore {
                         }
                     }
                 }
-            }
-
-            // Periodic round-robin get_vbus query across all 16 motors
-            let idx = self.vbus_cursor % NUM_JOINTS;
-            self.vbus_cursor = (idx + 1) % NUM_JOINTS;
-            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
-            if let Ok(frame) = RsEvent::get_vbus(can_id).encode() {
-                on_tx(CanBusFrame { leg, frame });
+            } else {
+                // Periodic 16-motor get_vbus sweep once at boot and then every 10s (matching Dart `thunder.dart`).
+                if self.vbus_sweep_remaining == 0 && now_us >= self.vbus_next_sweep_us {
+                    self.vbus_cursor = 0;
+                    self.vbus_sweep_remaining = NUM_JOINTS;
+                }
+                if self.vbus_sweep_remaining > 0 {
+                    let idx = self.vbus_cursor % NUM_JOINTS;
+                    self.vbus_cursor = (idx + 1) % NUM_JOINTS;
+                    self.vbus_sweep_remaining -= 1;
+                    if self.vbus_sweep_remaining == 0 {
+                        self.vbus_next_sweep_us = now_us.saturating_add(VBUS_POLL_INTERVAL_US);
+                    }
+                    let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+                    if let Ok(frame) = RsEvent::get_vbus(can_id).encode() {
+                        on_tx(CanBusFrame { leg, frame });
+                    }
+                }
             }
         }
 
@@ -365,6 +536,15 @@ impl SocketCanCore {
             out.push(CanBusFrame { leg, frame });
         }
         Ok(out)
+    }
+
+    /// Encodes [`MitCmd16`] into 4 stack-allocated [`LegCanBatch`]es (`FR`, `FL`, `RR`, `RL`,
+    /// each `can_id = 1..=4`) when transmission is active, or `Ok(None)` when gated off.
+    pub fn encode_mit_cmd_by_leg(&self, cmd: &MitCmd16) -> Result<Option<[LegCanBatch; 4]>> {
+        if !self.tx_enabled || self.disable_pending || !self.motors_enabled {
+            return Ok(None);
+        }
+        partition_mit_cmd_by_leg(cmd).map(Some)
     }
 
     pub fn calibrate_set_zero(&mut self) -> Result<Vec<CanBusFrame>> {
@@ -670,9 +850,10 @@ mod linux_hal {
     use crate::serial_imu::{resolve_imu_baud_from_env, SerialImuReader, DEFAULT_IMU_BAUD};
     use crate::traits::{CanBusFrame, HalBackend, HalDiagnostics};
 
-    use super::SocketCanCore;
+    use super::{MaintenanceFrameBuf, SocketCanCore, MOTORS_PER_LEG, RX_MMSG_BATCH};
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct LinuxCanFrame {
         can_id: u32,
         len: u8,
@@ -681,6 +862,19 @@ mod linux_hal {
         len8_dlc: u8,
         data: [u8; 8],
     }
+
+    impl LinuxCanFrame {
+        const ZERO: Self = Self {
+            can_id: 0,
+            len: 0,
+            pad: 0,
+            res0: 0,
+            len8_dlc: 0,
+            data: [0; 8],
+        };
+    }
+
+    const _: () = assert!(std::mem::size_of::<LinuxCanFrame>() == 16);
 
     /// Native Linux SocketCAN (`can0..can3`) backend with Hipnuc Hi91 serial IMU,
     /// YunZhuo / Linux `/dev/input/js*` remote input, round-robin Vbus polling, and verified disable.
@@ -815,10 +1009,10 @@ mod linux_hal {
             if frames.is_empty() {
                 return;
             }
-            // Pace batches slightly across the 84-frame sequence so hardware CAN TX queues never drop
+            // Pace batches slightly across the 100-frame sequence so hardware CAN TX queues never drop
             for (idx, item) in frames.iter().enumerate() {
                 self.send_raw(item.leg, item.frame);
-                if idx == 15 || idx == 31 || idx == 35 || idx == 51 || idx == 67 {
+                if idx == 15 || idx == 31 || idx == 47 || idx == 51 || idx == 67 || idx == 83 {
                     thread::sleep(Duration::from_millis(10));
                 }
             }
@@ -895,40 +1089,110 @@ mod linux_hal {
         }
 
         fn poll_rx(&mut self, now_us: u64) {
+            let frame_sz = std::mem::size_of::<LinuxCanFrame>();
             for (leg_idx, &fd) in self.fds.iter().enumerate() {
                 if fd < 0 {
                     continue;
                 }
                 let leg = LegId::from_index(leg_idx).unwrap();
                 loop {
-                    let mut cf = LinuxCanFrame {
-                        can_id: 0,
-                        len: 0,
+                    let mut cfs = [LinuxCanFrame::ZERO; RX_MMSG_BATCH];
+                    let mut iovecs: [libc::iovec; RX_MMSG_BATCH] = unsafe { std::mem::zeroed() };
+                    let mut hdrs: [libc::mmsghdr; RX_MMSG_BATCH] = unsafe { std::mem::zeroed() };
+
+                    for ((cf_slot, iov_slot), hdr_slot) in
+                        cfs.iter_mut().zip(iovecs.iter_mut()).zip(hdrs.iter_mut())
+                    {
+                        iov_slot.iov_base = (cf_slot as *mut LinuxCanFrame).cast::<libc::c_void>();
+                        iov_slot.iov_len = frame_sz;
+                        hdr_slot.msg_hdr.msg_iov = iov_slot as *mut libc::iovec;
+                        hdr_slot.msg_hdr.msg_iovlen = 1;
+                    }
+
+                    let count = unsafe {
+                        libc::recvmmsg(
+                            fd,
+                            hdrs.as_mut_ptr(),
+                            RX_MMSG_BATCH as libc::c_uint,
+                            libc::MSG_DONTWAIT,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if count <= 0 {
+                        break;
+                    }
+                    let received = (count as usize).min(RX_MMSG_BATCH);
+                    for (cf, hdr) in cfs[..received].iter().zip(hdrs[..received].iter()) {
+                        if (hdr.msg_len as usize) < frame_sz {
+                            continue;
+                        }
+                        if (cf.can_id & Self::CAN_EFF_FLAG) == 0 || cf.len != 8 {
+                            continue;
+                        }
+                        let raw = RawCanFrame {
+                            id: cf.can_id & Self::CAN_EFF_MASK,
+                            data: cf.data,
+                        };
+                        self.core.ingest_rx_frame(leg, raw, now_us);
+                    }
+                    if received < RX_MMSG_BATCH {
+                        break;
+                    }
+                }
+            }
+        }
+
+        fn send_batch_leg(&mut self, leg: LegId, frames: &[RawCanFrame]) {
+            if frames.is_empty() || !self.core.tx_enabled() {
+                return;
+            }
+            let fd = self.fds[leg as usize];
+            if fd < 0 {
+                self.tx_dropped += frames.len() as u64;
+                return;
+            }
+
+            let frame_sz = std::mem::size_of::<LinuxCanFrame>();
+            for chunk in frames.chunks(MOTORS_PER_LEG) {
+                let batch_len = chunk.len();
+                let mut cfs = [LinuxCanFrame::ZERO; MOTORS_PER_LEG];
+                let mut iovecs: [libc::iovec; MOTORS_PER_LEG] = unsafe { std::mem::zeroed() };
+                let mut hdrs: [libc::mmsghdr; MOTORS_PER_LEG] = unsafe { std::mem::zeroed() };
+
+                for ((cf_slot, iov_slot), (hdr_slot, raw)) in cfs[..batch_len]
+                    .iter_mut()
+                    .zip(iovecs[..batch_len].iter_mut())
+                    .zip(hdrs[..batch_len].iter_mut().zip(chunk.iter()))
+                {
+                    *cf_slot = LinuxCanFrame {
+                        can_id: raw.id | Self::CAN_EFF_FLAG,
+                        len: 8,
                         pad: 0,
                         res0: 0,
                         len8_dlc: 0,
-                        data: [0; 8],
+                        data: raw.data,
                     };
-                    let n = unsafe {
-                        libc::recv(
-                            fd,
-                            (&mut cf as *mut LinuxCanFrame).cast(),
-                            std::mem::size_of::<LinuxCanFrame>(),
-                            libc::MSG_DONTWAIT,
-                        )
-                    };
-                    if n < std::mem::size_of::<LinuxCanFrame>() as isize {
-                        break;
-                    }
-                    if (cf.can_id & Self::CAN_EFF_FLAG) == 0 || cf.len != 8 {
-                        continue;
-                    }
-                    let raw = RawCanFrame {
-                        id: cf.can_id & Self::CAN_EFF_MASK,
-                        data: cf.data,
-                    };
-                    self.core.ingest_rx_frame(leg, raw, now_us);
+                    iov_slot.iov_base = (cf_slot as *mut LinuxCanFrame).cast::<libc::c_void>();
+                    iov_slot.iov_len = frame_sz;
+                    hdr_slot.msg_hdr.msg_iov = iov_slot as *mut libc::iovec;
+                    hdr_slot.msg_hdr.msg_iovlen = 1;
                 }
+
+                let rc = unsafe {
+                    libc::sendmmsg(
+                        fd,
+                        hdrs.as_mut_ptr(),
+                        batch_len as libc::c_uint,
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                let sent = if rc > 0 {
+                    (rc as usize).min(batch_len)
+                } else {
+                    0
+                };
+                self.tx_frames += sent as u64;
+                self.tx_dropped += (batch_len - sent) as u64;
             }
         }
 
@@ -993,11 +1257,11 @@ mod linux_hal {
             if let Some(ref imu_reader) = self.imu_reader {
                 self.core.set_imu(imu_reader.sample(now_us));
             }
-            let mut maintenance = Vec::with_capacity(4);
+            let mut maintenance = MaintenanceFrameBuf::new();
             let frame = self.core.sample_proprio_step(now_us, |cb| {
-                maintenance.push(cb);
+                let _ = maintenance.push(cb);
             });
-            for item in maintenance {
+            for item in maintenance.as_slice() {
                 self.send_raw(item.leg, item.frame);
             }
             frame
@@ -1038,9 +1302,10 @@ mod linux_hal {
         }
 
         fn send_mit_verified(&mut self, cmd: &MitCmd16) -> Result<()> {
-            let frames = self.core.encode_mit_cmd(cmd)?;
-            for item in frames {
-                self.send_raw(item.leg, item.frame);
+            if let Some(batches) = self.core.encode_mit_cmd_by_leg(cmd)? {
+                for batch in &batches {
+                    self.send_batch_leg(batch.leg, &batch.frames);
+                }
             }
             Ok(())
         }

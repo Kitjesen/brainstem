@@ -82,6 +82,7 @@ enum TransitionTask {
         target: JointVec16,
         step: usize,
         total: usize,
+        pending_sit_down: bool,
     },
     SitDown {
         start: JointVec16,
@@ -123,6 +124,8 @@ pub struct BrainEngine {
     last_commanded_pose: JointVec16,
     last_commanded_kp: JointVec16,
     last_commanded_kd: JointVec16,
+    grounded_hold_pose: Option<JointVec16>,
+    trace_tick_counter: u64,
     latest_proprio: ProprioFrame,
     has_proprio: bool,
     sim_proprio_override: Option<ProprioFrame>,
@@ -162,6 +165,8 @@ impl BrainEngine {
             last_commanded_pose: JointVec16::zero(),
             last_commanded_kp: JointVec16::zero(),
             last_commanded_kd: JointVec16::zero(),
+            grounded_hold_pose: None,
+            trace_tick_counter: 0,
             latest_proprio: ProprioFrame::default(),
             has_proprio: false,
             sim_proprio_override: None,
@@ -388,6 +393,44 @@ impl BrainEngine {
         &self.latest_proprio
     }
 
+    fn validate_enable_proprio(&self) -> Result<()> {
+        if !self.has_proprio && !self.hal.name().starts_with("socketcan") {
+            return Ok(());
+        }
+        let mask = self.latest_proprio.online_mask();
+        if mask != 0xFFFF || !self.latest_proprio.imu.online {
+            bail!(
+                "EnableMotors refused: incomplete proprioception (online_mask=0x{mask:04x}, imu_online={})",
+                self.latest_proprio.imu.online
+            );
+        }
+        let limit_rad = self.safety.config().max_leg_joint_rad;
+        for (i, j) in self.latest_proprio.joints.iter().enumerate() {
+            if j.status_code == 1 || j.status_code == 3 {
+                bail!(
+                    "EnableMotors refused: joint {i} unsafe status_code={}",
+                    j.status_code
+                );
+            }
+            if j.error_bits != 0 {
+                bail!(
+                    "EnableMotors refused: joint {i} active error_bits=0x{:02x}",
+                    j.error_bits
+                );
+            }
+            if !j.dq.is_finite() || !j.tau.is_finite() {
+                bail!("EnableMotors refused: joint {i} non-finite velocity/torque");
+            }
+            if i < WHEEL_START_INDEX && (!j.q.is_finite() || j.q.abs() > limit_rad) {
+                bail!(
+                    "EnableMotors refused: leg joint {i} position {:.3} rad exceeds limit ±{limit_rad:.2} rad",
+                    j.q
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn enable_motors(&mut self) -> Result<()> {
         if self.fsm != FsmState::Grounded {
             bail!(
@@ -395,7 +438,14 @@ impl BrainEngine {
                 self.fsm
             );
         }
-        self.safety.enable_motors(self.hal.as_mut())
+        self.validate_enable_proprio()?;
+        self.safety.enable_motors(self.hal.as_mut())?;
+        self.grounded_hold_pose = None;
+        tracing::info!(
+            online_mask = format_args!("0x{:04x}", self.latest_proprio.online_mask()),
+            "Motors enabled in Grounded state"
+        );
+        Ok(())
     }
 
     pub fn external_enable_motors(&mut self) -> Result<()> {
@@ -413,9 +463,11 @@ impl BrainEngine {
         self.walk_cmd = WalkCommand::default();
         self.force_wheel_stop = false;
         self.transition_task = None;
+        self.grounded_hold_pose = None;
         if self.fsm != FsmState::External && self.fsm != FsmState::Recovery {
             self.fsm = FsmState::Grounded;
         }
+        tracing::info!(clear_errors, fsm = ?self.fsm, "Motors disabled");
         self.safety.disable_motors(self.hal.as_mut(), clear_errors)
     }
 
@@ -424,8 +476,10 @@ impl BrainEngine {
         self.walk_cmd = WalkCommand::default();
         self.force_wheel_stop = false;
         self.transition_task = None;
+        self.grounded_hold_pose = None;
         self.external = ExternalSessionState::default();
         self.fsm = FsmState::Grounded;
+        tracing::info!("Motor fault latch cleared; FSM reset to Grounded");
         self.safety.clear_fault(self.hal.as_mut())
     }
 
@@ -457,37 +511,87 @@ impl BrainEngine {
         let target = JointVec16(pkg.graph.manifest().kinematics.standing_pose).discard_wheels();
         let counts = pkg.graph.manifest().kinematics.stand_up_counts;
         let start = self.latest_proprio.positions().discard_wheels();
+        self.begin_stand_up_from(start, target, counts, false);
+        Ok(())
+    }
+
+    fn begin_stand_up_from(
+        &mut self,
+        start: JointVec16,
+        target: JointVec16,
+        total: usize,
+        pending_sit_down: bool,
+    ) {
         self.walk_cmd = WalkCommand::default();
         self.force_wheel_stop = false;
+        self.grounded_hold_pose = None;
+        self.trace_tick_counter = 0;
         self.fsm = FsmState::Transitioning;
+        tracing::info!(
+            counts = total,
+            pending_sit_down,
+            start_thigh = format_args!(
+                "[{:.3},{:.3},{:.3},{:.3}]",
+                start.0[1], start.0[4], start.0[7], start.0[10]
+            ),
+            target_thigh = format_args!(
+                "[{:.3},{:.3},{:.3},{:.3}]",
+                target.0[1], target.0[4], target.0[7], target.0[10]
+            ),
+            start_calf = format_args!(
+                "[{:.3},{:.3},{:.3},{:.3}]",
+                start.0[2], start.0[5], start.0[8], start.0[11]
+            ),
+            target_calf = format_args!(
+                "[{:.3},{:.3},{:.3},{:.3}]",
+                target.0[2], target.0[5], target.0[8], target.0[11]
+            ),
+            "StandUp started"
+        );
         self.transition_task = Some(TransitionTask::StandUp {
             start,
             target,
             step: 0,
-            total: counts,
+            total,
+            pending_sit_down,
         });
-        Ok(())
     }
 
-    pub fn sit_down(&mut self) -> Result<()> {
-        if self.fsm != FsmState::Standing && self.fsm != FsmState::Walking {
-            bail!("SitDown requires Standing or Walking state");
-        }
-        let Some(pkg) = self.policies.active() else {
-            bail!("No active locomotion policy loaded");
-        };
-        let target = JointVec16(pkg.graph.manifest().kinematics.sitting_pose).discard_wheels();
-        let counts = pkg.graph.manifest().kinematics.sit_down_counts;
-        let start = self.latest_proprio.positions().discard_wheels();
+    fn begin_sit_down_from(&mut self, start: JointVec16, target: JointVec16, total: usize) {
         self.walk_cmd = WalkCommand::default();
         self.force_wheel_stop = false;
+        self.grounded_hold_pose = None;
+        self.trace_tick_counter = 0;
         self.fsm = FsmState::Transitioning;
+        tracing::info!(counts = total, "SitDown started");
         self.transition_task = Some(TransitionTask::SitDown {
             start,
             target,
             step: 0,
-            total: counts,
+            total,
         });
+    }
+
+    pub fn sit_down(&mut self) -> Result<()> {
+        let is_stand_up = self.fsm == FsmState::Transitioning
+            && matches!(self.transition_task, Some(TransitionTask::StandUp { .. }));
+        if self.fsm != FsmState::Standing && self.fsm != FsmState::Walking && !is_stand_up {
+            bail!("SitDown requires Standing, Walking, or active StandUp transition");
+        }
+        let kinematics = {
+            let Some(pkg) = self.policies.active() else {
+                bail!("No active locomotion policy loaded");
+            };
+            pkg.graph.manifest().kinematics.clone()
+        };
+        let start = self.latest_proprio.positions().discard_wheels();
+        if self.fsm == FsmState::Walking {
+            let standing_target = JointVec16(kinematics.standing_pose).discard_wheels();
+            self.begin_stand_up_from(start, standing_target, kinematics.stand_up_counts, true);
+        } else {
+            let sitting_target = JointVec16(kinematics.sitting_pose).discard_wheels();
+            self.begin_sit_down_from(start, sitting_target, kinematics.sit_down_counts);
+        }
         Ok(())
     }
 
@@ -503,7 +607,9 @@ impl BrainEngine {
         self.arbiter.force_revoke();
         self.walk_cmd = WalkCommand::default();
         self.force_wheel_stop = false;
+        self.grounded_hold_pose = None;
         self.fsm = FsmState::Damping;
+        tracing::info!("Entered analytic Damping soft-stop");
         self.transition_task = Some(TransitionTask::Damp {
             entry: self.last_commanded_pose.discard_wheels(),
             entry_kp: self.last_commanded_kp.discard_wheels(),
@@ -541,6 +647,7 @@ impl BrainEngine {
             self.walk_cmd = WalkCommand::default();
             self.force_wheel_stop = false;
             self.transition_task = None;
+            self.grounded_hold_pose = None;
             if self.fsm == FsmState::External {
                 self.external = ExternalSessionState::default();
             }
@@ -683,7 +790,11 @@ impl BrainEngine {
             } else if rising_l1 && (self.fsm == FsmState::Grounded || self.fsm == FsmState::Walking)
             {
                 let _ = self.stand_up();
-            } else if rising_l2 && (self.fsm == FsmState::Standing || self.fsm == FsmState::Walking)
+            } else if rising_l2
+                && (self.fsm == FsmState::Standing
+                    || self.fsm == FsmState::Walking
+                    || (self.fsm == FsmState::Transitioning
+                        && matches!(self.transition_task, Some(TransitionTask::StandUp { .. }))))
             {
                 let _ = self.sit_down();
             } else if self.fsm == FsmState::Standing || self.fsm == FsmState::Walking {
@@ -813,15 +924,59 @@ impl BrainEngine {
 
         match self.fsm {
             FsmState::Grounded => {
-                self.record_history(
-                    now_us,
-                    &proprio,
-                    prev_action,
-                    self.last_commanded_pose,
-                    JointVec16::zero(),
-                    JointVec16::zero(),
-                    Vec::new(),
-                );
+                if self.safety.motor_output_enabled() {
+                    if self.grounded_hold_pose.is_none()
+                        && proprio.online_mask() == 0xFFFF
+                        && proprio.imu.online
+                    {
+                        let hold = proprio.positions().discard_wheels();
+                        self.grounded_hold_pose = Some(hold);
+                        tracing::info!(
+                            thigh = format_args!(
+                                "[{:.3},{:.3},{:.3},{:.3}]",
+                                hold.0[1], hold.0[4], hold.0[7], hold.0[10]
+                            ),
+                            "Grounded hold latched: 12 leg joints fixed, wheel targets zero"
+                        );
+                    }
+                    if let Some(hold) = self.grounded_hold_pose {
+                        self.last_commanded_pose = hold;
+                        let cmd = MitCmd16::from_action_and_gains(&hold, &infer_kp, &infer_kd);
+                        let _ = self.dispatch_mit_checked(&proprio, now_us, false, None, &cmd);
+                        self.record_history(
+                            now_us,
+                            &proprio,
+                            prev_action,
+                            hold,
+                            infer_kp,
+                            infer_kd,
+                            Vec::new(),
+                        );
+                    } else {
+                        self.record_history(
+                            now_us,
+                            &proprio,
+                            prev_action,
+                            self.last_commanded_pose,
+                            JointVec16::zero(),
+                            JointVec16::zero(),
+                            Vec::new(),
+                        );
+                    }
+                } else {
+                    if self.grounded_hold_pose.take().is_some() {
+                        tracing::info!("Grounded hold released: motor output disabled");
+                    }
+                    self.record_history(
+                        now_us,
+                        &proprio,
+                        prev_action,
+                        self.last_commanded_pose,
+                        JointVec16::zero(),
+                        JointVec16::zero(),
+                        Vec::new(),
+                    );
+                }
             }
             FsmState::Transitioning | FsmState::Damping => {
                 if let Some(mut task) = self.transition_task.take() {
@@ -831,6 +986,7 @@ impl BrainEngine {
                             target,
                             step,
                             total,
+                            pending_sit_down,
                         } => {
                             let t = if *total == 0 {
                                 1.0
@@ -844,10 +1000,31 @@ impl BrainEngine {
                                 .dispatch_mit_checked(&proprio, now_us, false, None, &cmd)
                                 .is_ok()
                             {
+                                self.maybe_log_trace10(&proprio, &pose, &stand_kp, &stand_kd);
                                 if *step >= *total {
-                                    self.fsm = FsmState::Standing;
-                                    if self.height.supported {
-                                        self.height.start_handover(pose, stand_kp, stand_kd);
+                                    if *pending_sit_down {
+                                        if let Some(kinematics) = self
+                                            .policies
+                                            .active()
+                                            .map(|pkg| pkg.graph.manifest().kinematics.clone())
+                                        {
+                                            let sit_target = JointVec16(kinematics.sitting_pose)
+                                                .discard_wheels();
+                                            let sit_start = proprio.positions().discard_wheels();
+                                            self.begin_sit_down_from(
+                                                sit_start,
+                                                sit_target,
+                                                kinematics.sit_down_counts,
+                                            );
+                                        } else {
+                                            self.fsm = FsmState::Standing;
+                                        }
+                                    } else {
+                                        self.fsm = FsmState::Standing;
+                                        tracing::info!("StandUp completed; FSM entered Standing");
+                                        if self.height.supported {
+                                            self.height.start_handover(pose, stand_kp, stand_kd);
+                                        }
                                     }
                                 } else {
                                     *step += 1;
@@ -882,8 +1059,10 @@ impl BrainEngine {
                                 .dispatch_mit_checked(&proprio, now_us, false, None, &cmd)
                                 .is_ok()
                             {
+                                self.maybe_log_trace10(&proprio, &pose, &stand_kp, &stand_kd);
                                 if *step >= *total {
                                     self.fsm = FsmState::Grounded;
+                                    tracing::info!("SitDown completed; disabling motors");
                                     let _ = self.safety.disable_motors(self.hal.as_mut(), false);
                                 } else {
                                     *step += 1;
@@ -1093,7 +1272,12 @@ impl BrainEngine {
                     self.last_commanded_pose = pose;
                     let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
                     let b_ref = bounds_opt.as_ref().map(|(l, u)| (l, u));
-                    let _ = self.dispatch_mit_checked(&proprio, now_us, true, b_ref, &cmd);
+                    if self
+                        .dispatch_mit_checked(&proprio, now_us, true, b_ref, &cmd)
+                        .is_ok()
+                    {
+                        self.maybe_log_trace10(&proprio, &pose, &kp, &kd);
+                    }
                     self.record_history(now_us, &proprio, prev_action, pose, kp, kd, obs_vec);
                 } else {
                     self.enter_damp();
@@ -1110,6 +1294,41 @@ impl BrainEngine {
             }
             FsmState::External | FsmState::Recovery => {}
         }
+    }
+
+    fn maybe_log_trace10(
+        &mut self,
+        proprio: &ProprioFrame,
+        target: &JointVec16,
+        kp: &JointVec16,
+        kd: &JointVec16,
+    ) {
+        if !self.safety.motor_output_enabled() {
+            return;
+        }
+        let tick = self.trace_tick_counter;
+        self.trace_tick_counter = self.trace_tick_counter.wrapping_add(1);
+        if !tick.is_multiple_of(5) {
+            return;
+        }
+        let j = &proprio.joints;
+        let pg = proprio.imu.projected_gravity;
+        tracing::info!(
+            fsm = ?self.fsm,
+            cmd = format_args!("{:.2},{:.2},{:.2}", self.walk_cmd.vx, self.walk_cmd.vy, self.walk_cmd.yaw),
+            hipP = format_args!("{:.3},{:.3},{:.3},{:.3}", j[0].q, j[3].q, j[6].q, j[9].q),
+            thighT = format_args!("{:.3},{:.3},{:.3},{:.3}", target.0[1], target.0[4], target.0[7], target.0[10]),
+            thighP = format_args!("{:.3},{:.3},{:.3},{:.3}", j[1].q, j[4].q, j[7].q, j[10].q),
+            thighTau = format_args!("{:.1},{:.1},{:.1},{:.1}", j[1].tau, j[4].tau, j[7].tau, j[10].tau),
+            calfT = format_args!("{:.3},{:.3},{:.3},{:.3}", target.0[2], target.0[5], target.0[8], target.0[11]),
+            calfP = format_args!("{:.3},{:.3},{:.3},{:.3}", j[2].q, j[5].q, j[8].q, j[11].q),
+            wheelV = format_args!("{:.2},{:.2},{:.2},{:.2}", j[12].dq, j[13].dq, j[14].dq, j[15].dq),
+            pg = format_args!("{:.3},{:.3},{:.3}", pg[0], pg[1], pg[2]),
+            kp0 = format_args!("{:.1}", kp.0[0]),
+            kd0 = format_args!("{:.2}", kd.0[0]),
+            wkd = format_args!("{:.1}", kd.0[12]),
+            "TRACE10"
+        );
     }
 
     fn record_proprio(&mut self, proprio: ProprioFrame) {

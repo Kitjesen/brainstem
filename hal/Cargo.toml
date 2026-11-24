@@ -9,3 +9,4 @@ description = "Hardware Abstraction Layer for DOSO Brainstem: bit-exact RobStrid
 anyhow = "1"
 doso-core = { path = "../core" }
 libc = "0.2"
+tracing = "0.1"

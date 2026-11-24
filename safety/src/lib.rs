@@ -44,6 +44,10 @@ pub const DEPLOY_ACTION_MAX: [f64; NUM_JOINTS] = [
     37.69911184307752,
 ];
 
+/// Default absolute leg joint angle limit (rad) matching Dart `THUNDER_JOINT_LIMIT_RAD = 3.14`.
+#[allow(clippy::approx_constant)]
+pub const DEFAULT_MAX_LEG_JOINT_RAD: f64 = 3.14;
+
 #[derive(Debug, Clone)]
 pub struct SafetyConfig {
     pub allow_motor_enable: bool,
@@ -53,6 +57,8 @@ pub struct SafetyConfig {
     pub max_temp_c: f32,
     pub damp_kd_leg: f64,
     pub damp_kd_wheel: f64,
+    /// Maximum allowed absolute leg joint angle (`0..12`, rad) matching Dart `startJointLimitMonitoring`.
+    pub max_leg_joint_rad: f64,
 }
 
 impl Default for SafetyConfig {
@@ -64,6 +70,7 @@ impl Default for SafetyConfig {
             max_temp_c: 85.0,
             damp_kd_leg: 8.0,
             damp_kd_wheel: 3.0,
+            max_leg_joint_rad: DEFAULT_MAX_LEG_JOINT_RAD,
         }
     }
 }
@@ -77,6 +84,7 @@ pub enum SafetyTripReason {
     TiltExceeded,
     MotorFaultOrOvertemp,
     StaleProprioception,
+    JointLimitExceeded,
 }
 
 /// The single unbypassable gateway to `HalBackend::send_mit_verified`.
@@ -186,12 +194,23 @@ impl SafetyGate {
         {
             return Err(SafetyTripReason::StaleProprioception);
         }
-        for j in &proprio.joints {
+        for (idx, j) in proprio.joints.iter().enumerate() {
             if !j.online || now_us.saturating_sub(j.last_seen_us) > self.cfg.max_proprio_age_us {
                 return Err(SafetyTripReason::StaleProprioception);
             }
             if j.error_bits != 0 || j.temp_c > self.cfg.max_temp_c {
                 return Err(SafetyTripReason::MotorFaultOrOvertemp);
+            }
+            if idx < WHEEL_START_INDEX
+                && (!j.q.is_finite() || j.q.abs() > self.cfg.max_leg_joint_rad)
+            {
+                tracing::warn!(
+                    joint_idx = idx,
+                    q_rad = j.q,
+                    limit_rad = self.cfg.max_leg_joint_rad,
+                    "Leg joint position exceeded safety limit"
+                );
+                return Err(SafetyTripReason::JointLimitExceeded);
             }
         }
         if enforce_tilt && (-proprio.imu.projected_gravity[2]) < self.cfg.min_upright_cos {
@@ -320,5 +339,32 @@ mod tests {
             SafetyGate::validate_mit_frame(&stand_frame, None).unwrap_err(),
             SafetyTripReason::HardwareLimitExceeded
         );
+    }
+
+    #[test]
+    fn leg_joint_limit_exceeded_trips_while_wheel_wrap_allowed() {
+        let mut hal = BenchNullHal::new(true);
+        let mut gate = SafetyGate::new(SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        });
+        gate.enable_motors(&mut hal).unwrap();
+        let mut proprio = hal.sample_proprio(1_000);
+        let cmd = MitCmd16::default();
+
+        // Wheel angle beyond ±3.14 rad is normal continuous rotation and must NOT trip.
+        proprio.joints[WHEEL_START_INDEX].q = 12.0;
+        assert!(gate
+            .filter_and_dispatch(&mut hal, &proprio, 1_000, false, None, &cmd)
+            .is_ok());
+        assert!(gate.motor_output_enabled());
+
+        // Leg joint beyond ±3.14 rad must trip JointLimitExceeded and disable motors.
+        proprio.joints[1].q = -3.15;
+        let err = gate
+            .filter_and_dispatch(&mut hal, &proprio, 1_000, false, None, &cmd)
+            .unwrap_err();
+        assert_eq!(err, SafetyTripReason::JointLimitExceeded);
+        assert!(!gate.motor_output_enabled());
     }
 }

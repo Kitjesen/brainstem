@@ -45,9 +45,17 @@ struct Args {
     #[arg(long, env = "DOSO_HAL_BACKEND", default_value = "bench")]
     hal_backend: String,
 
-    /// Comma-separated 4-leg SocketCAN interface names in `[FR,FL,RR,RL]` order.
-    #[arg(long, env = "DOSO_CAN_IFACES", default_value = "can0,can2,can1,can3")]
-    can_ifaces: String,
+    /// Comma-separated 4-leg SocketCAN interface names in `[FR,FL,RR,RL]` order (overrides `DOSO_HARDWARE_CONFIG`).
+    #[arg(long, env = "DOSO_CAN_IFACES")]
+    can_ifaces: Option<String>,
+
+    /// Optional robot hardware YAML (`can_buses: { fr, fl, rr, rl }`) used when `DOSO_CAN_IFACES` is unset.
+    #[arg(long, env = "DOSO_HARDWARE_CONFIG")]
+    hardware_config: Option<PathBuf>,
+
+    /// Maximum allowed absolute leg joint angle (rad), matching Dart `THUNDER_JOINT_LIMIT_RAD`.
+    #[arg(long, env = "THUNDER_JOINT_LIMIT_RAD", default_value_t = doso_safety::DEFAULT_MAX_LEG_JOINT_RAD)]
+    joint_limit_rad: f64,
 
     /// Explicitly allow physical motor enable & CAN TX (`false` = 100% read-only / benchtop safe!).
     #[arg(long, env = "THUNDER_ALLOW_MOTOR_ENABLE", default_value_t = false)]
@@ -110,6 +118,58 @@ struct Args {
 
     #[arg(long, env = "DOSO_SHM_CMD_NAME", default_value = "/doso_ext_cmd_v1")]
     shm_cmd_name: String,
+}
+
+const DEFAULT_CAN_IFACES: [&str; 4] = ["can0", "can2", "can1", "can3"];
+
+#[derive(serde::Deserialize)]
+struct HardwareConfigCanOnly {
+    can_buses: Option<HardwareCanBuses>,
+}
+
+#[derive(serde::Deserialize)]
+struct HardwareCanBuses {
+    fr: String,
+    fl: String,
+    rr: String,
+    rl: String,
+}
+
+fn resolve_can_ifaces(
+    cli_or_env: Option<&str>,
+    hardware_config: Option<&Path>,
+) -> Result<([String; 4], String)> {
+    if let Some(raw) = cli_or_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok((
+            parse_can_ifaces(raw)?,
+            "--can-ifaces / DOSO_CAN_IFACES".to_string(),
+        ));
+    }
+    if let Some(path) = hardware_config {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            anyhow::anyhow!(
+                "failed reading DOSO_HARDWARE_CONFIG '{}': {e}",
+                path.display()
+            )
+        })?;
+        let parsed: HardwareConfigCanOnly = serde_yaml::from_str(&raw).map_err(|e| {
+            anyhow::anyhow!(
+                "failed parsing DOSO_HARDWARE_CONFIG '{}': {e}",
+                path.display()
+            )
+        })?;
+        if let Some(buses) = parsed.can_buses {
+            let joined = format!("{},{},{},{}", buses.fr, buses.fl, buses.rr, buses.rl);
+            return Ok((
+                parse_can_ifaces(&joined)?,
+                format!("DOSO_HARDWARE_CONFIG ({})", path.display()),
+            ));
+        }
+    }
+    Ok((
+        DEFAULT_CAN_IFACES.map(ToOwned::to_owned),
+        "built-in default".to_string(),
+    ))
 }
 
 fn parse_can_ifaces(raw: &str) -> Result<[String; 4]> {
@@ -353,12 +413,22 @@ async fn main() -> Result<()> {
     // Lock current and future memory pages in RAM on Linux RT boards before launching loops.
     lock_process_memory_best_effort();
 
-    let can_ifaces = parse_can_ifaces(&args.can_ifaces)?;
+    let (can_ifaces, can_source) =
+        resolve_can_ifaces(args.can_ifaces.as_deref(), args.hardware_config.as_deref())?;
+    info!(
+        source = %can_source,
+        fr = %can_ifaces[0],
+        fl = %can_ifaces[1],
+        rr = %can_ifaces[2],
+        rl = %can_ifaces[3],
+        "Resolved 4-leg CAN interface topology"
+    );
     let hal = create_hal(&args.hal_backend, &can_ifaces, args.allow_motor_enable)?;
     let mut engine = BrainEngine::new(
         hal,
         SafetyConfig {
             allow_motor_enable: args.allow_motor_enable,
+            max_leg_joint_rad: args.joint_limit_rad,
             ..SafetyConfig::default()
         },
     );
@@ -662,9 +732,28 @@ mod tests {
         let parsed =
             Args::try_parse_from(["doso-brainstem", "--can-ifaces", "can0,can1,can2,can3"])
                 .unwrap();
-        assert_eq!(
-            parse_can_ifaces(&parsed.can_ifaces).unwrap(),
-            ["can0", "can1", "can2", "can3"]
-        );
+        let (resolved, _) = resolve_can_ifaces(
+            parsed.can_ifaces.as_deref(),
+            parsed.hardware_config.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(resolved, ["can0", "can1", "can2", "can3"]);
+
+        // Verify DOSO_HARDWARE_CONFIG YAML fallback when DOSO_CAN_IFACES is unset, and CLI/env override priority
+        let tmp = tempfile::tempdir().unwrap();
+        let hw_yaml = tmp.path().join("thunder_v4.yaml");
+        std::fs::write(
+            &hw_yaml,
+            "robot_model: thunder_v4\ncan_buses:\n  fr: can0\n  fl: can1\n  rr: can2\n  rl: can3\n",
+        )
+        .unwrap();
+        let (from_yaml, src) = resolve_can_ifaces(None, Some(&hw_yaml)).unwrap();
+        assert_eq!(from_yaml, ["can0", "can1", "can2", "can3"]);
+        assert!(src.contains("DOSO_HARDWARE_CONFIG"));
+
+        let (from_override, src2) =
+            resolve_can_ifaces(Some("can3,can2,can1,can0"), Some(&hw_yaml)).unwrap();
+        assert_eq!(from_override, ["can3", "can2", "can1", "can0"]);
+        assert!(src2.contains("DOSO_CAN_IFACES"));
     }
 }
