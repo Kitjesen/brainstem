@@ -45,6 +45,10 @@ struct Args {
     #[arg(long, env = "DOSO_HAL_BACKEND", default_value = "bench")]
     hal_backend: String,
 
+    /// Comma-separated 4-leg SocketCAN interface names in `[FR,FL,RR,RL]` order.
+    #[arg(long, env = "DOSO_CAN_IFACES", default_value = "can0,can2,can1,can3")]
+    can_ifaces: String,
+
     /// Explicitly allow physical motor enable & CAN TX (`false` = 100% read-only / benchtop safe!).
     #[arg(long, env = "THUNDER_ALLOW_MOTOR_ENABLE", default_value_t = false)]
     allow_motor_enable: bool,
@@ -108,16 +112,59 @@ struct Args {
     shm_cmd_name: String,
 }
 
-fn create_hal(backend: &str, allow_tx: bool) -> Result<Box<dyn HalBackend>> {
+fn parse_can_ifaces(raw: &str) -> Result<[String; 4]> {
+    let parts: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() != 4 {
+        anyhow::bail!(
+            "--can-ifaces / DOSO_CAN_IFACES must specify exactly 4 comma-separated interfaces (FR,FL,RR,RL), got {}",
+            parts.len()
+        );
+    }
+    Ok([
+        parts[0].clone(),
+        parts[1].clone(),
+        parts[2].clone(),
+        parts[3].clone(),
+    ])
+}
+
+fn create_hal(
+    backend: &str,
+    can_ifaces: &[String; 4],
+    allow_tx: bool,
+) -> Result<Box<dyn HalBackend>> {
     match backend {
-        "bench" | "null" | "sim" => Ok(Box::new(BenchNullHal::new(allow_tx))),
+        "bench" | "null" | "sim" => {
+            let _ = can_ifaces;
+            Ok(Box::new(BenchNullHal::new(allow_tx)))
+        }
         #[cfg(target_os = "linux")]
         "socketcan" | "rdk-s100-pcan" => {
-            // Canonical RDK S100 leg-to-SocketCAN mapping: FR=can0, FL=can2, RR=can1, RL=can3
-            let hal = doso_hal::SocketCanHal::open(["can0", "can2", "can1", "can3"], allow_tx)?;
+            let refs = [
+                can_ifaces[0].as_str(),
+                can_ifaces[1].as_str(),
+                can_ifaces[2].as_str(),
+                can_ifaces[3].as_str(),
+            ];
+            info!(
+                fr = refs[0],
+                fl = refs[1],
+                rr = refs[2],
+                rl = refs[3],
+                allow_tx,
+                "Opening SocketCAN HAL"
+            );
+            let hal = doso_hal::SocketCanHal::open(refs, allow_tx)?;
             Ok(Box::new(hal))
         }
-        other => anyhow::bail!("Unsupported --hal-backend '{other}'"),
+        other => {
+            let _ = can_ifaces;
+            anyhow::bail!("Unsupported --hal-backend '{other}'")
+        }
     }
 }
 
@@ -306,7 +353,8 @@ async fn main() -> Result<()> {
     // Lock current and future memory pages in RAM on Linux RT boards before launching loops.
     lock_process_memory_best_effort();
 
-    let hal = create_hal(&args.hal_backend, args.allow_motor_enable)?;
+    let can_ifaces = parse_can_ifaces(&args.can_ifaces)?;
+    let hal = create_hal(&args.hal_backend, &can_ifaces, args.allow_motor_enable)?;
     let mut engine = BrainEngine::new(
         hal,
         SafetyConfig {
@@ -596,5 +644,27 @@ mod tests {
         let (fallback_ver, fallback_rel) = resolve_runtime_version(Some("v0.0.1"), None, None);
         assert_eq!(fallback_ver, "v0.0.1");
         assert_eq!(fallback_rel, "v0.0.1");
+    }
+
+    #[test]
+    fn can_ifaces_cli_and_parser_support_dog3_override_and_reject_invalid_len() {
+        assert_eq!(
+            parse_can_ifaces("can0,can2,can1,can3").unwrap(),
+            ["can0", "can2", "can1", "can3"]
+        );
+        assert_eq!(
+            parse_can_ifaces(" can0 , can1 , can2 , can3 ").unwrap(),
+            ["can0", "can1", "can2", "can3"]
+        );
+        assert!(parse_can_ifaces("can0,can1,can2").is_err());
+        assert!(parse_can_ifaces("can0,can1,can2,can3,can4").is_err());
+
+        let parsed =
+            Args::try_parse_from(["doso-brainstem", "--can-ifaces", "can0,can1,can2,can3"])
+                .unwrap();
+        assert_eq!(
+            parse_can_ifaces(&parsed.can_ifaces).unwrap(),
+            ["can0", "can1", "can2", "can3"]
+        );
     }
 }

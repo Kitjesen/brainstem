@@ -9,3 +9,4 @@ description = "Unbypassable physical SafetyGate, motor health monitor, and soft-
 anyhow = "1"
 doso-core = { path = "../core" }
 doso-hal = { path = "../hal" }
+tracing = "0.1"

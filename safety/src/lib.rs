@@ -119,6 +119,7 @@ impl SafetyGate {
 
     pub fn clear_fault(&mut self, hal: &mut dyn HalBackend) -> Result<()> {
         self.latched_fault = None;
+        self.motor_output_enabled = false;
         hal.disable_motors(true)
     }
 
@@ -247,6 +248,13 @@ impl SafetyGate {
         proprio: &ProprioFrame,
         reason: SafetyTripReason,
     ) {
+        tracing::warn!(
+            ?reason,
+            online_mask = format_args!("0x{:04x}", proprio.online_mask()),
+            imu_online = proprio.imu.online,
+            upright_cos = -proprio.imu.projected_gravity[2],
+            "SafetyGate tripped; sending passive damping frame and disabling motors"
+        );
         self.rejected_frames += 1;
         self.latched_fault = Some(reason);
         let damp = self.passive_damping_frame(proprio);

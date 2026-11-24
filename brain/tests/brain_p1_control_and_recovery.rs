@@ -581,7 +581,12 @@ fn remote_pad_rising_edge_transitions_and_stick_mapping() {
     mock_state.lock().unwrap().pad.lx = 0.35;
     mock_state.lock().unwrap().pad.rx = -0.5;
     step_200hz(&mut engine, &mut now_us, 4);
-    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+    let walk_snap = engine.status_snapshot(now_us);
+    assert_eq!(walk_snap.fsm_state, FsmState::Walking);
+    assert!(
+        walk_snap.motor_output_enabled && !walk_snap.critical_motor_fault,
+        "Walk tick 0 must stay enabled without tripping SafetyGate"
+    );
     assert_eq!(
         engine.walk_command(),
         WalkCommand {
@@ -598,7 +603,7 @@ fn remote_pad_rising_edge_transitions_and_stick_mapping() {
     step_200hz(&mut engine, &mut now_us, 1);
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
 
-    // 3. Rising L2 when Standing -> SitDown -> Grounded
+    // 3. Rising L2 when Standing -> SitDown -> Grounded (and auto-disables motors on completion!)
     mock_state.lock().unwrap().pad.l2 = true;
     step_200hz(&mut engine, &mut now_us, 1);
     assert_eq!(
@@ -606,11 +611,24 @@ fn remote_pad_rising_edge_transitions_and_stick_mapping() {
         FsmState::Transitioning
     );
     step_200hz(&mut engine, &mut now_us, 155 * 4);
-    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Grounded);
+    let after_sit = engine.status_snapshot(now_us);
+    assert_eq!(after_sit.fsm_state, FsmState::Grounded);
+    assert!(
+        !after_sit.motor_output_enabled,
+        "SitDown completion to Grounded must disable motors"
+    );
     mock_state.lock().unwrap().pad.l2 = false;
     step_200hz(&mut engine, &mut now_us, 1);
 
-    // 4. Stand up again, then rising R1 -> Damping even while Yunzhuo owns ControlArbiter!
+    // Rising L1 while motors are disabled must NOT transition out of Grounded
+    mock_state.lock().unwrap().pad.l1 = true;
+    step_200hz(&mut engine, &mut now_us, 1);
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Grounded);
+    mock_state.lock().unwrap().pad.l1 = false;
+    step_200hz(&mut engine, &mut now_us, 1);
+
+    // 4. Re-enable motors, stand up again, then rising R1 -> Damping even while Yunzhuo owns ControlArbiter!
+    engine.enable_motors().unwrap();
     mock_state.lock().unwrap().pad.l1 = true;
     step_200hz(&mut engine, &mut now_us, 1);
     mock_state.lock().unwrap().pad.l1 = false;
@@ -621,9 +639,14 @@ fn remote_pad_rising_edge_transitions_and_stick_mapping() {
     step_200hz(&mut engine, &mut now_us, 1);
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Damping);
 
-    // Held R1 does not re-reset Damping after it settles to Grounded
+    // Held R1 does not re-reset Damping after it settles to Grounded, and motors are disabled
     step_200hz(&mut engine, &mut now_us, 35 * 4);
-    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Grounded);
+    let after_damp = engine.status_snapshot(now_us);
+    assert_eq!(after_damp.fsm_state, FsmState::Grounded);
+    assert!(
+        !after_damp.motor_output_enabled,
+        "Damp completion to Grounded must disable motors"
+    );
 
     // 5. Dedicated damp_btn also triggers Damping
     mock_state.lock().unwrap().pad.r1 = false;
@@ -750,4 +773,256 @@ fn sim_inject_tick_history_and_calibrate_set_zero() {
         engine.latest_history().unwrap().monotonic_us,
         h_walk2.monotonic_us
     );
+}
+
+#[test]
+fn walk_tick_zero_does_not_trip_profile_bound_and_damp_ramps_from_infer_kp() {
+    let mock_state = Arc::new(Mutex::new(SharedMockState::default()));
+    let mut engine = BrainEngine::new(
+        Box::new(ControllableHal::new(true, mock_state.clone())),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    load_baseline_packages(&mut engine);
+
+    // Also register height policy to verify both non-height (`flat`) and height (`height`) profiles
+    let height_pkg =
+        LoadedPolicyPackage::load_from_dir(packages_root().join("single_frame_height_v2"))
+            .expect("single_frame_height_v2 must load");
+    engine
+        .register_policy(height_pkg, Some("height"))
+        .expect("register height");
+
+    // 1. Flat profile: switch_profile in Grounded must NOT arm a [0;16] handover that trips Walk tick 0!
+    engine.switch_profile("flat").unwrap();
+    engine.enable_motors().unwrap();
+    let mut now_us = 10_000u64;
+    engine.tick_200hz(now_us);
+    engine.stand_up().unwrap();
+    for _ in 0..=155 {
+        for _ in 0..4 {
+            now_us += 5_000;
+            engine.tick_200hz(now_us);
+        }
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+
+    engine
+        .set_walk_velocity(WalkCommand {
+            vx: 0.25,
+            vy: 0.0,
+            yaw: 0.0,
+        })
+        .unwrap();
+    for tick in 0..5 {
+        for _ in 0..4 {
+            now_us += 5_000;
+            engine.tick_200hz(now_us);
+        }
+        let st = engine.status_snapshot(now_us);
+        assert_eq!(
+            st.fsm_state,
+            FsmState::Walking,
+            "Walk tick {tick} must remain Walking"
+        );
+        assert!(
+            st.motor_output_enabled && !st.critical_motor_fault,
+            "Walk tick {tick} must not trip ProfileBoundExceeded (fault={:?})",
+            engine.safety.latched_fault()
+        );
+    }
+
+    // 2. Damp from Walking (infer_kp = 73/80) must ramp from active kp (NO spike to stand_kp=200!)
+    //    and call disable_motors(false) upon completing to Grounded.
+    engine.damp().unwrap();
+    for _ in 0..4 {
+        now_us += 5_000;
+        engine.tick_200hz(now_us);
+    }
+    let damp_tick0_cmd = mock_state.lock().unwrap().last_cmd;
+    for i in 0..12 {
+        assert!(
+            damp_tick0_cmd.0[i].kp <= 80.0 + 1e-6,
+            "Damp tick 0 joint {i} spiked kp to {} (> infer_kp 80.0)",
+            damp_tick0_cmd.0[i].kp
+        );
+    }
+    assert!(
+        (damp_tick0_cmd.0[0].kp - 73.0).abs() < 1e-6,
+        "Damp tick 0 hip kp should start at active infer_kp=73.0, got {}",
+        damp_tick0_cmd.0[0].kp
+    );
+
+    for _ in 0..35 {
+        for _ in 0..4 {
+            now_us += 5_000;
+            engine.tick_200hz(now_us);
+        }
+    }
+    let after_damp = engine.status_snapshot(now_us);
+    assert_eq!(after_damp.fsm_state, FsmState::Grounded);
+    assert!(!after_damp.motor_output_enabled);
+    assert!(!mock_state.lock().unwrap().motors_enabled);
+
+    // 3. Height profile: StandUp completion starts handover from standing_pose (not [0;16]) and Walk tick 0 passes!
+    engine.switch_profile("height").unwrap();
+    engine.enable_motors().unwrap();
+    engine.stand_up().unwrap();
+    for _ in 0..=155 {
+        for _ in 0..4 {
+            now_us += 5_000;
+            engine.tick_200hz(now_us);
+        }
+    }
+    let st_h = engine.status_snapshot(now_us);
+    assert_eq!(st_h.fsm_state, FsmState::Standing);
+    assert!(st_h.motor_output_enabled && !st_h.critical_motor_fault);
+    let stand_h_cmd = mock_state.lock().unwrap().last_cmd;
+    assert!(
+        stand_h_cmd.0[2].q.abs() > 1.0,
+        "Standing tick 0 with height policy must start handover from standing_pose, not [0;16]"
+    );
+
+    engine
+        .set_walk_velocity(WalkCommand {
+            vx: 0.2,
+            vy: 0.0,
+            yaw: 0.0,
+        })
+        .unwrap();
+    for _ in 0..4 {
+        now_us += 5_000;
+        engine.tick_200hz(now_us);
+    }
+    let st_hw = engine.status_snapshot(now_us);
+    assert_eq!(st_hw.fsm_state, FsmState::Walking);
+    assert!(st_hw.motor_output_enabled && !st_hw.critical_motor_fault);
+}
+
+#[test]
+fn stand_up_enable_preconditions_and_safety_trip_clear_fault_reset_fsm() {
+    struct PartialOfflineHal {
+        inner: BenchNullHal,
+        all_online: Arc<Mutex<bool>>,
+        imu_override: Arc<Mutex<Option<ImuState>>>,
+    }
+
+    impl HalBackend for PartialOfflineHal {
+        fn name(&self) -> &'static str {
+            "partial-offline-mock"
+        }
+
+        fn sample_proprio(&mut self, now_us: u64) -> ProprioFrame {
+            let mut p = self.inner.sample_proprio(now_us);
+            if !*self.all_online.lock().unwrap() {
+                p.joints[15].online = false;
+            }
+            if let Some(mut imu) = *self.imu_override.lock().unwrap() {
+                imu.timestamp_us = now_us;
+                p.imu = imu;
+            }
+            p
+        }
+
+        fn sample_remote(&mut self, now_us: u64) -> RemotePadState {
+            self.inner.sample_remote(now_us)
+        }
+
+        fn set_tx_enabled(&mut self, enabled: bool) {
+            self.inner.set_tx_enabled(enabled);
+        }
+
+        fn tx_enabled(&self) -> bool {
+            self.inner.tx_enabled()
+        }
+
+        fn enable_motors(&mut self) -> Result<()> {
+            self.inner.enable_motors()
+        }
+
+        fn disable_motors(&mut self, clear_errors: bool) -> Result<()> {
+            self.inner.disable_motors(clear_errors)
+        }
+
+        fn send_mit_verified(&mut self, cmd: &MitCmd16) -> Result<()> {
+            self.inner.send_mit_verified(cmd)
+        }
+
+        fn diagnostics(&self) -> HalDiagnostics {
+            self.inner.diagnostics()
+        }
+    }
+
+    let all_online = Arc::new(Mutex::new(false));
+    let imu_override = Arc::new(Mutex::new(None));
+    let mut engine = BrainEngine::new(
+        Box::new(PartialOfflineHal {
+            inner: BenchNullHal::new(true),
+            all_online: all_online.clone(),
+            imu_override: imu_override.clone(),
+        }),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    load_baseline_packages(&mut engine);
+
+    // 1. StandUp rejected when motors disabled
+    assert!(engine.stand_up().is_err());
+
+    // 2. StandUp rejected when proprio is incomplete (joint 15 offline)
+    engine.enable_motors().unwrap();
+    let mut now_us = 10_000u64;
+    engine.tick_200hz(now_us);
+    assert!(engine.stand_up().is_err());
+
+    // 3. Bring all 16 joints + IMU online -> StandUp succeeds; EnableMotors rejected while not Grounded
+    *all_online.lock().unwrap() = true;
+    now_us += 5_000;
+    engine.tick_200hz(now_us);
+    engine.stand_up().unwrap();
+    assert!(
+        engine.enable_motors().is_err(),
+        "EnableMotors must be rejected outside Grounded state"
+    );
+
+    for _ in 0..=155 {
+        for _ in 0..4 {
+            now_us += 5_000;
+            engine.tick_200hz(now_us);
+        }
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+    assert!(engine.enable_motors().is_err());
+
+    // 4. Trigger TiltExceeded while Standing -> SafetyGate trips, disables motors, and resets FSM to Grounded!
+    *imu_override.lock().unwrap() = Some(ImuState {
+        gyro_rad_s: [0.0; 3],
+        accel_m_s2: [9.80665, 0.0, 0.0],
+        quat_wxyz: [0.707, 0.0, 0.707, 0.0],
+        projected_gravity: [1.0, 0.0, 0.0],
+        timestamp_us: now_us,
+        online: true,
+    });
+    for _ in 0..4 {
+        now_us += 5_000;
+        engine.tick_200hz(now_us);
+    }
+    let tripped = engine.status_snapshot(now_us);
+    assert_eq!(tripped.fsm_state, FsmState::Grounded);
+    assert!(!tripped.motor_output_enabled);
+    assert!(tripped.critical_motor_fault);
+    assert!(engine.stand_up().is_err());
+
+    // 5. ClearMotorFault clears latch and keeps FSM Grounded so robot can safely re-enable after righting
+    *imu_override.lock().unwrap() = None;
+    engine.clear_motor_fault().unwrap();
+    let cleared = engine.status_snapshot(now_us);
+    assert_eq!(cleared.fsm_state, FsmState::Grounded);
+    assert!(!cleared.critical_motor_fault);
+    assert!(!cleared.motor_output_enabled);
+    engine.enable_motors().unwrap();
 }

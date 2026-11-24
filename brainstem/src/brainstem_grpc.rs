@@ -852,9 +852,8 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         _: Request<rpc::ClearFaultRequest>,
     ) -> std::result::Result<Response<()>, Status> {
         let mut guard = self.shared.engine.lock().unwrap();
-        let BrainEngine { safety, hal, .. } = &mut *guard;
-        safety
-            .clear_fault(hal.as_mut())
+        guard
+            .clear_motor_fault()
             .map_err(|e| Status::internal(e.to_string()))?;
         Ok(Response::new(()))
     }
@@ -929,7 +928,7 @@ impl rpc::robot_external_control_server::RobotExternalControl for BrainstemGrpcS
     ) -> std::result::Result<Response<rpc::ExternalStatus>, Status> {
         let mut guard = self.shared.engine.lock().unwrap();
         guard
-            .enable_motors()
+            .external_enable_motors()
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         Ok(Response::new(ext_status(&guard, false)))
     }

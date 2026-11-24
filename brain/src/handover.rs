@@ -69,6 +69,7 @@ impl BodyHeightController {
                 self.supported = false;
                 self.current_m = 0.0;
                 self.target_m = 0.0;
+                self.handover_progress = self.handover_frames;
             }
         }
     }
@@ -99,6 +100,10 @@ impl BodyHeightController {
         self.handover_progress = 0;
     }
 
+    pub fn clear_handover(&mut self) {
+        self.handover_progress = self.handover_frames;
+    }
+
     /// Advances `current_m` toward `target_m` at `rate_mps * dt_s`.
     pub fn tick_height(&mut self, dt_s: f64) -> f64 {
         if !self.supported {
@@ -110,14 +115,17 @@ impl BodyHeightController {
         self.current_m
     }
 
-    /// Blends `(pose, kp, kd)` smoothly across `handover_frames` ticks.
+    /// Blends `(pose, kp, kd)` smoothly across `handover_frames` ticks when body-height control is supported.
     pub fn apply_handover(
         &mut self,
         target_pose: JointVec16,
         target_kp: JointVec16,
         target_kd: JointVec16,
     ) -> (JointVec16, JointVec16, JointVec16) {
-        if self.handover_frames == 0 || self.handover_progress >= self.handover_frames {
+        if !self.supported
+            || self.handover_frames == 0
+            || self.handover_progress >= self.handover_frames
+        {
             return (target_pose, target_kp, target_kd);
         }
         let t = (self.handover_progress as f64 / self.handover_frames as f64).clamp(0.0, 1.0);

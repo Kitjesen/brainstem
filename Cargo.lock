@@ -261,6 +261,7 @@ dependencies = [
  "doso-safety",
  "serde",
  "serde_yaml",
+ "tracing",
 ]
 
 [[package]]
@@ -345,6 +346,7 @@ dependencies = [
  "anyhow",
  "doso-core",
  "doso-hal",
+ "tracing",
 ]
 
 [[package]]

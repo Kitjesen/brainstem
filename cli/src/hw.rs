@@ -62,7 +62,7 @@ pub struct HwArgs {
     pub backend: HwBackendKind,
 
     /// Comma-separated 4-leg SocketCAN interface names in `[FR,FL,RR,RL]` order.
-    #[arg(long, default_value = "can0,can2,can1,can3")]
+    #[arg(long, env = "DOSO_CAN_IFACES", default_value = "can0,can2,can1,can3")]
     pub can_ifaces: String,
 
     #[command(subcommand)]
@@ -1270,6 +1270,27 @@ fn passive_damping_cmd(leg_kd: f64, wheel_kd: f64) -> MitCmd16 {
     }))
 }
 
+fn warmup_proprio(
+    hal: &mut dyn HalBackend,
+    t0: Instant,
+    timeout: Duration,
+) -> Result<ProprioFrame> {
+    let start = Instant::now();
+    let mut latest = hal.sample_proprio(elapsed_us(t0));
+    while (latest.online_mask() != 0xFFFF || !latest.imu.online) && start.elapsed() < timeout {
+        thread::sleep(Duration::from_millis(10));
+        latest = hal.sample_proprio(elapsed_us(t0));
+    }
+    if latest.online_mask() != 0xFFFF || !latest.imu.online {
+        bail!(
+            "Timed out waiting for complete proprioception before energizing motors (online_mask=0x{:04x}, imu_online={})",
+            latest.online_mask(),
+            latest.imu.online
+        );
+    }
+    Ok(latest)
+}
+
 pub fn run_wheel_test(
     hal: &mut dyn HalBackend,
     leg: LegSelector,
@@ -1285,13 +1306,13 @@ pub fn run_wheel_test(
         ..SafetyConfig::default()
     });
     let t0 = Instant::now();
-    let p0 = hal.sample_proprio(elapsed_us(t0));
+    let p0 = warmup_proprio(hal, t0, Duration::from_millis(500))?;
     let indices = leg.wheel_indices();
     println!(
         "WHEEL_TEST START: targets={indices:?} dq={safe_dq:+.2} rad/s kd={safe_kd:.2} kp=0.0 duration={duration_ms}ms"
     );
 
-    hal.enable_motors()?;
+    gate.enable_motors(hal)?;
     let run_res = (|| -> Result<()> {
         let steps = (duration_ms.clamp(200, 10_000) / 20).max(1);
         for step in 0..steps {
@@ -1330,7 +1351,7 @@ pub fn run_wheel_test(
         Ok(())
     })();
 
-    let _ = hal.disable_motors(false);
+    let _ = gate.disable_motors(hal, false);
     run_res?;
     println!("WHEEL_TEST_OK: wheels stopped and motors disabled.");
     Ok(())
@@ -1378,7 +1399,7 @@ pub fn run_joint_jog(
         ..SafetyConfig::default()
     });
     let t0 = Instant::now();
-    let p0 = hal.sample_proprio(elapsed_us(t0));
+    let p0 = warmup_proprio(hal, t0, Duration::from_millis(500))?;
     let q0 = p0.joints[joint].q;
     println!(
         "JOINT_JOG START: joint={joint} ({}) q0={q0:+.3} target={:+.3} kp={safe_kp:.1} kd={safe_kd:.1} duration={duration_ms}ms",
@@ -1386,7 +1407,7 @@ pub fn run_joint_jog(
         q0 + safe_delta
     );
 
-    hal.enable_motors()?;
+    gate.enable_motors(hal)?;
     let run_res = (|| -> Result<()> {
         let steps = (duration_ms.clamp(400, 10_000) / 20).max(2);
         for step in 0..=steps {
@@ -1420,7 +1441,7 @@ pub fn run_joint_jog(
         Ok(())
     })();
 
-    let _ = hal.disable_motors(false);
+    let _ = gate.disable_motors(hal, false);
     run_res?;
     println!("JOINT_JOG_OK: joint returned and motors disabled.");
     Ok(())
@@ -1995,5 +2016,114 @@ mod tests {
             states[3].load(Ordering::Relaxed),
             "pre-existing active reporting on can3 must be preserved on exit"
         );
+    }
+
+    #[test]
+    fn wheel_test_and_joint_jog_wait_for_online_proprio_and_capture_actual_q0() {
+        use doso_core::RemotePadState;
+        use doso_hal::HalDiagnostics;
+
+        struct DelayedProprioHal {
+            inner: BenchNullHal,
+            polls_until_online: usize,
+            polls: usize,
+            initial_q0: f64,
+            first_cmd_q0: Option<f64>,
+            max_cmd_q0: f64,
+            dispatched: usize,
+        }
+
+        impl DelayedProprioHal {
+            fn new(polls_until_online: usize, initial_q0: f64) -> Self {
+                Self {
+                    inner: BenchNullHal::new(true),
+                    polls_until_online,
+                    polls: 0,
+                    initial_q0,
+                    first_cmd_q0: None,
+                    max_cmd_q0: f64::NEG_INFINITY,
+                    dispatched: 0,
+                }
+            }
+        }
+
+        impl HalBackend for DelayedProprioHal {
+            fn name(&self) -> &'static str {
+                "delayed-proprio-mock"
+            }
+
+            fn sample_proprio(&mut self, now_us: u64) -> ProprioFrame {
+                self.polls += 1;
+                if self.polls <= self.polls_until_online {
+                    return ProprioFrame::default();
+                }
+                let mut p = self.inner.sample_proprio(now_us);
+                p.joints[0].q = self.initial_q0;
+                p
+            }
+
+            fn sample_remote(&mut self, now_us: u64) -> RemotePadState {
+                self.inner.sample_remote(now_us)
+            }
+
+            fn set_tx_enabled(&mut self, enabled: bool) {
+                self.inner.set_tx_enabled(enabled);
+            }
+
+            fn tx_enabled(&self) -> bool {
+                self.inner.tx_enabled()
+            }
+
+            fn enable_motors(&mut self) -> Result<()> {
+                assert!(
+                    self.polls > self.polls_until_online,
+                    "motors must not be enabled before proprio warmup completes"
+                );
+                self.inner.enable_motors()
+            }
+
+            fn disable_motors(&mut self, clear_errors: bool) -> Result<()> {
+                self.inner.disable_motors(clear_errors)
+            }
+
+            fn send_mit_verified(&mut self, cmd: &MitCmd16) -> Result<()> {
+                self.dispatched += 1;
+                if self.first_cmd_q0.is_none() {
+                    self.first_cmd_q0 = Some(cmd.0[0].q);
+                }
+                self.max_cmd_q0 = self.max_cmd_q0.max(cmd.0[0].q);
+                self.inner.send_mit_verified(cmd)
+            }
+
+            fn diagnostics(&self) -> HalDiagnostics {
+                self.inner.diagnostics()
+            }
+        }
+
+        // 1. joint-jog waits for 3 offline polls, captures real q0=0.42 (not 0.0), and dispatches via SafetyGate
+        let mut hal = DelayedProprioHal::new(3, 0.42);
+        run_joint_jog(&mut hal, 0, 0.10, 20.0, 2.0, 400, true).unwrap();
+        assert!(hal.dispatched > 0, "SafetyGate must dispatch MIT frames");
+        assert!(
+            (hal.first_cmd_q0.unwrap() - 0.42).abs() < 1e-6,
+            "step 0 must start at measured q0=0.42, got {:?}",
+            hal.first_cmd_q0
+        );
+        assert!(
+            (hal.max_cmd_q0 - 0.52).abs() < 1e-3,
+            "peak target must reach q0+delta=0.52, got {}",
+            hal.max_cmd_q0
+        );
+
+        // 2. wheel-test also waits for warmup before enabling and dispatches through SafetyGate
+        let mut hal_w = DelayedProprioHal::new(2, 0.25);
+        run_wheel_test(&mut hal_w, LegSelector::Fr, 2.0, 0.5, 200, true).unwrap();
+        assert!(hal_w.dispatched > 0);
+        assert!((hal_w.first_cmd_q0.unwrap() - 0.25).abs() < 1e-6);
+
+        // 3. Never-online proprio must refuse to energize motors
+        let mut offline_hal = DelayedProprioHal::new(usize::MAX - 1, 0.0);
+        assert!(run_joint_jog(&mut offline_hal, 0, 0.10, 20.0, 2.0, 400, true).is_err());
+        assert_eq!(offline_hal.dispatched, 0);
     }
 }

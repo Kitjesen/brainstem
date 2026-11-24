@@ -91,6 +91,7 @@ enum TransitionTask {
     },
     Damp {
         entry: JointVec16,
+        entry_kp: JointVec16,
         tick: usize,
         ramp_counts: usize,
         settled_ticks: usize,
@@ -118,7 +119,9 @@ pub struct BrainEngine {
     walk_entry_pose: JointVec16,
     walk_entry_frame: usize,
     last_commanded_pose: JointVec16,
+    last_commanded_kp: JointVec16,
     latest_proprio: ProprioFrame,
+    has_proprio: bool,
     sim_proprio_override: Option<ProprioFrame>,
     recent_proprio_ring: VecDeque<ProprioFrame>,
     latest_history: Option<HistoryFrameSnapshot>,
@@ -151,7 +154,9 @@ impl BrainEngine {
             walk_entry_pose: JointVec16(nominal_stand),
             walk_entry_frame: 0,
             last_commanded_pose: JointVec16::zero(),
+            last_commanded_kp: JointVec16::zero(),
             latest_proprio: ProprioFrame::default(),
+            has_proprio: false,
             sim_proprio_override: None,
             recent_proprio_ring: VecDeque::with_capacity(512),
             latest_history: None,
@@ -224,11 +229,9 @@ impl BrainEngine {
                 "Profile switch requires Grounded state, disabled motors, and no active Recovery/External session"
             );
         }
-        let prev_pose = self.last_commanded_pose;
-        let (prev_kp, prev_kd) = self.active_infer_gains();
         let active = self.policies.switch_active(name_or_slot)?;
         self.sync_height_spec();
-        self.height.start_handover(prev_pose, prev_kp, prev_kd);
+        self.height.clear_handover();
         if let Some(pkg) = self.policies.active() {
             self.gestures =
                 GestureCatalog::with_builtins(&pkg.graph.manifest().kinematics.standing_pose);
@@ -377,6 +380,22 @@ impl BrainEngine {
     }
 
     pub fn enable_motors(&mut self) -> Result<()> {
+        if self.fsm != FsmState::Grounded {
+            bail!(
+                "EnableMotors requires Grounded state (current={:?})",
+                self.fsm
+            );
+        }
+        self.safety.enable_motors(self.hal.as_mut())
+    }
+
+    pub fn external_enable_motors(&mut self) -> Result<()> {
+        if self.fsm != FsmState::External || !self.external.active {
+            bail!(
+                "ExternalControl.Enable requires active External session (current={:?})",
+                self.fsm
+            );
+        }
         self.safety.enable_motors(self.hal.as_mut())
     }
 
@@ -390,9 +409,33 @@ impl BrainEngine {
         self.safety.disable_motors(self.hal.as_mut(), clear_errors)
     }
 
+    pub fn clear_motor_fault(&mut self) -> Result<()> {
+        self.arbiter.force_revoke();
+        self.walk_cmd = WalkCommand::default();
+        self.transition_task = None;
+        self.external = ExternalSessionState::default();
+        self.fsm = FsmState::Grounded;
+        self.safety.clear_fault(self.hal.as_mut())
+    }
+
     pub fn stand_up(&mut self) -> Result<()> {
         if self.fsm != FsmState::Grounded {
             bail!("StandUp requires Grounded state (current={:?})", self.fsm);
+        }
+        if !self.safety.motor_output_enabled() {
+            bail!("StandUp requires motors to be enabled first");
+        }
+        if let Some(reason) = self.safety.latched_fault() {
+            bail!("StandUp refused: latched safety fault {reason:?}");
+        }
+        if self.has_proprio || self.hal.name().starts_with("socketcan") {
+            let mask = self.latest_proprio.online_mask();
+            if mask != 0xFFFF || !self.latest_proprio.imu.online {
+                bail!(
+                    "StandUp refused: incomplete proprioception (online_mask=0x{mask:04x}, imu_online={})",
+                    self.latest_proprio.imu.online
+                );
+            }
         }
         let Some(pkg) = self.policies.active() else {
             bail!("No active locomotion policy loaded");
@@ -445,11 +488,45 @@ impl BrainEngine {
         self.fsm = FsmState::Damping;
         self.transition_task = Some(TransitionTask::Damp {
             entry: self.last_commanded_pose.discard_wheels(),
+            entry_kp: self.last_commanded_kp.discard_wheels(),
             tick: 0,
             ramp_counts: 5,
             settled_ticks: 0,
             settle_counts: 25,
         });
+    }
+
+    fn dispatch_mit_checked(
+        &mut self,
+        proprio: &ProprioFrame,
+        now_us: u64,
+        enforce_tilt: bool,
+        leg_bounds: Option<(&[f64; NUM_JOINTS], &[f64; NUM_JOINTS])>,
+        cmd: &MitCmd16,
+    ) -> std::result::Result<(), doso_safety::SafetyTripReason> {
+        let res = self.safety.filter_and_dispatch(
+            self.hal.as_mut(),
+            proprio,
+            now_us,
+            enforce_tilt,
+            leg_bounds,
+            cmd,
+        );
+        if let Err(reason) = res {
+            tracing::warn!(
+                ?reason,
+                prev_fsm = ?self.fsm,
+                "SafetyGate tripped in BrainEngine; resetting FSM to Grounded"
+            );
+            self.arbiter.force_revoke();
+            self.walk_cmd = WalkCommand::default();
+            self.transition_task = None;
+            if self.fsm == FsmState::External {
+                self.external = ExternalSessionState::default();
+            }
+            self.fsm = FsmState::Grounded;
+        }
+        res
     }
 
     pub fn play_gesture(&mut self, name: &str) -> Result<()> {
@@ -609,18 +686,13 @@ impl BrainEngine {
                 return;
             }
             if let Some(cmd) = self.external.latest_cmd {
-                let _ = self.safety.filter_and_dispatch(
-                    self.hal.as_mut(),
-                    &proprio,
-                    now_us,
-                    false,
-                    None,
-                    &cmd,
-                );
+                let (pose, kp, kd) = Self::extract_cmd_vectors(&cmd);
+                let _ = self.dispatch_mit_checked(&proprio, now_us, false, None, &cmd);
                 if is_policy_tick {
-                    let (pose, kp, kd) = Self::extract_cmd_vectors(&cmd);
                     self.last_commanded_pose = pose;
                     self.record_history(now_us, &proprio, prev_action, pose, kp, kd, Vec::new());
+                } else {
+                    self.last_commanded_kp = kp;
                 }
             } else if is_policy_tick {
                 self.record_history(
@@ -647,14 +719,8 @@ impl BrainEngine {
                             Ok(Some(cmd)) => {
                                 let (pose, kp, kd) = Self::extract_cmd_vectors(&cmd);
                                 self.last_commanded_pose = pose;
-                                let _ = self.safety.filter_and_dispatch(
-                                    self.hal.as_mut(),
-                                    &proprio,
-                                    now_us,
-                                    false,
-                                    None,
-                                    &cmd,
-                                );
+                                let _ =
+                                    self.dispatch_mit_checked(&proprio, now_us, false, None, &cmd);
                                 self.record_history(
                                     now_us,
                                     &proprio,
@@ -728,19 +794,19 @@ impl BrainEngine {
                             let pose = JointVec16::lerp(start, target, t).discard_wheels();
                             self.last_commanded_pose = pose;
                             let cmd = MitCmd16::from_action_and_gains(&pose, &stand_kp, &stand_kd);
-                            let _ = self.safety.filter_and_dispatch(
-                                self.hal.as_mut(),
-                                &proprio,
-                                now_us,
-                                false,
-                                None,
-                                &cmd,
-                            );
-                            if *step >= *total {
-                                self.fsm = FsmState::Standing;
-                            } else {
-                                *step += 1;
-                                self.transition_task = Some(task);
+                            if self
+                                .dispatch_mit_checked(&proprio, now_us, false, None, &cmd)
+                                .is_ok()
+                            {
+                                if *step >= *total {
+                                    self.fsm = FsmState::Standing;
+                                    if self.height.supported {
+                                        self.height.start_handover(pose, stand_kp, stand_kd);
+                                    }
+                                } else {
+                                    *step += 1;
+                                    self.transition_task = Some(task);
+                                }
                             }
                             self.record_history(
                                 now_us,
@@ -766,19 +832,17 @@ impl BrainEngine {
                             let pose = JointVec16::lerp(start, target, t).discard_wheels();
                             self.last_commanded_pose = pose;
                             let cmd = MitCmd16::from_action_and_gains(&pose, &stand_kp, &stand_kd);
-                            let _ = self.safety.filter_and_dispatch(
-                                self.hal.as_mut(),
-                                &proprio,
-                                now_us,
-                                false,
-                                None,
-                                &cmd,
-                            );
-                            if *step >= *total {
-                                self.fsm = FsmState::Grounded;
-                            } else {
-                                *step += 1;
-                                self.transition_task = Some(task);
+                            if self
+                                .dispatch_mit_checked(&proprio, now_us, false, None, &cmd)
+                                .is_ok()
+                            {
+                                if *step >= *total {
+                                    self.fsm = FsmState::Grounded;
+                                    let _ = self.safety.disable_motors(self.hal.as_mut(), false);
+                                } else {
+                                    *step += 1;
+                                    self.transition_task = Some(task);
+                                }
                             }
                             self.record_history(
                                 now_us,
@@ -792,6 +856,7 @@ impl BrainEngine {
                         }
                         TransitionTask::Damp {
                             entry,
+                            entry_kp,
                             tick,
                             ramp_counts,
                             settled_ticks,
@@ -807,28 +872,27 @@ impl BrainEngine {
                             } else {
                                 proprio.positions().discard_wheels()
                             };
-                            let kp = JointVec16(std::array::from_fn(|i| stand_kp.0[i] * scale));
+                            let kp = JointVec16(std::array::from_fn(|i| entry_kp.0[i] * scale));
                             self.last_commanded_pose = pose;
                             let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &stand_kd);
-                            let _ = self.safety.filter_and_dispatch(
-                                self.hal.as_mut(),
-                                &proprio,
-                                now_us,
-                                false,
-                                None,
-                                &cmd,
-                            );
-                            *tick += 1;
-                            let mut finished = false;
-                            if *tick >= *ramp_counts {
-                                *settled_ticks += 1;
-                                if *settled_ticks >= *settle_counts {
-                                    self.fsm = FsmState::Grounded;
-                                    finished = true;
+                            if self
+                                .dispatch_mit_checked(&proprio, now_us, false, None, &cmd)
+                                .is_ok()
+                            {
+                                *tick += 1;
+                                let mut finished = false;
+                                if *tick >= *ramp_counts {
+                                    *settled_ticks += 1;
+                                    if *settled_ticks >= *settle_counts {
+                                        self.fsm = FsmState::Grounded;
+                                        let _ =
+                                            self.safety.disable_motors(self.hal.as_mut(), false);
+                                        finished = true;
+                                    }
                                 }
-                            }
-                            if !finished {
-                                self.transition_task = Some(task);
+                                if !finished {
+                                    self.transition_task = Some(task);
+                                }
                             }
                             self.record_history(
                                 now_us,
@@ -844,18 +908,15 @@ impl BrainEngine {
                             let (pose, done) = player.step();
                             self.last_commanded_pose = pose;
                             let cmd = MitCmd16::from_action_and_gains(&pose, &stand_kp, &stand_kd);
-                            let _ = self.safety.filter_and_dispatch(
-                                self.hal.as_mut(),
-                                &proprio,
-                                now_us,
-                                true,
-                                None,
-                                &cmd,
-                            );
-                            if done {
-                                self.fsm = FsmState::Standing;
-                            } else {
-                                self.transition_task = Some(task);
+                            if self
+                                .dispatch_mit_checked(&proprio, now_us, true, None, &cmd)
+                                .is_ok()
+                            {
+                                if done {
+                                    self.fsm = FsmState::Standing;
+                                } else {
+                                    self.transition_task = Some(task);
+                                }
                             }
                             self.record_history(
                                 now_us,
@@ -900,14 +961,7 @@ impl BrainEngine {
                             self.height.apply_handover(raw_target, infer_kp, infer_kd);
                         self.last_commanded_pose = pose;
                         let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
-                        let _ = self.safety.filter_and_dispatch(
-                            self.hal.as_mut(),
-                            &proprio,
-                            now_us,
-                            true,
-                            None,
-                            &cmd,
-                        );
+                        let _ = self.dispatch_mit_checked(&proprio, now_us, true, None, &cmd);
                         self.record_history(
                             now_us,
                             &proprio,
@@ -922,14 +976,7 @@ impl BrainEngine {
                 }
                 let pose = self.last_commanded_pose;
                 let cmd = MitCmd16::from_action_and_gains(&pose, &stand_kp, &stand_kd);
-                let _ = self.safety.filter_and_dispatch(
-                    self.hal.as_mut(),
-                    &proprio,
-                    now_us,
-                    true,
-                    None,
-                    &cmd,
-                );
+                let _ = self.dispatch_mit_checked(&proprio, now_us, true, None, &cmd);
                 self.record_history(
                     now_us,
                     &proprio,
@@ -971,14 +1018,7 @@ impl BrainEngine {
                     self.last_commanded_pose = pose;
                     let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
                     let b_ref = bounds_opt.as_ref().map(|(l, u)| (l, u));
-                    let _ = self.safety.filter_and_dispatch(
-                        self.hal.as_mut(),
-                        &proprio,
-                        now_us,
-                        true,
-                        b_ref,
-                        &cmd,
-                    );
+                    let _ = self.dispatch_mit_checked(&proprio, now_us, true, b_ref, &cmd);
                     self.record_history(now_us, &proprio, prev_action, pose, kp, kd, obs_vec);
                 } else {
                     self.enter_damp();
@@ -999,6 +1039,7 @@ impl BrainEngine {
 
     fn record_proprio(&mut self, proprio: ProprioFrame) {
         self.latest_proprio = proprio;
+        self.has_proprio = true;
         if self.recent_proprio_ring.len() >= 500 {
             self.recent_proprio_ring.pop_front();
         }
@@ -1016,6 +1057,7 @@ impl BrainEngine {
         kd: JointVec16,
         observation: Vec<f64>,
     ) {
+        self.last_commanded_kp = kp;
         self.latest_history = Some(HistoryFrameSnapshot {
             monotonic_us: now_us,
             gyro_rad_s: proprio.imu.gyro_rad_s,
