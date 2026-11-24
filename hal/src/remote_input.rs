@@ -818,7 +818,9 @@ mod linux_reader {
                 }
                 tty.c_cflag |= libc::CLOCAL | libc::CREAD | libc::CS8;
                 tty.c_cflag &= !(libc::CSTOPB | libc::PARENB | libc::CRTSCTS);
-                tty.c_cc[libc::VMIN] = 0;
+                // With O_NONBLOCK, VMIN=1 ensures an empty TTY buffer returns EAGAIN instead of 0
+                // (VMIN=0 causes Linux n_tty read() to return 0 on empty buffer, mimicking EOF).
+                tty.c_cc[libc::VMIN] = 1;
                 tty.c_cc[libc::VTIME] = 0;
                 libc::tcflush(fd, libc::TCIFLUSH);
                 if libc::tcsetattr(fd, libc::TCSANOW, &tty) != 0 {
@@ -1094,6 +1096,51 @@ mod linux_reader {
             self.stop_flag.store(true, Ordering::Relaxed);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::ffi::CStr;
+
+        #[test]
+        fn yunzhuo_serial_vmin1_returns_eagain_instead_of_eof_on_empty_tty() {
+            unsafe {
+                let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+                assert!(master >= 0, "posix_openpt failed");
+                assert_eq!(libc::grantpt(master), 0, "grantpt failed");
+                assert_eq!(libc::unlockpt(master), 0, "unlockpt failed");
+                let mut name_buf = [0 as libc::c_char; 128];
+                assert_eq!(
+                    libc::ptsname_r(master, name_buf.as_mut_ptr(), name_buf.len()),
+                    0,
+                    "ptsname_r failed"
+                );
+                let slave_path = CStr::from_ptr(name_buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+
+                let fd = LinuxRemoteInputReader::open_yunzhuo_serial(&slave_path);
+                assert!(fd >= 0, "open_yunzhuo_serial failed on PTY {slave_path}");
+
+                let mut tty: libc::termios = std::mem::zeroed();
+                assert_eq!(libc::tcgetattr(fd, &mut tty), 0);
+                assert_eq!(tty.c_cc[libc::VMIN], 1);
+                assert_eq!(tty.c_cc[libc::VTIME], 0);
+
+                let mut buf = [0u8; 32];
+                let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+                assert_eq!(n, -1, "empty O_NONBLOCK+VMIN=1 tty must not return 0 (EOF)");
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                assert!(
+                    errno == Some(libc::EAGAIN) || errno == Some(libc::EWOULDBLOCK),
+                    "expected EAGAIN/EWOULDBLOCK, got {errno:?}"
+                );
+
+                libc::close(fd);
+                libc::close(master);
             }
         }
     }

@@ -208,7 +208,9 @@ mod linux_reader {
                 }
                 tty.c_cflag |= libc::CLOCAL | libc::CREAD | libc::CS8;
                 tty.c_cflag &= !(libc::CSTOPB | libc::CRTSCTS);
-                tty.c_cc[libc::VMIN] = 0;
+                // With O_NONBLOCK, VMIN=1 ensures an empty TTY buffer returns EAGAIN instead of 0
+                // (VMIN=0 causes Linux n_tty read() to return 0 on empty buffer, mimicking EOF).
+                tty.c_cc[libc::VMIN] = 1;
                 tty.c_cc[libc::VTIME] = 0;
                 libc::tcflush(fd, libc::TCIFLUSH);
                 if libc::tcsetattr(fd, libc::TCSANOW, &tty) != 0 {
@@ -265,6 +267,9 @@ mod linux_reader {
                     Self::disconnect_fd(&mut fd, &shared);
                     continue;
                 }
+                if (pfd.revents & libc::POLLIN) == 0 {
+                    continue;
+                }
 
                 loop {
                     let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
@@ -318,6 +323,94 @@ mod linux_reader {
             self.stop_flag.store(true, Ordering::Relaxed);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::ffi::CStr;
+
+        fn open_pty_pair() -> (i32, String) {
+            unsafe {
+                let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+                assert!(master >= 0, "posix_openpt failed");
+                assert_eq!(libc::grantpt(master), 0, "grantpt failed");
+                assert_eq!(libc::unlockpt(master), 0, "unlockpt failed");
+                let mut name_buf = [0 as libc::c_char; 128];
+                assert_eq!(
+                    libc::ptsname_r(master, name_buf.as_mut_ptr(), name_buf.len()),
+                    0,
+                    "ptsname_r failed"
+                );
+                let slave_path = CStr::from_ptr(name_buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+                (master, slave_path)
+            }
+        }
+
+        #[test]
+        fn tty_vmin1_returns_eagain_on_empty_and_reader_stays_online_across_frames() {
+            // 1. Verify open_and_configure_tty sets VMIN=1, VTIME=0 and empty read() returns EAGAIN (not 0/EOF)
+            let (master1, slave_path1) = open_pty_pair();
+            let fd = SerialImuReader::open_and_configure_tty(&slave_path1, 921_600).unwrap();
+            unsafe {
+                let mut tty: libc::termios = std::mem::zeroed();
+                assert_eq!(libc::tcgetattr(fd, &mut tty), 0);
+                assert_eq!(tty.c_cc[libc::VMIN], 1);
+                assert_eq!(tty.c_cc[libc::VTIME], 0);
+
+                let mut buf = [0u8; 64];
+                let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+                assert_eq!(n, -1, "empty O_NONBLOCK+VMIN=1 tty must not return 0 (EOF)");
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                assert!(
+                    errno == Some(libc::EAGAIN) || errno == Some(libc::EWOULDBLOCK),
+                    "expected EAGAIN/EWOULDBLOCK, got {errno:?}"
+                );
+                libc::close(fd);
+                libc::close(master1);
+            }
+
+            // 2. Verify SerialImuReader decodes Hi91 frames over PTY and stays online without EOF disconnect loop
+            let (master2, slave_path2) = open_pty_pair();
+            let reader = SerialImuReader::open(&slave_path2, 921_600).unwrap();
+            let hex = "5aa54c0002b39101002080e6c54740e20100cdcc4c3d0ad7a3bca4707d3f000020410000a0c10000b04000000000000000000000000000000000000000000000000055cf7d3fa9a8053e0000000000000000";
+            let wire: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect();
+
+            let t0 = Instant::now();
+            for _ in 0..2 {
+                let written = unsafe { libc::write(master2, wire.as_ptr().cast(), wire.len()) };
+                assert_eq!(written, wire.len() as isize);
+
+                let wait_start = Instant::now();
+                let mut online = false;
+                while wait_start.elapsed() < Duration::from_millis(120) {
+                    if reader.sample(t0.elapsed().as_micros().max(1) as u64).online {
+                        online = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(
+                    online,
+                    "SerialImuReader must stay connected and online after draining PTY frame"
+                );
+                thread::sleep(Duration::from_millis(30));
+                assert!(
+                    reader.sample(t0.elapsed().as_micros().max(1) as u64).online,
+                    "SerialImuReader must remain online while idle (<200ms) instead of EOF disconnecting"
+                );
+            }
+
+            drop(reader);
+            unsafe {
+                libc::close(master2);
             }
         }
     }

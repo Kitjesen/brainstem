@@ -534,6 +534,25 @@ pub fn run_ping_buses(
 ) -> Result<usize> {
     let mut rows: [PingMotorRow; NUM_JOINTS] = std::array::from_fn(|_| PingMotorRow::default());
 
+    // Sniff briefly to see whether active reporting is already running (e.g. doso-brainstem daemon)
+    // so we preserve it on exit instead of silencing an active controller.
+    let mut was_reporting = [false; 4];
+    for slot in buses.iter_mut() {
+        if let Some(bus) = slot.as_deref_mut() {
+            let _ = drain_bus_rx(bus);
+        }
+    }
+    thread::sleep(Duration::from_millis(25));
+    for (leg_idx, slot) in buses.iter_mut().enumerate() {
+        if let Some(bus) = slot.as_deref_mut() {
+            for ev in drain_bus_rx(bus) {
+                if matches!(ev, RsDecodedState::Motion(m) if m.is_report) {
+                    was_reporting[leg_idx] = true;
+                }
+            }
+        }
+    }
+
     // Step 1: Type-0 GetDeviceId + Type-26 GetVersion across all open buses
     for (leg_idx, slot) in buses.iter_mut().enumerate() {
         let Some(bus) = slot.as_deref_mut() else {
@@ -743,8 +762,11 @@ pub fn run_ping_buses(
         println!("WARN_LEGACY_FW: {warn}");
     }
 
-    // Cleanly turn off active reporting before exit
-    for slot in buses.iter_mut() {
+    // Cleanly turn off active reporting only on buses that were NOT already reporting before ping
+    for (leg_idx, slot) in buses.iter_mut().enumerate() {
+        if was_reporting[leg_idx] {
+            continue;
+        }
         if let Some(bus) = slot.as_deref_mut() {
             for id in 1u8..=4u8 {
                 let _ = bus.send(RsEvent::set_reporting(id, false).encode()?);
@@ -1616,6 +1638,14 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
                     #[cfg(target_os = "linux")]
                     {
                         let reader = doso_hal::SerialImuReader::open(&port, baud)?;
+                        // Wait briefly for the first valid Hi91 frame to arrive before sampling
+                        let warmup_start = Instant::now();
+                        while warmup_start.elapsed() < Duration::from_millis(250) {
+                            if reader.sample(elapsed_us(t0)).online {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
                         for i in 0..count {
                             let imu = reader.sample(elapsed_us(t0));
                             println!(
@@ -1852,5 +1882,118 @@ mod tests {
         run_wheel_test(&mut hal, LegSelector::Fr, 2.0, 0.5, 200, true).unwrap();
         run_joint_jog(&mut hal, 0, 0.1, 20.0, 2.0, 400, true).unwrap();
         assert!(hal.motor_disable_confirmed());
+    }
+
+    #[test]
+    fn ping_preserves_preexisting_active_reporting_and_disables_idle_buses() {
+        use doso_hal::robostride::RawCanFrame;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct SniffableBenchBus {
+            inner: BenchCanBus,
+            pre_reporting: bool,
+            drained_once: bool,
+            emitted_preexisting: bool,
+            reporting_state: Arc<AtomicBool>,
+        }
+
+        impl SniffableBenchBus {
+            fn new(
+                iface: &str,
+                leg_idx: u8,
+                pre_reporting: bool,
+                reporting_state: Arc<AtomicBool>,
+            ) -> Self {
+                let mut inner = BenchCanBus::thunder_leg(iface, leg_idx);
+                if pre_reporting {
+                    for m in &mut inner.motors {
+                        m.reporting_enabled = true;
+                    }
+                }
+                reporting_state.store(pre_reporting, Ordering::Relaxed);
+                Self {
+                    inner,
+                    pre_reporting,
+                    drained_once: false,
+                    emitted_preexisting: false,
+                    reporting_state,
+                }
+            }
+        }
+
+        impl RawCanBus for SniffableBenchBus {
+            fn iface_name(&self) -> &str {
+                self.inner.iface_name()
+            }
+
+            fn send(&mut self, frame: RawCanFrame) -> Result<()> {
+                let res = self.inner.send(frame);
+                let all_reporting = self.inner.motors.iter().all(|m| m.reporting_enabled);
+                self.reporting_state.store(all_reporting, Ordering::Relaxed);
+                res
+            }
+
+            fn recv_nonblocking(&mut self) -> Result<Option<RawCanFrame>> {
+                if self.pre_reporting && self.drained_once && !self.emitted_preexisting {
+                    self.emitted_preexisting = true;
+                    self.inner.emit_active_reports();
+                }
+                let frame = self.inner.recv_nonblocking()?;
+                if frame.is_none() {
+                    self.drained_once = true;
+                }
+                Ok(frame)
+            }
+        }
+
+        let ifaces = parse_can_ifaces("can0,can2,can1,can3").unwrap();
+        let states: [Arc<AtomicBool>; 4] =
+            std::array::from_fn(|_| Arc::new(AtomicBool::new(false)));
+        let mut buses: [Option<Box<dyn RawCanBus>>; 4] = [
+            Some(Box::new(SniffableBenchBus::new(
+                &ifaces[0],
+                0,
+                true,
+                Arc::clone(&states[0]),
+            ))),
+            Some(Box::new(SniffableBenchBus::new(
+                &ifaces[1],
+                1,
+                false,
+                Arc::clone(&states[1]),
+            ))),
+            Some(Box::new(SniffableBenchBus::new(
+                &ifaces[2],
+                2,
+                false,
+                Arc::clone(&states[2]),
+            ))),
+            Some(Box::new(SniffableBenchBus::new(
+                &ifaces[3],
+                3,
+                true,
+                Arc::clone(&states[3]),
+            ))),
+        ];
+
+        let online = run_ping_buses(&mut buses, &ifaces, 160, false).unwrap();
+        assert_eq!(online, NUM_JOINTS);
+        assert!(
+            states[0].load(Ordering::Relaxed),
+            "pre-existing active reporting on can0 must be preserved on exit"
+        );
+        assert!(
+            !states[1].load(Ordering::Relaxed),
+            "idle can2 must have active reporting disabled on exit"
+        );
+        assert!(
+            !states[2].load(Ordering::Relaxed),
+            "idle can1 must have active reporting disabled on exit"
+        );
+        assert!(
+            states[3].load(Ordering::Relaxed),
+            "pre-existing active reporting on can3 must be preserved on exit"
+        );
     }
 }
