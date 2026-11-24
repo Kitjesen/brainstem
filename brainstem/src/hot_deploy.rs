@@ -12,6 +12,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
 use base64::Engine as _;
+use doso_core::FsmState;
 use doso_policy::{LoadedPolicyPackage, PolicyManifest, ShadowEvaluator};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::Ed25519KeyPair;
@@ -90,7 +91,7 @@ pub struct PersistedSlotBindings {
     pub active_profile: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct HealthCorePayload {
     ok: bool,
     boot_id: String,
@@ -101,6 +102,11 @@ struct HealthCorePayload {
     can_read_only: bool,
     active_profile: String,
     uptime_s: u64,
+    motor_output_enabled: bool,
+    cms_state: String,
+    online_mask: u16,
+    imu_fresh: bool,
+    vbus_min_v: f32,
 }
 
 #[derive(Debug, Serialize)]
@@ -369,8 +375,20 @@ fn persist_slot_bindings(
     Ok(())
 }
 
+fn cms_state_label(state: FsmState) -> &'static str {
+    match state {
+        FsmState::Grounded => "grounded",
+        FsmState::Standing => "standing",
+        FsmState::Walking => "walking",
+        FsmState::Transitioning => "transitioning",
+        FsmState::Damping => "damping",
+        FsmState::External => "external",
+        FsmState::Recovery => "recovery",
+    }
+}
+
 async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse {
-    let (ok, brainstem_ready, strategy_ready, can_read_only, active_profile, uptime_s) = {
+    let core = {
         let now = state.shared.now_us();
         let guard = state
             .shared
@@ -378,25 +396,41 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let st = guard.status_snapshot(now);
-        let active = guard.policies.active_name().to_string();
-        let strat_ready = !active.is_empty();
-        let bs_ready = strat_ready && !st.critical_motor_fault;
-        let can_ro = !guard.hal.tx_enabled();
-        let up = state.shared.boot_instant.elapsed().as_secs();
-        (bs_ready, bs_ready, strat_ready, can_ro, active, up)
+        let proprio = guard.latest_proprio();
+        let active_profile = guard.policies.active_name().to_string();
+        let strategy_ready = !active_profile.is_empty();
+        let brainstem_ready = strategy_ready && !st.critical_motor_fault;
+        let can_read_only = !guard.hal.tx_enabled();
+        let uptime_s = state.shared.boot_instant.elapsed().as_secs();
+        let online_mask = proprio.online_mask();
+        let imu_fresh = proprio.imu.online
+            && now.saturating_sub(proprio.imu.timestamp_us)
+                <= guard.safety.config().max_proprio_age_us;
+        let vbus_min_v = proprio
+            .joints
+            .iter()
+            .filter(|j| j.online && j.vbus_v.is_finite() && j.vbus_v > 0.0)
+            .map(|j| j.vbus_v)
+            .reduce(f32::min)
+            .unwrap_or(0.0);
+        HealthCorePayload {
+            ok: brainstem_ready,
+            boot_id: state.cfg.boot_id.clone(),
+            version: state.cfg.version.clone(),
+            release_id: state.cfg.release_id.clone(),
+            brainstem_ready,
+            strategy_ready,
+            can_read_only,
+            active_profile,
+            uptime_s,
+            motor_output_enabled: st.motor_output_enabled,
+            cms_state: cms_state_label(st.fsm_state).to_string(),
+            online_mask,
+            imu_fresh,
+            vbus_min_v,
+        }
     };
-
-    let core = HealthCorePayload {
-        ok,
-        boot_id: state.cfg.boot_id.clone(),
-        version: state.cfg.version.clone(),
-        release_id: state.cfg.release_id.clone(),
-        brainstem_ready,
-        strategy_ready,
-        can_read_only,
-        active_profile,
-        uptime_s,
-    };
+    let ok = core.ok;
 
     let (algorithm, signature) = if let Some(kp) = &state.signing_key {
         match serde_json::to_vec(&core) {

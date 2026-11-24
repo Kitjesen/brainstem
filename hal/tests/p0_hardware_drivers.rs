@@ -8,9 +8,9 @@ use doso_hal::robostride::{
 use doso_hal::yunzhuo::{SBUS_CENTER, SBUS_HIGH, SBUS_LOW};
 use doso_hal::{
     build_all_set_zero_frames, build_can_startup_frames, build_leg_set_zero_frames, parse_imu_baud,
-    BenchNullHal, GSState, HalBackend, ImuSerialState, JoystickPadMapper, LinuxJsEvent,
-    SocketCanCore, YunZhuoControlMode, YunZhuoModeStateMachine, YunZhuoState, JS_EVENT_AXIS,
-    JS_EVENT_BUTTON, JS_EVENT_INIT,
+    shape_signed_command, BenchNullHal, GSState, HalBackend, ImuSerialState, JoystickPadMapper,
+    LinuxJsEvent, SocketCanCore, YunZhuoControlMode, YunZhuoModeStateMachine, YunZhuoState,
+    JS_EVENT_AXIS, JS_EVENT_BUTTON, JS_EVENT_INIT,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -703,4 +703,77 @@ fn imu_serial_state_staleness_and_linux_js_event_mapper() {
     let pad = mapper.sample(2_000);
     assert!(pad.active && pad.l1);
     assert!((pad.ly - 1.0).abs() < 1e-4);
+    assert_eq!(pad.h_enabled, None);
+}
+
+#[test]
+fn shape_signed_command_and_yunzhuo_additive_yaw_mixing_match_dart() {
+    // Deadzone <= 0.10 maps strictly to 0.0
+    assert_eq!(shape_signed_command(0.0, 0.10, 0.30, 1.0), 0.0);
+    assert_eq!(shape_signed_command(0.10, 0.10, 0.30, 1.0), 0.0);
+    assert_eq!(shape_signed_command(-0.09, 0.10, 0.40, 1.0), 0.0);
+    assert_eq!(shape_signed_command(f64::NAN, 0.10, 0.30, 1.0), 0.0);
+
+    // Forward (min=0.0): linear ramp from 0.0 to max_command across (0.10, 1.0]
+    assert!((shape_signed_command(0.55, 0.10, 0.0, 1.0) - 0.5).abs() < 1e-9);
+    assert!((shape_signed_command(-1.0, 0.10, 0.0, 0.5) - (-0.5)).abs() < 1e-9);
+    // RT 1.5x sprint saturates magnitude at 1.0 so output stays within max_command
+    assert!((shape_signed_command(1.5, 0.10, 0.0, 0.5) - 0.5).abs() < 1e-9);
+
+    // Lateral (min=0.30) and Yaw (min=0.40) jump smoothly from min_command * max_command
+    let lat = shape_signed_command(0.55, 0.10, 0.30, 1.0);
+    assert!((lat - (0.30 + 0.5 * 0.70)).abs() < 1e-9);
+    let yaw = shape_signed_command(-0.55, 0.10, 0.40, 0.3);
+    assert!((yaw - (-(0.40 + 0.5 * 0.60) * 0.3)).abs() < 1e-9);
+
+    // YunZhuo yaw mixing MUST add knob + right_stick[0] * 0.5 (never overwrite right_stick when knob != 0)
+    let mut sm = YunZhuoModeStateMachine::new();
+    for step in 0..=6 {
+        let snap = sm.update(
+            &make_yz_state(
+                GSState::Middle,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                false,
+                false,
+                false,
+                0.0,
+            ),
+            step * 50_000,
+        );
+        assert_eq!(snap.pad.h_enabled, Some(false));
+    }
+    let u0 = 320_000;
+    sm.update(
+        &make_yz_state(GSState::Up, 0.0, 0.0, 0.0, 0.0, true, false, false, 0.0),
+        u0,
+    );
+    sm.update(
+        &make_yz_state(GSState::Up, 0.0, 0.0, 0.0, 0.0, true, false, false, 0.0),
+        u0 + 100_000,
+    );
+    sm.update(
+        &make_yz_state(GSState::Up, 0.0, 0.0, 0.0, 0.0, true, false, false, 0.0),
+        u0 + 200_000,
+    );
+    // After 200ms ramp-up, dog_drive_scale == 1.0
+    let mixed = sm.update(
+        &make_yz_state(GSState::Up, 0.0, 0.0, 0.4, 0.0, true, false, false, 0.3),
+        u0 + 300_000,
+    );
+    assert_eq!(mixed.mode, YunZhuoControlMode::Dog);
+    assert_eq!(mixed.pad.h_enabled, Some(true));
+    assert!(
+        (mixed.pad.rx - 0.5).abs() < 1e-2,
+        "expected knob(0.3) + 0.5*right_stick_x(0.4) = 0.5, got {}",
+        mixed.pad.rx
+    );
+    // Clamped to [-1.0, 1.0]
+    let clamped = sm.update(
+        &make_yz_state(GSState::Up, 0.0, 0.0, 0.8, 0.0, true, false, false, 0.8),
+        u0 + 350_000,
+    );
+    assert!((clamped.pad.rx - 1.0).abs() < 1e-9);
 }

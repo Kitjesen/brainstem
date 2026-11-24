@@ -483,6 +483,11 @@ async fn hot_deploy_persists_across_restart_health_gate_and_bearer_auth() {
         .unwrap_or("")
         .starts_with("flat_w5"));
     assert!(health["uptime_s"].as_u64().is_some());
+    assert_eq!(health["motor_output_enabled"], false);
+    assert_eq!(health["cms_state"], "grounded");
+    assert_eq!(health["online_mask"], 0);
+    assert_eq!(health["imu_fresh"], false);
+    assert_eq!(health["vbus_min_v"], 0.0);
 
     // 2. Bearer guard rejects unauthenticated /v1/policies* calls with 401
     let (u_code, _) = admin_http_with_auth("GET", admin_addr, "/v1/policies", None, None).await;
@@ -677,4 +682,107 @@ async fn local_status_grpc_13146_serves_control_status_and_denies_mutations() {
 
     let _ = tx.send(());
     let _ = srv_handle.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_safety_fields_and_ed25519_signature_verification() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+
+    let tmp_dir = tempfile::tempdir().expect("temp dir");
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("generate ed25519 key");
+    let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse keypair");
+    let pub_key_bytes = keypair.public_key().as_ref().to_vec();
+
+    let pem_path = tmp_dir.path().join("health_key.pem");
+    let pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        B64.encode(pkcs8.as_ref())
+    );
+    std::fs::write(&pem_path, pem).unwrap();
+
+    let mut engine = BrainEngine::new(
+        Box::new(BenchNullHal::new(true)),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    preload_packages(&mut engine, &packages_root()).expect("preload baseline packages");
+
+    let shared = Arc::new(SharedBrain {
+        engine: Mutex::new(engine),
+        boot_instant: Instant::now(),
+    });
+
+    // Tick once so BenchNullHal populates all 16 joints online (vbus=48.0V) + fresh IMU
+    {
+        let now = shared.now_us();
+        let mut guard = shared.engine.lock().unwrap();
+        guard.tick_200hz(now);
+        guard.enable_motors().unwrap();
+        guard.stand_up().unwrap();
+    }
+
+    let cfg = HotDeployConfig {
+        packages_dir: None,
+        admin_token: None,
+        boot_id: "boot-signed-health".to_string(),
+        version: "v0.0.1".to_string(),
+        release_id: "v0.0.1".to_string(),
+        health_signing_key_path: Some(pem_path),
+    };
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let router = build_hot_deploy_router_with_config(shared.clone(), cfg);
+    tokio::spawn(async move {
+        let _ = axum::serve(admin_listener, router).await;
+    });
+
+    let (code, body) = admin_http("GET", admin_addr, "/health", None).await;
+    assert_eq!(code, 200, "GET /health failed: {body}");
+    let mut val: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(val["ok"], true);
+    assert_eq!(val["can_read_only"], false);
+    assert_eq!(val["motor_output_enabled"], true);
+    assert_eq!(val["cms_state"], "transitioning");
+    assert_eq!(val["online_mask"], 0xFFFF);
+    assert_eq!(val["imu_fresh"], true);
+    assert!((val["vbus_min_v"].as_f64().unwrap() - 50.4).abs() < 1e-4);
+    assert_eq!(val["algorithm"], "ed25519");
+
+    let sig_b64 = val["signature"]
+        .as_str()
+        .expect("signature must be present")
+        .to_string();
+    let sig_bytes = B64URL.decode(sig_b64.as_bytes()).expect("base64url sig");
+
+    // Reconstruct the exact signed HealthCorePayload JSON by stripping `algorithm` & `signature`
+    // while preserving original struct field order (serde_json::to_vec on HealthCorePayload).
+    let raw_obj = val.as_object_mut().unwrap();
+    raw_obj.remove("algorithm");
+    raw_obj.remove("signature");
+    let canonical_payload = format!(
+        "{{\"ok\":{},\"boot_id\":{},\"version\":{},\"release_id\":{},\"brainstem_ready\":{},\"strategy_ready\":{},\"can_read_only\":{},\"active_profile\":{},\"uptime_s\":{},\"motor_output_enabled\":{},\"cms_state\":{},\"online_mask\":{},\"imu_fresh\":{},\"vbus_min_v\":{}}}",
+        raw_obj["ok"],
+        raw_obj["boot_id"],
+        raw_obj["version"],
+        raw_obj["release_id"],
+        raw_obj["brainstem_ready"],
+        raw_obj["strategy_ready"],
+        raw_obj["can_read_only"],
+        raw_obj["active_profile"],
+        raw_obj["uptime_s"],
+        raw_obj["motor_output_enabled"],
+        raw_obj["cms_state"],
+        raw_obj["online_mask"],
+        raw_obj["imu_fresh"],
+        raw_obj["vbus_min_v"],
+    );
+    UnparsedPublicKey::new(&ED25519, &pub_key_bytes)
+        .verify(canonical_payload.as_bytes(), &sig_bytes)
+        .expect("Ed25519 signature must cover all extended /health safety fields");
 }

@@ -10,6 +10,26 @@ pub const YUNZHUO_WATCHDOG_TIMEOUT_US: u64 = 150_000;
 pub const YUNZHUO_STICK_CENTER_DEADZONE: f64 = 0.10;
 pub const YUNZHUO_DIRECTION_ARM_DEADZONE: f64 = 0.02;
 
+/// Maps a signed stick input through a deadzone into a bounded command, matching
+/// `shapeSignedCommand` in Dart `real_control_dog.dart`.
+/// Inputs outside `[-1, 1]` are saturated before mapping so RT sprint scaling stays within profile bounds.
+pub fn shape_signed_command(raw: f64, deadzone: f64, min_command: f64, max_command: f64) -> f64 {
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let magnitude = raw.abs().clamp(0.0, 1.0);
+    if magnitude <= deadzone {
+        return 0.0;
+    }
+    let normalized = min_command + (magnitude - deadzone) / (1.0 - deadzone) * (1.0 - min_command);
+    let command = normalized * max_command;
+    if raw.is_sign_negative() {
+        -command
+    } else {
+        command
+    }
+}
+
 pub const JS_EVENT_BUTTON: u8 = 0x01;
 pub const JS_EVENT_AXIS: u8 = 0x02;
 pub const JS_EVENT_INIT: u8 = 0x80;
@@ -498,15 +518,10 @@ impl YunZhuoModeStateMachine {
                 self.direction_armed = true;
             }
             if self.direction_armed && dog_drive_scale > 0.0 {
-                let yaw_src = if state.knob.abs() > 1e-6 {
-                    state.knob.clamp(-1.0, 1.0)
-                } else {
-                    raw_yaw
-                };
                 (
                     raw_lx * dog_drive_scale,
                     raw_ly * dog_drive_scale,
-                    yaw_src * dog_drive_scale,
+                    raw_yaw * dog_drive_scale,
                     state.right_stick[1] * dog_drive_scale,
                 )
             } else {
@@ -533,6 +548,7 @@ impl YunZhuoModeStateMachine {
             r1: r1_damp_triggered,
             r2: r2_triggered,
             damp_btn: state.red,
+            h_enabled: Some(state.h),
             timestamp_us: now_us,
         };
 
@@ -678,6 +694,7 @@ impl JoystickPadMapper {
             r1: self.buttons[5],
             r2: self.buttons[7],
             damp_btn: self.buttons[1],
+            h_enabled: None,
             timestamp_us: now_us,
         }
     }

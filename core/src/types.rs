@@ -253,5 +253,7 @@ pub struct RemotePadState {
     pub r1: bool,
     pub r2: bool,
     pub damp_btn: bool,
+    #[serde(default)]
+    pub h_enabled: Option<bool>,
     pub timestamp_us: u64,
 }

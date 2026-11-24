@@ -270,7 +270,7 @@ mod tests {
                         assert!((cmd.0[i].kd - 8.0).abs() < 1e-9);
                     } else {
                         assert_eq!(cmd.0[i].dq, 0.0);
-                        assert!((cmd.0[i].kd - 1.0).abs() < 1e-9);
+                        assert!((cmd.0[i].kd - 3.0).abs() < 1e-9);
                     }
                 }
             }

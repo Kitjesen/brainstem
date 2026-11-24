@@ -1083,6 +1083,43 @@ fn default_handover_100() -> usize {
     100
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CommandLimitsSpec {
+    #[serde(default = "default_f64_one")]
+    pub vx_max: f64,
+    #[serde(default = "default_f64_one")]
+    pub vy_max: f64,
+    #[serde(default = "default_f64_one")]
+    pub yaw_max: f64,
+    #[serde(default)]
+    pub forward_min: f64,
+    #[serde(default = "default_lateral_min")]
+    pub lateral_min: f64,
+    #[serde(default = "default_yaw_min")]
+    pub yaw_min: f64,
+}
+
+fn default_lateral_min() -> f64 {
+    0.30
+}
+
+fn default_yaw_min() -> f64 {
+    0.40
+}
+
+impl Default for CommandLimitsSpec {
+    fn default() -> Self {
+        Self {
+            vx_max: 1.0,
+            vy_max: 1.0,
+            yaw_max: 1.0,
+            forward_min: 0.0,
+            lateral_min: 0.30,
+            yaw_min: 0.40,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CapabilitiesSpec {
     #[serde(default)]
@@ -1104,6 +1141,8 @@ pub struct PolicyManifest {
     pub outputs: OutputTensorSpec,
     pub action_decode: ActionDecodeSpec,
     pub gains: GainsSpec,
+    #[serde(default)]
+    pub command_limits: CommandLimitsSpec,
     #[serde(default)]
     pub capabilities: CapabilitiesSpec,
 }
@@ -1161,6 +1200,8 @@ impl<'de> Deserialize<'de> for PolicyManifest {
             action_decode: ActionDecodeSpec,
             gains: GainsSpec,
             #[serde(default)]
+            command_limits: CommandLimitsSpec,
+            #[serde(default)]
             capabilities: CapabilitiesSpec,
         }
 
@@ -1199,6 +1240,7 @@ impl<'de> Deserialize<'de> for PolicyManifest {
             outputs: raw.outputs,
             action_decode: raw.action_decode,
             gains: raw.gains,
+            command_limits: raw.command_limits,
             capabilities: raw.capabilities,
         })
     }
@@ -1274,6 +1316,25 @@ impl PolicyManifest {
             if bh.min_m <= 0.0 || bh.max_m <= bh.min_m || bh.rate_mps <= 0.0 {
                 bail!("invalid capabilities.body_height bounds");
             }
+        }
+        let lim = self.command_limits;
+        if !lim.vx_max.is_finite()
+            || lim.vx_max <= 0.0
+            || !lim.vy_max.is_finite()
+            || lim.vy_max <= 0.0
+            || !lim.yaw_max.is_finite()
+            || lim.yaw_max <= 0.0
+        {
+            bail!("command_limits vx_max/vy_max/yaw_max must be positive finite numbers");
+        }
+        if !lim.forward_min.is_finite()
+            || !(0.0..=1.0).contains(&lim.forward_min)
+            || !lim.lateral_min.is_finite()
+            || !(0.0..=1.0).contains(&lim.lateral_min)
+            || !lim.yaw_min.is_finite()
+            || !(0.0..=1.0).contains(&lim.yaw_min)
+        {
+            bail!("command_limits forward_min/lateral_min/yaw_min must lie in [0.0, 1.0]");
         }
         Ok(())
     }

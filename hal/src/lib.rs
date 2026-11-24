@@ -12,8 +12,9 @@ pub use bench::*;
 #[cfg(target_os = "linux")]
 pub use remote_input::LinuxRemoteInputReader;
 pub use remote_input::{
-    GSState, JoystickPadMapper, LinuxJsEvent, YunZhuoControlMode, YunZhuoModeSnapshot,
-    YunZhuoModeStateMachine, YunZhuoState, JS_EVENT_AXIS, JS_EVENT_BUTTON, JS_EVENT_INIT,
+    shape_signed_command, GSState, JoystickPadMapper, LinuxJsEvent, YunZhuoControlMode,
+    YunZhuoModeSnapshot, YunZhuoModeStateMachine, YunZhuoState, JS_EVENT_AXIS, JS_EVENT_BUTTON,
+    JS_EVENT_INIT,
 };
 pub use replay::*;
 #[cfg(target_os = "linux")]

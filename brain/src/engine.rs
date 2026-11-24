@@ -5,10 +5,10 @@ use doso_core::{
     BodyTransitionKind, ControlArbiter, ControlOwner, FsmState, JointVec16, MitCmd16, ProprioFrame,
     RemotePadState, WalkCommand, NUM_JOINTS, WHEEL_START_INDEX,
 };
-use doso_hal::HalBackend;
+use doso_hal::{shape_signed_command, HalBackend};
 use doso_policy::{
-    LoadedPolicyPackage, PolicyEvalContext, PolicyLoadReport, PolicyRegistry, ShadowEvalReport,
-    ShadowEvaluator,
+    CommandLimitsSpec, LoadedPolicyPackage, PolicyEvalContext, PolicyLoadReport, PolicyRegistry,
+    ShadowEvalReport, ShadowEvaluator,
 };
 use doso_safety::{SafetyConfig, SafetyGate};
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,7 @@ enum TransitionTask {
     Damp {
         entry: JointVec16,
         entry_kp: JointVec16,
+        entry_kd: JointVec16,
         tick: usize,
         ramp_counts: usize,
         settled_ticks: usize,
@@ -116,10 +117,12 @@ pub struct BrainEngine {
     speed_mode: SpeedMode,
     transition_task: Option<TransitionTask>,
     walk_cmd: WalkCommand,
+    force_wheel_stop: bool,
     walk_entry_pose: JointVec16,
     walk_entry_frame: usize,
     last_commanded_pose: JointVec16,
     last_commanded_kp: JointVec16,
+    last_commanded_kd: JointVec16,
     latest_proprio: ProprioFrame,
     has_proprio: bool,
     sim_proprio_override: Option<ProprioFrame>,
@@ -129,6 +132,8 @@ pub struct BrainEngine {
     prev_pad_l1: bool,
     prev_pad_l2: bool,
     prev_pad_r1: bool,
+    prev_yunzhuo_h: Option<bool>,
+    yunzhuo_h_saw_low: bool,
     tick_counter: u64,
 }
 
@@ -151,10 +156,12 @@ impl BrainEngine {
             speed_mode: SpeedMode::Normal,
             transition_task: None,
             walk_cmd: WalkCommand::default(),
+            force_wheel_stop: false,
             walk_entry_pose: JointVec16(nominal_stand),
             walk_entry_frame: 0,
             last_commanded_pose: JointVec16::zero(),
             last_commanded_kp: JointVec16::zero(),
+            last_commanded_kd: JointVec16::zero(),
             latest_proprio: ProprioFrame::default(),
             has_proprio: false,
             sim_proprio_override: None,
@@ -164,6 +171,8 @@ impl BrainEngine {
             prev_pad_l1: false,
             prev_pad_l2: false,
             prev_pad_r1: false,
+            prev_yunzhuo_h: None,
+            yunzhuo_h_saw_low: false,
             tick_counter: 0,
         }
     }
@@ -250,7 +259,7 @@ impl BrainEngine {
 
     pub fn set_speed_mode(&mut self, mode: SpeedMode) {
         self.speed_mode = mode;
-        self.walk_cmd = Self::clamp_walk_for_mode(self.walk_cmd, mode);
+        self.walk_cmd = self.clamp_walk_for_mode(self.walk_cmd, mode);
     }
 
     pub fn speed_mode(&self) -> SpeedMode {
@@ -402,6 +411,7 @@ impl BrainEngine {
     pub fn disable_motors(&mut self, clear_errors: bool) -> Result<()> {
         self.arbiter.force_revoke();
         self.walk_cmd = WalkCommand::default();
+        self.force_wheel_stop = false;
         self.transition_task = None;
         if self.fsm != FsmState::External && self.fsm != FsmState::Recovery {
             self.fsm = FsmState::Grounded;
@@ -412,6 +422,7 @@ impl BrainEngine {
     pub fn clear_motor_fault(&mut self) -> Result<()> {
         self.arbiter.force_revoke();
         self.walk_cmd = WalkCommand::default();
+        self.force_wheel_stop = false;
         self.transition_task = None;
         self.external = ExternalSessionState::default();
         self.fsm = FsmState::Grounded;
@@ -419,8 +430,11 @@ impl BrainEngine {
     }
 
     pub fn stand_up(&mut self) -> Result<()> {
-        if self.fsm != FsmState::Grounded {
-            bail!("StandUp requires Grounded state (current={:?})", self.fsm);
+        if self.fsm != FsmState::Grounded && self.fsm != FsmState::Walking {
+            bail!(
+                "StandUp requires Grounded or Walking state (current={:?})",
+                self.fsm
+            );
         }
         if !self.safety.motor_output_enabled() {
             bail!("StandUp requires motors to be enabled first");
@@ -443,6 +457,8 @@ impl BrainEngine {
         let target = JointVec16(pkg.graph.manifest().kinematics.standing_pose).discard_wheels();
         let counts = pkg.graph.manifest().kinematics.stand_up_counts;
         let start = self.latest_proprio.positions().discard_wheels();
+        self.walk_cmd = WalkCommand::default();
+        self.force_wheel_stop = false;
         self.fsm = FsmState::Transitioning;
         self.transition_task = Some(TransitionTask::StandUp {
             start,
@@ -464,6 +480,7 @@ impl BrainEngine {
         let counts = pkg.graph.manifest().kinematics.sit_down_counts;
         let start = self.latest_proprio.positions().discard_wheels();
         self.walk_cmd = WalkCommand::default();
+        self.force_wheel_stop = false;
         self.fsm = FsmState::Transitioning;
         self.transition_task = Some(TransitionTask::SitDown {
             start,
@@ -485,10 +502,12 @@ impl BrainEngine {
     fn enter_damp(&mut self) {
         self.arbiter.force_revoke();
         self.walk_cmd = WalkCommand::default();
+        self.force_wheel_stop = false;
         self.fsm = FsmState::Damping;
         self.transition_task = Some(TransitionTask::Damp {
             entry: self.last_commanded_pose.discard_wheels(),
             entry_kp: self.last_commanded_kp.discard_wheels(),
+            entry_kd: self.last_commanded_kd,
             tick: 0,
             ramp_counts: 5,
             settled_ticks: 0,
@@ -520,6 +539,7 @@ impl BrainEngine {
             );
             self.arbiter.force_revoke();
             self.walk_cmd = WalkCommand::default();
+            self.force_wheel_stop = false;
             self.transition_task = None;
             if self.fsm == FsmState::External {
                 self.external = ExternalSessionState::default();
@@ -548,18 +568,20 @@ impl BrainEngine {
         if !cmd.vx.is_finite() || !cmd.vy.is_finite() || !cmd.yaw.is_finite() {
             bail!("WalkCommand contains non-finite component");
         }
-        let cmd = Self::clamp_walk_for_mode(cmd, self.speed_mode);
+        let cmd = self.clamp_walk_for_mode(cmd, self.speed_mode);
         if self.fsm == FsmState::Standing && !cmd.is_zero() {
             if let Some(pkg) = self.policies.active_mut() {
                 pkg.reset();
             }
             self.walk_entry_pose = self.last_commanded_pose.discard_wheels();
             self.walk_entry_frame = 0;
+            self.force_wheel_stop = false;
             self.fsm = FsmState::Walking;
         } else if self.fsm == FsmState::Walking && cmd.is_zero() {
             self.walk_cmd = WalkCommand::default();
-            self.fsm = FsmState::Standing;
             return Ok(());
+        } else if !cmd.is_zero() {
+            self.force_wheel_stop = false;
         }
         self.walk_cmd = cmd;
         Ok(())
@@ -633,6 +655,21 @@ impl BrainEngine {
 
         // Physical remote preemption & rising-edge closed-loop actions (highest priority)
         if pad.active {
+            if let Some(h) = pad.h_enabled {
+                if !h {
+                    self.yunzhuo_h_saw_low = true;
+                    if self.prev_yunzhuo_h == Some(true) || self.safety.motor_output_enabled() {
+                        let _ = self.disable_motors(false);
+                    }
+                } else if self.prev_yunzhuo_h == Some(false) && self.yunzhuo_h_saw_low {
+                    let _ = self.enable_motors();
+                }
+                self.prev_yunzhuo_h = Some(h);
+            } else {
+                self.prev_yunzhuo_h = None;
+                self.yunzhuo_h_saw_low = false;
+            }
+
             let rising_l1 = pad.l1 && !self.prev_pad_l1;
             let rising_l2 = pad.l2 && !self.prev_pad_l2;
             let rising_r1 = pad.r1 && !self.prev_pad_r1;
@@ -643,25 +680,33 @@ impl BrainEngine {
             self.arbiter.preempt_yunzhuo(now_us);
             if pad.damp_btn || rising_r1 {
                 self.enter_damp();
-            } else if rising_l1 && self.fsm == FsmState::Grounded {
+            } else if rising_l1 && (self.fsm == FsmState::Grounded || self.fsm == FsmState::Walking)
+            {
                 let _ = self.stand_up();
             } else if rising_l2 && (self.fsm == FsmState::Standing || self.fsm == FsmState::Walking)
             {
                 let _ = self.sit_down();
             } else if self.fsm == FsmState::Standing || self.fsm == FsmState::Walking {
+                let lim = self.active_command_limits();
+                let (vx_max, vy_max, yaw_max) = match self.speed_mode {
+                    SpeedMode::Normal => (lim.vx_max, lim.vy_max, lim.yaw_max),
+                    SpeedMode::High => (2.5, 2.5, 2.5),
+                };
                 let _ = self.set_walk_velocity(WalkCommand {
-                    vx: pad.ly,
-                    vy: -pad.lx,
-                    yaw: -pad.rx,
+                    vx: shape_signed_command(pad.ly, 0.10, lim.forward_min, vx_max),
+                    vy: shape_signed_command(-pad.lx, 0.10, lim.lateral_min, vy_max),
+                    yaw: shape_signed_command(-pad.rx, 0.10, lim.yaw_min, yaw_max),
                 });
             }
         } else {
             self.prev_pad_l1 = false;
             self.prev_pad_l2 = false;
             self.prev_pad_r1 = false;
+            self.prev_yunzhuo_h = None;
+            self.yunzhuo_h_saw_low = false;
             if self.arbiter.expire_if_needed(now_us) && self.fsm == FsmState::Walking {
                 self.walk_cmd = WalkCommand::default();
-                self.fsm = FsmState::Standing;
+                self.force_wheel_stop = true;
             }
         }
 
@@ -693,6 +738,7 @@ impl BrainEngine {
                     self.record_history(now_us, &proprio, prev_action, pose, kp, kd, Vec::new());
                 } else {
                     self.last_commanded_kp = kp;
+                    self.last_commanded_kd = kd;
                 }
             } else if is_policy_tick {
                 self.record_history(
@@ -857,24 +903,29 @@ impl BrainEngine {
                         TransitionTask::Damp {
                             entry,
                             entry_kp,
+                            entry_kd,
                             tick,
                             ramp_counts,
                             settled_ticks,
                             settle_counts,
                         } => {
-                            let scale = if *tick < *ramp_counts {
-                                1.0 - (*tick as f64 / *ramp_counts as f64)
+                            let t = if *ramp_counts == 0 {
+                                1.0
                             } else {
-                                0.0
+                                (*tick as f64 / *ramp_counts as f64).clamp(0.0, 1.0)
                             };
+                            let scale = 1.0 - t;
                             let pose = if *tick < *ramp_counts {
                                 *entry
                             } else {
                                 proprio.positions().discard_wheels()
                             };
+                            let damp_target_kd =
+                                Self::build_damp_kd(&stand_kd, self.safety.config().damp_kd_wheel);
                             let kp = JointVec16(std::array::from_fn(|i| entry_kp.0[i] * scale));
+                            let kd = JointVec16::lerp(entry_kd, &damp_target_kd, t);
                             self.last_commanded_pose = pose;
-                            let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &stand_kd);
+                            let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
                             if self
                                 .dispatch_mit_checked(&proprio, now_us, false, None, &cmd)
                                 .is_ok()
@@ -900,7 +951,7 @@ impl BrainEngine {
                                 prev_action,
                                 pose,
                                 kp,
-                                stand_kd,
+                                kd,
                                 Vec::new(),
                             );
                         }
@@ -991,30 +1042,54 @@ impl BrainEngine {
                 let walk_cmd = self.walk_cmd;
                 let entry_pose = self.walk_entry_pose;
                 let entry_frame = self.walk_entry_frame;
+                let force_wheel_stop = self.force_wheel_stop;
                 let mut bounds_opt: Option<([f64; NUM_JOINTS], [f64; NUM_JOINTS])> = None;
                 let mut target_opt: Option<JointVec16> = None;
                 let mut obs_vec: Vec<f64> = Vec::new();
 
                 if let Some(pkg) = self.policies.active_mut() {
-                    bounds_opt = Some((
-                        pkg.graph.manifest().action_decode.lower_limits,
-                        pkg.graph.manifest().action_decode.upper_limits,
-                    ));
-                    let ctx = PolicyEvalContext::from_proprio(&proprio, walk_cmd, bh_cmd, false);
+                    let manifest = pkg.graph.manifest();
+                    let lower = manifest.action_decode.lower_limits;
+                    let upper = manifest.action_decode.upper_limits;
+                    let max_leg_delta = manifest
+                        .action_decode
+                        .leg_rate_limit_rad_s
+                        .map(|rate| rate * manifest.model.step_dt_s);
+                    bounds_opt = Some((lower, upper));
+                    let ctx = PolicyEvalContext::from_proprio(
+                        &proprio,
+                        walk_cmd,
+                        bh_cmd,
+                        force_wheel_stop,
+                    );
                     if let Ok(out) = pkg.step(&ctx) {
                         obs_vec = pkg.graph.packed_input_f64(0).to_vec();
-                        target_opt = Some(blend_walk_entry(
-                            &entry_pose,
-                            &out.target_action,
-                            entry_frame,
-                            25,
-                        ));
+                        let mut blended =
+                            blend_walk_entry(&entry_pose, &out.target_action, entry_frame, 25);
+                        if let Some(max_delta) = max_leg_delta {
+                            for i in 0..WHEEL_START_INDEX {
+                                let prev = self.last_commanded_pose.0[i];
+                                blended.0[i] =
+                                    prev + (blended.0[i] - prev).clamp(-max_delta, max_delta);
+                            }
+                        }
+                        for i in 0..NUM_JOINTS {
+                            blended.0[i] = blended.0[i].clamp(lower[i], upper[i]);
+                        }
+                        if force_wheel_stop {
+                            blended = blended.discard_wheels();
+                        }
+                        target_opt = Some(blended);
                         self.walk_entry_frame = self.walk_entry_frame.saturating_add(1);
                     }
                 }
 
                 if let Some(blended) = target_opt {
-                    let (pose, kp, kd) = self.height.apply_handover(blended, infer_kp, infer_kd);
+                    let (mut pose, kp, kd) =
+                        self.height.apply_handover(blended, infer_kp, infer_kd);
+                    if force_wheel_stop {
+                        pose = pose.discard_wheels();
+                    }
                     self.last_commanded_pose = pose;
                     let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
                     let b_ref = bounds_opt.as_ref().map(|(l, u)| (l, u));
@@ -1058,6 +1133,7 @@ impl BrainEngine {
         observation: Vec<f64>,
     ) {
         self.last_commanded_kp = kp;
+        self.last_commanded_kd = kd;
         self.latest_history = Some(HistoryFrameSnapshot {
             monotonic_us: now_us,
             gyro_rad_s: proprio.imu.gyro_rad_s,
@@ -1087,10 +1163,20 @@ impl BrainEngine {
         (pose, kp, kd)
     }
 
-    fn clamp_walk_for_mode(cmd: WalkCommand, mode: SpeedMode) -> WalkCommand {
-        let (lin_lim, yaw_lim) = match mode {
-            SpeedMode::Normal => (1.0, 1.5),
-            SpeedMode::High => (2.5, 2.5),
+    fn active_command_limits(&self) -> CommandLimitsSpec {
+        self.policies
+            .active()
+            .map(|p| p.graph.manifest().command_limits)
+            .unwrap_or_default()
+    }
+
+    fn clamp_walk_for_mode(&self, cmd: WalkCommand, mode: SpeedMode) -> WalkCommand {
+        let (vx_lim, vy_lim, yaw_lim) = match mode {
+            SpeedMode::Normal => {
+                let lim = self.active_command_limits();
+                (lim.vx_max, lim.vy_max, lim.yaw_max)
+            }
+            SpeedMode::High => (2.5, 2.5, 2.5),
         };
         let clean = |v: f64| {
             if v == 0.0 {
@@ -1100,10 +1186,26 @@ impl BrainEngine {
             }
         };
         WalkCommand {
-            vx: clean(cmd.vx.clamp(-lin_lim, lin_lim)),
-            vy: clean(cmd.vy.clamp(-lin_lim, lin_lim)),
+            vx: clean(cmd.vx.clamp(-vx_lim, vx_lim)),
+            vy: clean(cmd.vy.clamp(-vy_lim, vy_lim)),
             yaw: clean(cmd.yaw.clamp(-yaw_lim, yaw_lim)),
         }
+    }
+
+    fn build_damp_kd(reference_kd: &JointVec16, wheel_kd: f64) -> JointVec16 {
+        const MIN_LEG_KD: f64 = 3.0;
+        JointVec16(std::array::from_fn(|i| {
+            if i < WHEEL_START_INDEX {
+                let v = reference_kd.0[i];
+                if !v.is_finite() || v < MIN_LEG_KD {
+                    MIN_LEG_KD
+                } else {
+                    v
+                }
+            } else {
+                wheel_kd
+            }
+        }))
     }
 
     fn sync_height_spec(&mut self) {

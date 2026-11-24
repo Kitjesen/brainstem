@@ -63,7 +63,7 @@ impl Default for SafetyConfig {
             max_proprio_age_us: 200_000,
             max_temp_c: 85.0,
             damp_kd_leg: 8.0,
-            damp_kd_wheel: 1.0,
+            damp_kd_wheel: 3.0,
         }
     }
 }
@@ -286,5 +286,39 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, SafetyTripReason::WheelNonZeroStiffness);
         assert!(!gate.motor_output_enabled());
+    }
+
+    #[test]
+    fn wheel_stand_kd_5_and_damp_kd_3_match_dart_limits() {
+        let cfg = SafetyConfig::default();
+        assert!((cfg.damp_kd_wheel - 3.0).abs() < 1e-9);
+        assert!((cfg.damp_kd_leg - 8.0).abs() < 1e-9);
+
+        let mut hal = BenchNullHal::new(false);
+        let gate = SafetyGate::new(cfg);
+        let proprio = hal.sample_proprio(1_000);
+        let damp = gate.passive_damping_frame(&proprio);
+        for i in 0..WHEEL_START_INDEX {
+            assert_eq!(damp.0[i].kp, 0.0);
+            assert!((damp.0[i].kd - 8.0).abs() < 1e-9);
+        }
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            assert_eq!(damp.0[w].kp, 0.0);
+            assert_eq!(damp.0[w].dq, 0.0);
+            assert!((damp.0[w].kd - 3.0).abs() < 1e-9);
+        }
+
+        // RS02 kd_max == 5.0 must accept wheel stand_kd = 5.0 and reject > 5.0
+        let mut stand_frame = MitCmd16::default();
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            stand_frame.0[w] = MitTarget::wheel_vel(0.0, 5.0);
+        }
+        assert!(SafetyGate::validate_mit_frame(&stand_frame, None).is_ok());
+
+        stand_frame.0[WHEEL_START_INDEX].kd = 5.01;
+        assert_eq!(
+            SafetyGate::validate_mit_frame(&stand_frame, None).unwrap_err(),
+            SafetyTripReason::HardwareLimitExceeded
+        );
     }
 }

@@ -464,7 +464,7 @@ fn speed_mode_clamps_walk_velocity_and_reclamps_on_downgrade() {
         FsmState::Standing
     );
 
-    // Normal mode clamps vx, vy to [-1.0, 1.0] and yaw to [-1.5, 1.5]
+    // Normal mode clamps to active policy's command_limits (flat_w5 default: 1.0, 1.0, 1.0)
     engine
         .set_walk_velocity(WalkCommand {
             vx: 2.2,
@@ -481,7 +481,7 @@ fn speed_mode_clamps_walk_velocity_and_reclamps_on_downgrade() {
         WalkCommand {
             vx: 1.0,
             vy: -1.0,
-            yaw: 1.5,
+            yaw: 1.0,
         }
     );
 
@@ -527,7 +527,37 @@ fn speed_mode_clamps_walk_velocity_and_reclamps_on_downgrade() {
         WalkCommand {
             vx: 1.0,
             vy: -1.0,
-            yaw: 1.5,
+            yaw: 1.0,
+        }
+    );
+
+    // Per-policy command_limits on single_frame_height_v2 clamp Normal mode to (0.5, 0.3, 0.3)
+    engine.disable_motors(false).unwrap();
+    let height_pkg =
+        LoadedPolicyPackage::load_from_dir(packages_root().join("single_frame_height_v2"))
+            .expect("single_frame_height_v2 must load");
+    engine
+        .register_policy(height_pkg, Some("height"))
+        .expect("register height");
+    engine.switch_profile("height").unwrap();
+    engine.enable_motors().unwrap();
+    engine.stand_up().unwrap();
+    for step in 0..=155 {
+        engine.tick_sim(5_000_000 + step * 20_000);
+    }
+    engine
+        .set_walk_velocity(WalkCommand {
+            vx: 1.0,
+            vy: -1.0,
+            yaw: 1.0,
+        })
+        .unwrap();
+    assert_eq!(
+        engine.walk_command(),
+        WalkCommand {
+            vx: 0.5,
+            vy: -0.3,
+            yaw: 0.3,
         }
     );
 }
@@ -576,7 +606,7 @@ fn remote_pad_rising_edge_transitions_and_stick_mapping() {
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
     mock_state.lock().unwrap().pad.l1 = false;
 
-    // 2. Remote sticks map (vx: pad.ly, vy: -pad.lx, yaw: -pad.rx) into Walking
+    // 2. Remote sticks map (vx: pad.ly, vy: -pad.lx, yaw: -pad.rx) through shape_signed_command into Walking
     mock_state.lock().unwrap().pad.ly = 0.75;
     mock_state.lock().unwrap().pad.lx = 0.35;
     mock_state.lock().unwrap().pad.rx = -0.5;
@@ -587,23 +617,32 @@ fn remote_pad_rising_edge_transitions_and_stick_mapping() {
         walk_snap.motor_output_enabled && !walk_snap.critical_motor_fault,
         "Walk tick 0 must stay enabled without tripping SafetyGate"
     );
-    assert_eq!(
-        engine.walk_command(),
-        WalkCommand {
-            vx: 0.75,
-            vy: -0.35,
-            yaw: 0.5,
-        }
+    let shaped = engine.walk_command();
+    assert!(
+        (shaped.vx - doso_hal::shape_signed_command(0.75, 0.10, 0.0, 1.0)).abs() < 1e-9,
+        "vx shaping mismatch: {}",
+        shaped.vx
+    );
+    assert!(
+        (shaped.vy - doso_hal::shape_signed_command(-0.35, 0.10, 0.30, 1.0)).abs() < 1e-9,
+        "vy shaping mismatch: {}",
+        shaped.vy
+    );
+    assert!(
+        (shaped.yaw - doso_hal::shape_signed_command(0.5, 0.10, 0.40, 1.0)).abs() < 1e-9,
+        "yaw shaping mismatch: {}",
+        shaped.yaw
     );
 
-    // Centering sticks transitions Walking -> Standing
+    // Centering sticks keeps Walking(0,0,0) for active ONNX balancing (matches Dart cms.dart:330-334)
     mock_state.lock().unwrap().pad.ly = 0.0;
     mock_state.lock().unwrap().pad.lx = 0.0;
     mock_state.lock().unwrap().pad.rx = 0.0;
-    step_200hz(&mut engine, &mut now_us, 1);
-    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+    step_200hz(&mut engine, &mut now_us, 4);
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+    assert_eq!(engine.walk_command(), WalkCommand::default());
 
-    // 3. Rising L2 when Standing -> SitDown -> Grounded (and auto-disables motors on completion!)
+    // 3. Rising L2 when Walking -> SitDown -> Grounded (and auto-disables motors on completion!)
     mock_state.lock().unwrap().pad.l2 = true;
     step_200hz(&mut engine, &mut now_us, 1);
     assert_eq!(
@@ -1025,4 +1064,229 @@ fn stand_up_enable_preconditions_and_safety_trip_clear_fault_reset_fsm() {
     assert!(!cleared.critical_motor_fault);
     assert!(!cleared.motor_output_enabled);
     engine.enable_motors().unwrap();
+}
+
+#[test]
+fn walk_zero_lease_expiry_stand_up_exit_and_damp_wheel_kd_parity() {
+    let mock_state = Arc::new(Mutex::new(SharedMockState::default()));
+    let mut engine = BrainEngine::new(
+        Box::new(ControllableHal::new(true, mock_state.clone())),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    load_baseline_packages(&mut engine);
+    engine.enable_motors().unwrap();
+
+    let mut now_us = 10_000u64;
+    let step_50hz = |eng: &mut BrainEngine, t: &mut u64| {
+        for _ in 0..4 {
+            *t += 5_000;
+            eng.tick_200hz(*t);
+        }
+    };
+
+    engine.tick_200hz(now_us);
+    engine.stand_up().unwrap();
+    step_50hz(&mut engine, &mut now_us);
+    // StandUp MIT frame on flat_w5 must carry wheel stand_kd == 5.0 (accepted by RS02 kd_max=5.0)
+    {
+        let stand_cmd = mock_state.lock().unwrap().last_cmd;
+        for w in 12..16 {
+            assert!(
+                (stand_cmd.0[w].kd - 5.0).abs() < 1e-9,
+                "flat_w5 StandUp wheel {w} kd expected 5.0, got {}",
+                stand_cmd.0[w].kd
+            );
+        }
+    }
+    for _ in 0..155 {
+        step_50hz(&mut engine, &mut now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+
+    // Acquire gRPC lease and enter Walking
+    engine.arbiter.acquire_grpc("op-1", now_us).unwrap();
+    engine
+        .set_walk_velocity(WalkCommand {
+            vx: 0.4,
+            vy: 0.0,
+            yaw: 0.0,
+        })
+        .unwrap();
+    for _ in 0..5 {
+        step_50hz(&mut engine, &mut now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+
+    // 1. Walk(0,0,0) stays in Walking with kp == infer_kp (NO jump to stand_kp=200!)
+    engine.set_walk_velocity(WalkCommand::default()).unwrap();
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+    step_50hz(&mut engine, &mut now_us);
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+    {
+        let cmd = mock_state.lock().unwrap().last_cmd;
+        assert!((cmd.0[0].kp - 73.0).abs() < 1e-9);
+        assert!((cmd.0[1].kp - 80.0).abs() < 1e-9);
+    }
+
+    // 2. Lease expiry during Walking keeps Walking, zeroes walk_cmd, and forces wheel_dq == 0.0!
+    engine.arbiter.acquire_grpc("op-1", now_us).unwrap();
+    engine
+        .set_walk_velocity(WalkCommand {
+            vx: 0.5,
+            vy: 0.0,
+            yaw: 0.2,
+        })
+        .unwrap();
+    step_50hz(&mut engine, &mut now_us);
+    // Jump past 350ms lease expiry without renewal
+    now_us += 400_000;
+    step_50hz(&mut engine, &mut now_us);
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+    assert_eq!(engine.walk_command(), WalkCommand::default());
+    {
+        let cmd = mock_state.lock().unwrap().last_cmd;
+        for w in 12..16 {
+            assert_eq!(
+                cmd.0[w].dq, 0.0,
+                "lease-expiry force_wheel_stop must zero wheel {w} dq, got {}",
+                cmd.0[w].dq
+            );
+        }
+    }
+
+    // 3. Explicit stand_up() from Walking cleanly transitions back to Standing
+    engine.stand_up().unwrap();
+    assert_eq!(
+        engine.status_snapshot(now_us).fsm_state,
+        FsmState::Transitioning
+    );
+    for _ in 0..=155 {
+        step_50hz(&mut engine, &mut now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+
+    // 4. Damp from Walking ramps kd from infer_kd (wheel=1.0) to buildDampKd (legs=8.0, wheels=3.0)
+    engine
+        .set_walk_velocity(WalkCommand {
+            vx: 0.3,
+            vy: 0.0,
+            yaw: 0.0,
+        })
+        .unwrap();
+    step_50hz(&mut engine, &mut now_us);
+    engine.damp().unwrap();
+    for _ in 0..6 {
+        step_50hz(&mut engine, &mut now_us);
+    }
+    let damp_settled = mock_state.lock().unwrap().last_cmd;
+    for i in 0..12 {
+        assert_eq!(damp_settled.0[i].kp, 0.0);
+        assert!(
+            (damp_settled.0[i].kd - 8.0).abs() < 1e-9,
+            "Damp leg {i} kd expected 8.0, got {}",
+            damp_settled.0[i].kd
+        );
+    }
+    for w in 12..16 {
+        assert_eq!(damp_settled.0[w].kp, 0.0);
+        assert_eq!(damp_settled.0[w].dq, 0.0);
+        assert!(
+            (damp_settled.0[w].kd - 3.0).abs() < 1e-9,
+            "Damp wheel {w} kd expected 3.0, got {}",
+            damp_settled.0[w].kd
+        );
+    }
+}
+
+#[test]
+fn yunzhuo_h_interlock_and_stairs_cts_entry_secondary_slew_limit() {
+    let mock_state = Arc::new(Mutex::new(SharedMockState::default()));
+    let mut engine = BrainEngine::new(
+        Box::new(ControllableHal::new(true, mock_state.clone())),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    let stairs = LoadedPolicyPackage::load_from_dir(packages_root().join("stairs_cts_v39"))
+        .expect("stairs_cts_v39 must load");
+    engine
+        .register_policy(stairs, Some("stairs"))
+        .expect("register stairs");
+    engine.switch_profile("stairs").unwrap();
+
+    let mut now_us = 10_000u64;
+    let step_200hz = |eng: &mut BrainEngine, t: &mut u64, n: usize| {
+        for _ in 0..n {
+            *t += 5_000;
+            eng.tick_200hz(*t);
+        }
+    };
+
+    // 1. YunZhuo H interlock: cold boot with H=true MUST NOT enable motors
+    mock_state.lock().unwrap().pad = RemotePadState {
+        active: true,
+        h_enabled: Some(true),
+        ..RemotePadState::default()
+    };
+    step_200hz(&mut engine, &mut now_us, 4);
+    assert!(
+        !engine.status_snapshot(now_us).motor_output_enabled,
+        "cold boot with H=true before seeing H=false must not enable motors"
+    );
+
+    // Seeing H=false arms interlock; rising H=true enables motors
+    mock_state.lock().unwrap().pad.h_enabled = Some(false);
+    step_200hz(&mut engine, &mut now_us, 2);
+    assert!(!engine.status_snapshot(now_us).motor_output_enabled);
+
+    mock_state.lock().unwrap().pad.h_enabled = Some(true);
+    step_200hz(&mut engine, &mut now_us, 2);
+    assert!(
+        engine.status_snapshot(now_us).motor_output_enabled,
+        "rising H=true after seeing H=false must enable motors"
+    );
+
+    // Stand up on stairs_cts_v39 via L1 and verify wheel stand_kd == 5.0
+    mock_state.lock().unwrap().pad.l1 = true;
+    step_200hz(&mut engine, &mut now_us, 1);
+    mock_state.lock().unwrap().pad.l1 = false;
+    step_200hz(&mut engine, &mut now_us, 4);
+    {
+        let cmd = mock_state.lock().unwrap().last_cmd;
+        for w in 12..16 {
+            assert!((cmd.0[w].kd - 5.0).abs() < 1e-9);
+        }
+    }
+    step_200hz(&mut engine, &mut now_us, 155 * 4);
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+
+    // 2. Enter Walking on stairs_cts_v39 and verify secondary leg slew limit (<= 12.0 * 0.02 = 0.24 rad/step)
+    //    holds across all first 30 frames (including the 25-frame entry blend window)!
+    let mut prev_legs: [f64; 12] =
+        std::array::from_fn(|i| mock_state.lock().unwrap().last_cmd.0[i].q);
+    mock_state.lock().unwrap().pad.ly = 0.8;
+    for frame in 0..30 {
+        step_200hz(&mut engine, &mut now_us, 4);
+        assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+        let cmd = mock_state.lock().unwrap().last_cmd;
+        for (j, prev) in prev_legs.iter_mut().enumerate() {
+            let delta = (cmd.0[j].q - *prev).abs();
+            assert!(
+                delta <= 0.24 + 1e-9,
+                "stairs_cts_v39 frame {frame} joint {j} exceeded 0.24 rad/step slew limit: delta={delta}"
+            );
+            *prev = cmd.0[j].q;
+        }
+    }
+
+    // 3. Falling H=false immediately disables motors and returns to Grounded
+    mock_state.lock().unwrap().pad.h_enabled = Some(false);
+    step_200hz(&mut engine, &mut now_us, 1);
+    let snap = engine.status_snapshot(now_us);
+    assert!(!snap.motor_output_enabled);
+    assert_eq!(snap.fsm_state, FsmState::Grounded);
 }

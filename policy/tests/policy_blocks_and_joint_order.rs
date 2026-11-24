@@ -132,6 +132,39 @@ gains:
 "#;
     let m_names = PolicyManifest::from_yaml_str(names_yaml).expect("16 canonical joint names");
     assert_eq!(m_names.kinematics.joint_map, JOINT_ORDER_ISAACLAB_FL_FIRST);
+    assert_eq!(m_names.command_limits.vx_max, 1.0);
+    assert_eq!(m_names.command_limits.vy_max, 1.0);
+    assert_eq!(m_names.command_limits.yaw_max, 1.0);
+    assert_eq!(m_names.command_limits.forward_min, 0.0);
+    assert_eq!(m_names.command_limits.lateral_min, 0.30);
+    assert_eq!(m_names.command_limits.yaw_min, 0.40);
+
+    // Verify shipped Thunder packages match Dart stand_kd wheel & command_limits parity
+    let root = models_root().join("packages");
+    let flat_m = PolicyManifest::from_yaml_str(
+        &std::fs::read_to_string(root.join("flat_w5/policy.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(flat_m.gains.stand_kd[12], 5.0);
+    assert_eq!(flat_m.command_limits.vx_max, 1.0);
+    assert_eq!(flat_m.command_limits.vy_max, 1.0);
+    assert_eq!(flat_m.command_limits.yaw_max, 1.0);
+
+    let stairs_m = PolicyManifest::from_yaml_str(
+        &std::fs::read_to_string(root.join("stairs_cts_v39/policy.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stairs_m.gains.stand_kd[12], 5.0);
+    assert_eq!(stairs_m.action_decode.leg_rate_limit_rad_s, Some(12.0));
+
+    let height_m = PolicyManifest::from_yaml_str(
+        &std::fs::read_to_string(root.join("single_frame_height_v2/policy.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(height_m.gains.stand_kd[12], 1.0);
+    assert_eq!(height_m.command_limits.vx_max, 0.5);
+    assert_eq!(height_m.command_limits.vy_max, 0.3);
+    assert_eq!(height_m.command_limits.yaw_max, 0.3);
 }
 
 #[test]
