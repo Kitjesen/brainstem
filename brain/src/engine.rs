@@ -17,6 +17,13 @@ use crate::gestures::{GestureCatalog, GesturePlayer};
 use crate::handover::{blend_walk_entry, BodyHeightController};
 use crate::recovery::{RecoveryRuntime, RecoverySnapshot};
 
+const DAMP_RAMP_COUNTS: usize = 5;
+const DAMP_SETTLE_COUNTS: usize = 50;
+const DAMP_MAX_POST_RAMP_TICKS: usize = 250;
+const DAMP_LEG_VEL_THRESH_RAD_S: f64 = 0.15;
+const DAMP_WHEEL_VEL_THRESH_RAD_S: f64 = 0.25;
+const DAMP_GYRO_THRESH_RAD_S: f64 = 0.15;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(i32)]
 pub enum SpeedMode {
@@ -98,6 +105,7 @@ enum TransitionTask {
         ramp_counts: usize,
         settled_ticks: usize,
         settle_counts: usize,
+        post_ramp_ticks: usize,
     },
     Gesture(GesturePlayer),
 }
@@ -124,6 +132,8 @@ pub struct BrainEngine {
     last_commanded_pose: JointVec16,
     last_commanded_kp: JointVec16,
     last_commanded_kd: JointVec16,
+    /// Cached `(cmd, is_protective_damp, enforce_tilt)` re-dispatched on 200Hz non-policy ticks.
+    last_active_mit: Option<(MitCmd16, bool, bool)>,
     grounded_hold_pose: Option<JointVec16>,
     trace_tick_counter: u64,
     latest_proprio: ProprioFrame,
@@ -165,6 +175,7 @@ impl BrainEngine {
             last_commanded_pose: JointVec16::zero(),
             last_commanded_kp: JointVec16::zero(),
             last_commanded_kd: JointVec16::zero(),
+            last_active_mit: None,
             grounded_hold_pose: None,
             trace_tick_counter: 0,
             latest_proprio: ProprioFrame::default(),
@@ -464,6 +475,7 @@ impl BrainEngine {
         self.force_wheel_stop = false;
         self.transition_task = None;
         self.grounded_hold_pose = None;
+        self.last_active_mit = None;
         if self.fsm != FsmState::External && self.fsm != FsmState::Recovery {
             self.fsm = FsmState::Grounded;
         }
@@ -477,6 +489,7 @@ impl BrainEngine {
         self.force_wheel_stop = false;
         self.transition_task = None;
         self.grounded_hold_pose = None;
+        self.last_active_mit = None;
         self.external = ExternalSessionState::default();
         self.fsm = FsmState::Grounded;
         tracing::info!("Motor fault latch cleared; FSM reset to Grounded");
@@ -604,6 +617,11 @@ impl BrainEngine {
     }
 
     fn enter_damp(&mut self) {
+        if self.fsm == FsmState::Damping
+            || (self.fsm == FsmState::Grounded && !self.safety.motor_output_enabled())
+        {
+            return;
+        }
         self.arbiter.force_revoke();
         self.walk_cmd = WalkCommand::default();
         self.force_wheel_stop = false;
@@ -615,10 +633,29 @@ impl BrainEngine {
             entry_kp: self.last_commanded_kp.discard_wheels(),
             entry_kd: self.last_commanded_kd,
             tick: 0,
-            ramp_counts: 5,
+            ramp_counts: DAMP_RAMP_COUNTS,
             settled_ticks: 0,
-            settle_counts: 25,
+            settle_counts: DAMP_SETTLE_COUNTS,
+            post_ramp_ticks: 0,
         });
+    }
+
+    fn is_proprio_stationary(proprio: &ProprioFrame) -> bool {
+        for j in &proprio.joints[..WHEEL_START_INDEX] {
+            if !j.dq.is_finite() || j.dq.abs() > DAMP_LEG_VEL_THRESH_RAD_S {
+                return false;
+            }
+        }
+        for j in &proprio.joints[WHEEL_START_INDEX..NUM_JOINTS] {
+            if !j.dq.is_finite() || j.dq.abs() > DAMP_WHEEL_VEL_THRESH_RAD_S {
+                return false;
+            }
+        }
+        proprio
+            .imu
+            .gyro_rad_s
+            .iter()
+            .all(|&g| g.is_finite() && g.abs() <= DAMP_GYRO_THRESH_RAD_S)
     }
 
     fn dispatch_mit_checked(
@@ -637,21 +674,75 @@ impl BrainEngine {
             leg_bounds,
             cmd,
         );
-        if let Err(reason) = res {
-            tracing::warn!(
-                ?reason,
-                prev_fsm = ?self.fsm,
-                "SafetyGate tripped in BrainEngine; resetting FSM to Grounded"
-            );
-            self.arbiter.force_revoke();
-            self.walk_cmd = WalkCommand::default();
-            self.force_wheel_stop = false;
-            self.transition_task = None;
-            self.grounded_hold_pose = None;
-            if self.fsm == FsmState::External {
-                self.external = ExternalSessionState::default();
+        match res {
+            Ok(()) => {
+                self.last_active_mit = Some((*cmd, false, enforce_tilt));
             }
-            self.fsm = FsmState::Grounded;
+            Err(reason) => {
+                self.arbiter.force_revoke();
+                self.walk_cmd = WalkCommand::default();
+                self.force_wheel_stop = false;
+                self.grounded_hold_pose = None;
+                if !reason.requires_hard_disable()
+                    && self.safety.motor_output_enabled()
+                    && !matches!(
+                        self.fsm,
+                        FsmState::Grounded | FsmState::Damping | FsmState::External
+                    )
+                {
+                    tracing::warn!(
+                        ?reason,
+                        prev_fsm = ?self.fsm,
+                        "SafetyGate soft-tripped; entering Damping before motor disable"
+                    );
+                    self.enter_damp();
+                    self.last_active_mit =
+                        Some((self.safety.passive_damping_frame(proprio), true, false));
+                } else {
+                    tracing::warn!(
+                        ?reason,
+                        prev_fsm = ?self.fsm,
+                        "SafetyGate tripped in BrainEngine; resetting FSM to Grounded"
+                    );
+                    let _ = self.safety.disable_motors(self.hal.as_mut(), false);
+                    self.transition_task = None;
+                    self.last_active_mit = None;
+                    if self.fsm == FsmState::External {
+                        self.external = ExternalSessionState::default();
+                    }
+                    self.fsm = FsmState::Grounded;
+                }
+            }
+        }
+        res
+    }
+
+    fn dispatch_protective_damp_checked(
+        &mut self,
+        proprio: &ProprioFrame,
+        now_us: u64,
+        cmd: &MitCmd16,
+    ) -> std::result::Result<(), doso_safety::SafetyTripReason> {
+        let res = self
+            .safety
+            .dispatch_protective_damp(self.hal.as_mut(), proprio, now_us, cmd);
+        match res {
+            Ok(()) => {
+                self.last_active_mit = Some((*cmd, true, false));
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    ?reason,
+                    "SafetyGate tripped during protective Damping; forcing Grounded"
+                );
+                self.arbiter.force_revoke();
+                self.walk_cmd = WalkCommand::default();
+                self.force_wheel_stop = false;
+                self.transition_task = None;
+                self.grounded_hold_pose = None;
+                self.last_active_mit = None;
+                self.fsm = FsmState::Grounded;
+            }
         }
         res
     }
@@ -699,6 +790,7 @@ impl BrainEngine {
             bail!("ExternalControl.Enter requires Grounded state and disabled motors");
         }
         self.arbiter.force_revoke();
+        self.last_active_mit = None;
         self.external = ExternalSessionState {
             active: true,
             session_id: session_id.to_string(),
@@ -727,6 +819,7 @@ impl BrainEngine {
 
     pub fn external_exit(&mut self) -> Result<()> {
         let _ = self.safety.disable_motors(self.hal.as_mut(), false);
+        self.last_active_mit = None;
         self.external = ExternalSessionState::default();
         self.fsm = FsmState::Grounded;
         Ok(())
@@ -760,15 +853,17 @@ impl BrainEngine {
     ) {
         self.record_proprio(proprio);
 
-        // Physical remote preemption & rising-edge closed-loop actions (highest priority)
+        // Physical remote preemption & rising-edge closed-loop actions (highest priority on real activity)
         if pad.active {
             if let Some(h) = pad.h_enabled {
                 if !h {
                     self.yunzhuo_h_saw_low = true;
-                    if self.prev_yunzhuo_h == Some(true) || self.safety.motor_output_enabled() {
+                    if self.prev_yunzhuo_h == Some(true) {
+                        self.arbiter.release_yunzhuo();
                         let _ = self.disable_motors(false);
                     }
                 } else if self.prev_yunzhuo_h == Some(false) && self.yunzhuo_h_saw_low {
+                    self.arbiter.preempt_yunzhuo(now_us);
                     let _ = self.enable_motors();
                 }
                 self.prev_yunzhuo_h = Some(h);
@@ -784,8 +879,19 @@ impl BrainEngine {
             self.prev_pad_l2 = pad.l2;
             self.prev_pad_r1 = pad.r1;
 
-            self.arbiter.preempt_yunzhuo(now_us);
-            if pad.damp_btn || rising_r1 {
+            let stick_active = pad.lx.abs() > 0.10
+                || pad.ly.abs() > 0.10
+                || pad.rx.abs() > 0.10
+                || pad.ry.abs() > 0.10;
+            let damp_requested = (pad.damp_btn || rising_r1)
+                && self.fsm != FsmState::Damping
+                && (self.fsm != FsmState::Grounded || self.safety.motor_output_enabled());
+            let remote_action = damp_requested || rising_l1 || rising_l2 || stick_active;
+
+            if remote_action {
+                self.arbiter.preempt_yunzhuo(now_us);
+            }
+            if damp_requested {
                 self.enter_damp();
             } else if rising_l1 && (self.fsm == FsmState::Grounded || self.fsm == FsmState::Walking)
             {
@@ -797,7 +903,9 @@ impl BrainEngine {
                         && matches!(self.transition_task, Some(TransitionTask::StandUp { .. }))))
             {
                 let _ = self.sit_down();
-            } else if self.fsm == FsmState::Standing || self.fsm == FsmState::Walking {
+            } else if (self.fsm == FsmState::Standing || self.fsm == FsmState::Walking)
+                && (stick_active || self.arbiter.owner() == ControlOwner::Yunzhuo)
+            {
                 let lim = self.active_command_limits();
                 let (vx_max, vy_max, yaw_max) = match self.speed_mode {
                     SpeedMode::Normal => (lim.vx_max, lim.vy_max, lim.yaw_max),
@@ -815,10 +923,10 @@ impl BrainEngine {
             self.prev_pad_r1 = false;
             self.prev_yunzhuo_h = None;
             self.yunzhuo_h_saw_low = false;
-            if self.arbiter.expire_if_needed(now_us) && self.fsm == FsmState::Walking {
-                self.walk_cmd = WalkCommand::default();
-                self.force_wheel_stop = true;
-            }
+        }
+        if self.arbiter.expire_if_needed(now_us) && self.fsm == FsmState::Walking {
+            self.walk_cmd = WalkCommand::default();
+            self.force_wheel_stop = true;
         }
 
         self.tick_counter = self.tick_counter.wrapping_add(1);
@@ -914,6 +1022,16 @@ impl BrainEngine {
         }
 
         if !is_policy_tick {
+            if self.safety.motor_output_enabled() {
+                if let Some((cmd, is_damp, enforce_tilt)) = self.last_active_mit {
+                    if is_damp {
+                        let _ = self.dispatch_protective_damp_checked(&proprio, now_us, &cmd);
+                    } else {
+                        let _ =
+                            self.dispatch_mit_checked(&proprio, now_us, enforce_tilt, None, &cmd);
+                    }
+                }
+            }
             return;
         }
 
@@ -941,15 +1059,15 @@ impl BrainEngine {
                     }
                     if let Some(hold) = self.grounded_hold_pose {
                         self.last_commanded_pose = hold;
-                        let cmd = MitCmd16::from_action_and_gains(&hold, &infer_kp, &infer_kd);
+                        let cmd = MitCmd16::from_action_and_gains(&hold, &stand_kp, &stand_kd);
                         let _ = self.dispatch_mit_checked(&proprio, now_us, false, None, &cmd);
                         self.record_history(
                             now_us,
                             &proprio,
                             prev_action,
                             hold,
-                            infer_kp,
-                            infer_kd,
+                            stand_kp,
+                            stand_kd,
                             Vec::new(),
                         );
                     } else {
@@ -964,6 +1082,7 @@ impl BrainEngine {
                         );
                     }
                 } else {
+                    self.last_active_mit = None;
                     if self.grounded_hold_pose.take().is_some() {
                         tracing::info!("Grounded hold released: motor output disabled");
                     }
@@ -1062,8 +1181,8 @@ impl BrainEngine {
                                 self.maybe_log_trace10(&proprio, &pose, &stand_kp, &stand_kd);
                                 if *step >= *total {
                                     self.fsm = FsmState::Grounded;
-                                    tracing::info!("SitDown completed; disabling motors");
-                                    let _ = self.safety.disable_motors(self.hal.as_mut(), false);
+                                    self.grounded_hold_pose = Some(pose);
+                                    tracing::info!("SitDown completed; FSM entered Grounded (motors remain enabled, holding sitting pose)");
                                 } else {
                                     *step += 1;
                                     self.transition_task = Some(task);
@@ -1087,6 +1206,7 @@ impl BrainEngine {
                             ramp_counts,
                             settled_ticks,
                             settle_counts,
+                            post_ramp_ticks,
                         } => {
                             let t = if *ramp_counts == 0 {
                                 1.0
@@ -1106,15 +1226,30 @@ impl BrainEngine {
                             self.last_commanded_pose = pose;
                             let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
                             if self
-                                .dispatch_mit_checked(&proprio, now_us, false, None, &cmd)
+                                .dispatch_protective_damp_checked(&proprio, now_us, &cmd)
                                 .is_ok()
                             {
                                 *tick += 1;
                                 let mut finished = false;
                                 if *tick >= *ramp_counts {
-                                    *settled_ticks += 1;
-                                    if *settled_ticks >= *settle_counts {
+                                    *post_ramp_ticks += 1;
+                                    if Self::is_proprio_stationary(&proprio) {
+                                        *settled_ticks += 1;
+                                    } else {
+                                        *settled_ticks = 0;
+                                    }
+                                    let settled = *settled_ticks >= *settle_counts;
+                                    let timed_out = *post_ramp_ticks >= DAMP_MAX_POST_RAMP_TICKS;
+                                    if settled || timed_out {
+                                        tracing::info!(
+                                            settled,
+                                            timed_out,
+                                            settled_ticks = *settled_ticks,
+                                            post_ramp_ticks = *post_ramp_ticks,
+                                            "Damp finished; disabling motors and returning to Grounded"
+                                        );
                                         self.fsm = FsmState::Grounded;
+                                        self.last_active_mit = None;
                                         let _ =
                                             self.safety.disable_motors(self.hal.as_mut(), false);
                                         finished = true;

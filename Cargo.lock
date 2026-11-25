@@ -252,7 +252,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "doso-brain"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "doso-core",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "doso-brainstem"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "doso-cli"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "base64",
@@ -313,14 +313,14 @@ dependencies = [
 
 [[package]]
 name = "doso-core"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "doso-hal"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "doso-core",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "doso-policy"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "doso-core",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "doso-safety"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "doso-core",

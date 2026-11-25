@@ -87,6 +87,12 @@ pub enum SafetyTripReason {
     JointLimitExceeded,
 }
 
+impl SafetyTripReason {
+    pub const fn requires_hard_disable(self) -> bool {
+        !matches!(self, Self::TiltExceeded | Self::ProfileBoundExceeded)
+    }
+}
+
 /// The single unbypassable gateway to `HalBackend::send_mit_verified`.
 pub struct SafetyGate {
     cfg: SafetyConfig,
@@ -250,15 +256,66 @@ impl SafetyGate {
             return Err(latched);
         }
         if let Err(reason) = self.check_proprio_health(proprio, now_us, enforce_tilt) {
-            self.trip_into_damp(hal, proprio, reason);
+            if reason.requires_hard_disable() {
+                self.trip_into_damp(hal, proprio, reason);
+            } else {
+                self.trip_into_soft_damp(hal, proprio, reason);
+            }
             return Err(reason);
         }
         if let Err(reason) = Self::validate_mit_frame(cmd, leg_bounds) {
+            if reason.requires_hard_disable() {
+                self.trip_into_damp(hal, proprio, reason);
+            } else {
+                self.trip_into_soft_damp(hal, proprio, reason);
+            }
+            return Err(reason);
+        }
+        let _ = hal.send_mit_verified(cmd);
+        Ok(())
+    }
+
+    /// Dispatches controlled damping frames during protective Damping while still enforcing
+    /// hardware/proprio/joint-limit guards (escalating to immediate hard disable on fatal faults).
+    pub fn dispatch_protective_damp(
+        &mut self,
+        hal: &mut dyn HalBackend,
+        proprio: &ProprioFrame,
+        now_us: u64,
+        cmd: &MitCmd16,
+    ) -> std::result::Result<(), SafetyTripReason> {
+        if !self.motor_output_enabled {
+            return Ok(());
+        }
+        if let Err(reason) = self.check_proprio_health(proprio, now_us, false) {
+            self.trip_into_damp(hal, proprio, reason);
+            return Err(reason);
+        }
+        if let Err(reason) = Self::validate_mit_frame(cmd, None) {
             self.trip_into_damp(hal, proprio, reason);
             return Err(reason);
         }
         let _ = hal.send_mit_verified(cmd);
         Ok(())
+    }
+
+    fn trip_into_soft_damp(
+        &mut self,
+        hal: &mut dyn HalBackend,
+        proprio: &ProprioFrame,
+        reason: SafetyTripReason,
+    ) {
+        tracing::warn!(
+            ?reason,
+            online_mask = format_args!("0x{:04x}", proprio.online_mask()),
+            imu_online = proprio.imu.online,
+            upright_cos = -proprio.imu.projected_gravity[2],
+            "SafetyGate soft-tripped; sending passive damping frame (keeping motors enabled for Damping settle)"
+        );
+        self.rejected_frames += 1;
+        self.latched_fault = Some(reason);
+        let damp = self.passive_damping_frame(proprio);
+        let _ = hal.send_mit_verified(&damp);
     }
 
     fn trip_into_damp(
@@ -365,6 +422,49 @@ mod tests {
             .filter_and_dispatch(&mut hal, &proprio, 1_000, false, None, &cmd)
             .unwrap_err();
         assert_eq!(err, SafetyTripReason::JointLimitExceeded);
+        assert!(!gate.motor_output_enabled());
+    }
+
+    #[test]
+    fn tilt_exceeded_soft_damps_until_protective_damp_or_fatal_escalation() {
+        let mut hal = BenchNullHal::new(true);
+        let mut gate = SafetyGate::new(SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        });
+        gate.enable_motors(&mut hal).unwrap();
+        let mut proprio = hal.sample_proprio(1_000);
+        proprio.imu.projected_gravity = [1.0, 0.0, 0.0];
+        let cmd = MitCmd16::default();
+
+        // TiltExceeded soft-damps: keeps motor_output_enabled=true and latches fault
+        let err = gate
+            .filter_and_dispatch(&mut hal, &proprio, 1_000, true, None, &cmd)
+            .unwrap_err();
+        assert_eq!(err, SafetyTripReason::TiltExceeded);
+        assert!(gate.motor_output_enabled());
+        assert_eq!(gate.latched_fault(), Some(SafetyTripReason::TiltExceeded));
+
+        // Regular filter_and_dispatch remains blocked while fault is latched
+        let blocked = gate
+            .filter_and_dispatch(&mut hal, &proprio, 1_000, false, None, &cmd)
+            .unwrap_err();
+        assert_eq!(blocked, SafetyTripReason::TiltExceeded);
+        assert!(gate.motor_output_enabled());
+
+        // dispatch_protective_damp continues smoothly while hardware sensors are healthy
+        let damp = gate.passive_damping_frame(&proprio);
+        assert!(gate
+            .dispatch_protective_damp(&mut hal, &proprio, 1_000, &damp)
+            .is_ok());
+        assert!(gate.motor_output_enabled());
+
+        // Fatal fault during protective damp escalates to immediate hard disable
+        proprio.joints[0].error_bits = 0x04;
+        let esc = gate
+            .dispatch_protective_damp(&mut hal, &proprio, 1_000, &damp)
+            .unwrap_err();
+        assert_eq!(esc, SafetyTripReason::MotorFaultOrOvertemp);
         assert!(!gate.motor_output_enabled());
     }
 }

@@ -325,7 +325,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         } else {
             inner.token.as_str()
         };
-        let accepted = guard.arbiter.acquire_grpc(caller, now).is_ok();
+        let accepted = guard.arbiter.renew_grpc(caller, now).is_ok();
         let reason = if accepted {
             rpc::CommandRejectReason::None as i32
         } else {

@@ -125,6 +125,17 @@ impl ControlArbiter {
         Ok(())
     }
 
+    pub fn renew_grpc(&mut self, caller_id: &str, now_us: u64) -> Result<(), &'static str> {
+        self.expire_if_needed(now_us);
+        if self.owner != ControlOwner::Grpc || self.owner_id != caller_id {
+            self.rejected_count += 1;
+            return Err("lease_expired");
+        }
+        self.lease_expires_us = now_us.saturating_add(self.lease_timeout_us);
+        self.accepted_count += 1;
+        Ok(())
+    }
+
     pub fn renew_grpc_seq(
         &mut self,
         caller_id: &str,
