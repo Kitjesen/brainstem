@@ -6,7 +6,7 @@ pub mod watchdog;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use doso_brain::BrainEngine;
+use doso_brain::{BrainEngine, GestureCatalog, DEFAULT_GESTURES_DIR, LEGACY_GESTURES_DIR};
 use doso_policy::LoadedPolicyPackage;
 use tracing::{info, warn};
 
@@ -93,4 +93,101 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
         let _ = engine.switch_profile("flat");
     }
     Ok(())
+}
+
+/// Preloads external sparse-keyframe gestures (`library.json` + optional `index.json`).
+///
+/// Resolution order:
+/// 1. Explicit `library_override` (`THUNDER_GESTURE_LIBRARY`) + optional `catalog_override` (`THUNDER_GESTURE_CATALOG`)
+/// 2. Explicit `gestures_dir` (`--gestures-dir` / `DOSO_GESTURES_DIR`)
+/// 3. Auto-detected default directories: `/opt/doso/data/gestures`, `./data/gestures`, `/home/sunrise/gesture-library/gestures`
+///
+/// Missing or corrupt gesture files never block locomotion startup: built-in clips stay active and a warning is logged.
+pub fn preload_gestures(
+    engine: &mut BrainEngine,
+    gestures_dir: Option<&Path>,
+    library_override: Option<&Path>,
+    catalog_override: Option<&Path>,
+) -> usize {
+    if let Some(lib_path) = library_override {
+        let sibling_index = lib_path
+            .parent()
+            .map(|p| p.join("index.json"))
+            .filter(|p| p.is_file());
+        let catalog_path = catalog_override.or(sibling_index.as_deref());
+        match engine.gestures.load_from_paths(lib_path, catalog_path) {
+            Ok(count) => {
+                info!(
+                    count,
+                    library = %lib_path.display(),
+                    catalog = ?catalog_path.map(|p| p.display().to_string()),
+                    "preloaded external gesture library"
+                );
+                return count;
+            }
+            Err(err) => {
+                warn!(
+                    library = %lib_path.display(),
+                    error = %err,
+                    "failed loading explicit gesture library; keeping built-in gestures"
+                );
+                return engine.gestures.listed_clips().len();
+            }
+        }
+    }
+
+    if let Some(dir) = gestures_dir {
+        match engine.gestures.load_from_dir(dir) {
+            Ok(count) => {
+                info!(
+                    count,
+                    dir = %dir.display(),
+                    "preloaded external gesture library"
+                );
+                return count;
+            }
+            Err(err) => {
+                warn!(
+                    dir = %dir.display(),
+                    error = %err,
+                    "failed loading DOSO_GESTURES_DIR; keeping built-in gestures"
+                );
+                return engine.gestures.listed_clips().len();
+            }
+        }
+    }
+
+    let candidates = [
+        Path::new(DEFAULT_GESTURES_DIR),
+        Path::new("data/gestures"),
+        Path::new(LEGACY_GESTURES_DIR),
+    ];
+    for candidate in candidates {
+        if GestureCatalog::resolve_dir_paths(candidate).is_some() {
+            match engine.gestures.load_from_dir(candidate) {
+                Ok(count) => {
+                    info!(
+                        count,
+                        dir = %candidate.display(),
+                        "preloaded external gesture library (auto-detected)"
+                    );
+                    return count;
+                }
+                Err(err) => {
+                    warn!(
+                        dir = %candidate.display(),
+                        error = %err,
+                        "failed loading auto-detected gesture library; keeping built-in gestures"
+                    );
+                    return engine.gestures.listed_clips().len();
+                }
+            }
+        }
+    }
+
+    info!(
+        count = engine.gestures.listed_clips().len(),
+        "no external gesture library found; using built-in gestures"
+    );
+    engine.gestures.listed_clips().len()
 }

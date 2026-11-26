@@ -11,7 +11,7 @@ use doso_brainstem::brainstem_grpc::{BrainstemGrpcServer, LocalStatusGrpcServer,
 use doso_brainstem::hot_deploy::{
     build_hot_deploy_router, build_hot_deploy_router_with_config, HotDeployConfig,
 };
-use doso_brainstem::preload_packages;
+use doso_brainstem::{preload_gestures, preload_packages};
 use doso_hal::BenchNullHal;
 use doso_safety::SafetyConfig;
 use doso_sdk::internal::motion_board::{
@@ -785,4 +785,109 @@ async fn health_safety_fields_and_ed25519_signature_verification() {
     UnparsedPublicKey::new(&ED25519, &pub_key_bytes)
         .verify(canonical_payload.as_bytes(), &sig_bytes)
         .expect("Ed25519 signature must cover all extended /health safety fields");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bundled_35_gesture_library_exposed_over_both_grpc_ports_and_survives_profile_switch() {
+    let mut engine = BrainEngine::new(
+        Box::new(BenchNullHal::new(false)),
+        SafetyConfig {
+            allow_motor_enable: false,
+            ..SafetyConfig::default()
+        },
+    );
+    preload_packages(&mut engine, &packages_root()).unwrap();
+    let gestures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("data")
+        .join("gestures");
+    let loaded = preload_gestures(&mut engine, Some(&gestures_dir), None, None);
+    assert_eq!(loaded, 35);
+
+    let shared = Arc::new(SharedBrain {
+        engine: Mutex::new(engine),
+        boot_instant: Instant::now(),
+    });
+
+    let bs_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bs_addr = bs_listener.local_addr().unwrap();
+    let bs_svc = Arc::new(BrainstemGrpcServer {
+        shared: shared.clone(),
+    });
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(RobotControlServer::from_arc(bs_svc.clone()))
+            .add_service(RobotExternalControlServer::from_arc(bs_svc.clone()))
+            .add_service(RobotRecoveryServer::from_arc(bs_svc))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(bs_listener))
+            .await;
+    });
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_cfg = BaseGatewayConfig {
+        brainstem_endpoint: format!("http://127.0.0.1:{}", bs_addr.port()),
+        listen_addr: "127.0.0.1:0".into(),
+        robot_id: Some("THUNDER-GESTURE-E2E".into()),
+        robot_model: "thunder".into(),
+        firmware_version: "v0.0.3".into(),
+        shm_enabled: false,
+        ..BaseGatewayConfig::default()
+    };
+    let (_gw_tx, gw_rx) = tokio::sync::oneshot::channel::<()>();
+    let (gw_addr, _gw_handle) =
+        spawn_base_gateway_on_listener(BaseGatewayService::new(gw_cfg), gw_listener, gw_rx)
+            .await
+            .unwrap();
+
+    // 1. Verify internal/compat `:13145` gRPC returns all 35 gestures.
+    let mut raw_client = RobotControlClient::connect(format!("http://{bs_addr}"))
+        .await
+        .unwrap();
+    let compat_list = raw_client.list_gestures(()).await.unwrap().into_inner();
+    assert_eq!(compat_list.gestures.len(), 35);
+    assert_eq!(compat_list.gestures[0].name, "stand_idle");
+    assert_eq!(compat_list.gestures[0].duration_ms, 4020);
+
+    // 2. Verify public DOSO-SDK `:5052` Gateway returns identical 35 gestures.
+    let sdk_client = RobotClient::connect(format!("http://{gw_addr}"))
+        .await
+        .unwrap();
+    let sdk_list = sdk_client.motion().list_gestures().await.unwrap();
+    assert_eq!(sdk_list.gestures.len(), 35);
+    for expected in [
+        "stand_idle",
+        "play_bow",
+        "offer_paw",
+        "celebrate",
+        "lie_down",
+        "step_back",
+        "new_year_bow",
+        "dance",
+    ] {
+        assert!(
+            sdk_list.gestures.iter().any(|g| g.name == expected),
+            "missing gesture {expected} over SDK gateway"
+        );
+    }
+
+    // 3. Switch profile (`height` -> `flat`) and verify all 35 gestures stay intact!
+    sdk_client
+        .motion()
+        .switch_profile("height", None)
+        .await
+        .unwrap();
+    sdk_client
+        .motion()
+        .switch_profile("flat", None)
+        .await
+        .unwrap();
+    let after_switch = sdk_client.motion().list_gestures().await.unwrap();
+    assert_eq!(after_switch.gestures.len(), 35);
+    let dance = after_switch
+        .gestures
+        .iter()
+        .find(|g| g.name == "dance")
+        .unwrap();
+    assert_eq!(dance.duration_ms, 26740);
 }

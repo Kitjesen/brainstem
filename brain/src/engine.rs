@@ -13,7 +13,7 @@ use doso_policy::{
 use doso_safety::{SafetyConfig, SafetyGate};
 use serde::{Deserialize, Serialize};
 
-use crate::gestures::{GestureCatalog, GesturePlayer};
+use crate::gestures::{GestureCatalog, GestureClip, GesturePlayer, GesturePose};
 use crate::handover::{blend_walk_entry, BodyHeightController};
 use crate::recovery::{RecoveryRuntime, RecoverySnapshot};
 
@@ -258,8 +258,8 @@ impl BrainEngine {
         self.sync_height_spec();
         self.height.clear_handover();
         if let Some(pkg) = self.policies.active() {
-            self.gestures =
-                GestureCatalog::with_builtins(&pkg.graph.manifest().kinematics.standing_pose);
+            self.gestures
+                .reanchor_builtins(&pkg.graph.manifest().kinematics.standing_pose);
         }
         Ok(active)
     }
@@ -751,13 +751,22 @@ impl BrainEngine {
         if self.fsm != FsmState::Standing {
             bail!("PlayGesture requires Standing state");
         }
+        if GestureClip::is_library_stand_clip(name) {
+            bail!("Gesture '{name}' cannot replace official StandUp");
+        }
         let Some(clip) = self.gestures.get(name).cloned() else {
             bail!("Unknown gesture '{name}'");
         };
+        if clip.start_pose != GesturePose::Standing {
+            bail!(
+                "Gesture '{name}' requires {:?} start pose, not Standing",
+                clip.start_pose
+            );
+        }
         self.fsm = FsmState::Transitioning;
         self.transition_task = Some(TransitionTask::Gesture(GesturePlayer::start(
             clip,
-            self.last_commanded_pose,
+            self.last_commanded_pose.discard_wheels(),
         )));
         Ok(())
     }
@@ -1271,14 +1280,27 @@ impl BrainEngine {
                         }
                         TransitionTask::Gesture(player) => {
                             let (pose, done) = player.step();
-                            self.last_commanded_pose = pose;
-                            let cmd = MitCmd16::from_action_and_gains(&pose, &stand_kp, &stand_kd);
+                            let applied_pose = if done { pose.discard_wheels() } else { pose };
+                            self.last_commanded_pose = applied_pose;
+                            let cmd = MitCmd16::from_action_and_gains(
+                                &applied_pose,
+                                &stand_kp,
+                                &stand_kd,
+                            );
                             if self
                                 .dispatch_mit_checked(&proprio, now_us, true, None, &cmd)
                                 .is_ok()
                             {
                                 if done {
-                                    self.fsm = FsmState::Standing;
+                                    match player.end_pose() {
+                                        GesturePose::Standing => {
+                                            self.fsm = FsmState::Standing;
+                                        }
+                                        GesturePose::Sitting | GesturePose::Lying => {
+                                            self.fsm = FsmState::Grounded;
+                                            self.grounded_hold_pose = Some(applied_pose);
+                                        }
+                                    }
                                 } else {
                                     self.transition_task = Some(task);
                                 }
@@ -1287,7 +1309,7 @@ impl BrainEngine {
                                 now_us,
                                 &proprio,
                                 prev_action,
-                                pose,
+                                applied_pose,
                                 stand_kp,
                                 stand_kd,
                                 Vec::new(),
@@ -1585,6 +1607,154 @@ impl BrainEngine {
             (JointVec16(g.stand_kp), JointVec16(g.stand_kd))
         } else {
             (JointVec16::zero(), JointVec16::zero())
+        }
+    }
+}
+
+#[cfg(test)]
+mod gesture_tests {
+    use std::path::PathBuf;
+
+    use doso_core::{FsmState, JointVec16, NUM_JOINTS, WHEEL_START_INDEX};
+    use doso_hal::BenchNullHal;
+    use doso_safety::SafetyConfig;
+
+    use super::BrainEngine;
+    use crate::gestures::{GestureClip, GestureKeyframe, GesturePose};
+
+    const STANDING: [f64; NUM_JOINTS] = [
+        -0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0,
+        0.0, 0.0,
+    ];
+
+    fn bundled_gestures_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("data")
+            .join("gestures")
+    }
+
+    fn standing_engine_with_35_gestures() -> BrainEngine {
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine
+            .gestures
+            .load_from_dir(&bundled_gestures_dir())
+            .expect("bundled 35 gestures must load");
+        engine.enable_motors().unwrap();
+        // Drive one policy tick to populate proprio, then enter Standing directly for unit test.
+        engine.tick_200hz(10_000);
+        engine.fsm = FsmState::Standing;
+        engine.last_commanded_pose = JointVec16(STANDING);
+        engine
+    }
+
+    fn drive_to_completion(engine: &mut BrainEngine, start_us: u64, max_50hz_ticks: usize) -> u64 {
+        let mut now_us = start_us;
+        for _ in 0..(max_50hz_ticks * 4) {
+            now_us += 5_000;
+            engine.tick_200hz(now_us);
+            if engine.fsm != FsmState::Transitioning {
+                break;
+            }
+        }
+        now_us
+    }
+
+    #[test]
+    fn play_bow_completes_back_to_standing_with_zero_wheels() {
+        let mut engine = standing_engine_with_35_gestures();
+        engine.play_gesture("play_bow").unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+
+        drive_to_completion(&mut engine, 20_000, 300);
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert!(engine.last_commanded_pose.0[WHEEL_START_INDEX..]
+            .iter()
+            .all(|v| v.abs() < 1e-12));
+    }
+
+    #[test]
+    fn lie_down_and_sit_finish_in_grounded_with_zeroed_wheel_hold() {
+        for clip_name in ["sit", "lie_down"] {
+            let mut engine = standing_engine_with_35_gestures();
+            engine.play_gesture(clip_name).unwrap();
+            assert_eq!(engine.fsm, FsmState::Transitioning);
+
+            drive_to_completion(&mut engine, 20_000, 300);
+            assert_eq!(
+                engine.fsm,
+                FsmState::Grounded,
+                "{clip_name} must settle in Grounded"
+            );
+            let hold = engine
+                .grounded_hold_pose
+                .expect("grounded_hold_pose must be latched");
+            assert!(
+                hold.0[WHEEL_START_INDEX..].iter().all(|v| v.abs() < 1e-12),
+                "{clip_name} grounded hold must brake all wheels to 0"
+            );
+        }
+    }
+
+    #[test]
+    fn step_back_keeps_wheel_targets_during_playback_and_brakes_on_completion() {
+        let mut engine = standing_engine_with_35_gestures();
+        engine.play_gesture("step_back").unwrap();
+
+        let mut saw_nonzero_wheel = false;
+        let mut now_us = 20_000u64;
+        for _ in 0..1200 {
+            now_us += 5_000;
+            engine.tick_200hz(now_us);
+            if engine.fsm == FsmState::Transitioning
+                && engine.last_commanded_pose.0[WHEEL_START_INDEX..]
+                    .iter()
+                    .any(|v| v.abs() > 0.5)
+            {
+                saw_nonzero_wheel = true;
+            }
+            if engine.fsm != FsmState::Transitioning {
+                break;
+            }
+        }
+        assert!(saw_nonzero_wheel, "step_back must drive wheel targets");
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert!(
+            engine.last_commanded_pose.0[WHEEL_START_INDEX..]
+                .iter()
+                .all(|v| v.abs() < 1e-12),
+            "step_back completion must zero wheels so Standing never keeps rolling"
+        );
+    }
+
+    #[test]
+    fn refuses_stand_up_utility_clips_even_if_registered() {
+        let mut engine = standing_engine_with_35_gestures();
+        for forbidden in ["stand_up", "wake_stand"] {
+            engine
+                .gestures
+                .upsert(GestureClip {
+                    name: forbidden.into(),
+                    description: "forbidden".into(),
+                    keeps_wheels: false,
+                    start_pose: GesturePose::Standing,
+                    end_pose: GesturePose::Standing,
+                    duration_ms: None,
+                    keyframes: vec![GestureKeyframe {
+                        target_pose: STANDING,
+                        counts: 5,
+                    }],
+                })
+                .unwrap();
+            let err = engine.play_gesture(forbidden).unwrap_err();
+            assert!(err.to_string().contains("StandUp"));
         }
     }
 }
