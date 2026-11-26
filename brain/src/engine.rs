@@ -586,10 +586,16 @@ impl BrainEngine {
     }
 
     pub fn sit_down(&mut self) -> Result<()> {
-        let is_stand_up = self.fsm == FsmState::Transitioning
-            && matches!(self.transition_task, Some(TransitionTask::StandUp { .. }));
-        if self.fsm != FsmState::Standing && self.fsm != FsmState::Walking && !is_stand_up {
-            bail!("SitDown requires Standing, Walking, or active StandUp transition");
+        let is_interruptible_transition = self.fsm == FsmState::Transitioning
+            && matches!(
+                self.transition_task,
+                Some(TransitionTask::StandUp { .. } | TransitionTask::Gesture(_))
+            );
+        if self.fsm != FsmState::Standing
+            && self.fsm != FsmState::Walking
+            && !is_interruptible_transition
+        {
+            bail!("SitDown requires Standing, Walking, or active StandUp/Gesture transition");
         }
         let kinematics = {
             let Some(pkg) = self.policies.active() else {
@@ -921,7 +927,10 @@ impl BrainEngine {
                 && (self.fsm == FsmState::Standing
                     || self.fsm == FsmState::Walking
                     || (self.fsm == FsmState::Transitioning
-                        && matches!(self.transition_task, Some(TransitionTask::StandUp { .. }))))
+                        && matches!(
+                            self.transition_task,
+                            Some(TransitionTask::StandUp { .. } | TransitionTask::Gesture(_))
+                        )))
             {
                 let _ = self.sit_down();
             } else if (self.fsm == FsmState::Standing || self.fsm == FsmState::Walking)
@@ -1828,5 +1837,23 @@ mod gesture_tests {
             engine.height.is_handover_active(),
             "height profile must smooth-handover after gesture finishes"
         );
+    }
+
+    #[test]
+    fn sit_down_interrupts_running_gesture() {
+        let mut engine = standing_engine("flat_w5");
+        engine.play_gesture("dance").unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+
+        // Advance a few ticks mid-dance, then interrupt with SitDown.
+        for i in 1..=20u64 {
+            engine.tick_200hz(20_000 + i * 5_000);
+        }
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        engine.sit_down().unwrap();
+
+        drive_to_completion(&mut engine, 200_000, 300);
+        assert_eq!(engine.fsm, FsmState::Grounded);
+        assert!(engine.grounded_hold_pose.is_some());
     }
 }

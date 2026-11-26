@@ -889,5 +889,5 @@ async fn grpc_lists_35_gestures_after_profile_switch() {
         .iter()
         .find(|g| g.name == "dance")
         .unwrap();
-    assert_eq!(dance.duration_ms, 26740);
+    assert_eq!(dance.duration_ms, 27720);
 }

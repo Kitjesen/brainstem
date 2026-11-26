@@ -12,8 +12,14 @@ pub const WHEEL_EPSILON: f64 = 0.01;
 /// Nominal 50Hz control tick period (seconds) used to convert cumulative wheel angles into wheel `dq`.
 pub const GESTURE_DT_S: f64 = 0.02;
 
-/// Conservative wheel velocity clamp (rad/s) for keyframe angle differentiation (well below RS02 44 rad/s).
-pub const MAX_GESTURE_WHEEL_VEL_RAD_S: f64 = 12.0;
+/// Conservative runtime wheel velocity clamp (rad/s) for keyframe differentiation (~0.285 m/s rim).
+pub const MAX_GESTURE_WHEEL_VEL_RAD_S: f64 = 3.0;
+
+/// Leg speed (rad/s) used when smoothly gliding an offset starting pose into `kf[0]`.
+pub const ENTRY_BLEND_LEG_VEL_RAD_S: f64 = 0.8;
+
+/// Maximum starting leg-angle deviation (rad) allowed before automatic smooth entry blending kicks in.
+pub const ENTRY_SNAP_TOL_RAD: f64 = 0.02;
 
 /// Stand-up library clips that must never replace official `StandUp` / `RobotRecovery`.
 pub const LIBRARY_STAND_CLIP_NAMES: [&str; 2] = ["wake_stand", "stand_up"];
@@ -283,19 +289,19 @@ fn build_builtin_clips(standing: &[f64; NUM_JOINTS]) -> Vec<GestureClip> {
             keyframes: vec![
                 GestureKeyframe {
                     target_pose: wiggle_l,
-                    counts: 15,
+                    counts: 20,
                 },
                 GestureKeyframe {
                     target_pose: wiggle_r,
-                    counts: 20,
+                    counts: 25,
                 },
                 GestureKeyframe {
                     target_pose: wiggle_l,
-                    counts: 20,
+                    counts: 25,
                 },
                 GestureKeyframe {
                     target_pose: stand,
-                    counts: 15,
+                    counts: 20,
                 },
             ],
         },
@@ -331,15 +337,15 @@ fn build_builtin_clips(standing: &[f64; NUM_JOINTS]) -> Vec<GestureClip> {
             keyframes: vec![
                 GestureKeyframe {
                     target_pose: dance_crouch,
-                    counts: 12,
+                    counts: 30,
                 },
                 GestureKeyframe {
                     target_pose: wiggle_l,
-                    counts: 15,
+                    counts: 30,
                 },
                 GestureKeyframe {
                     target_pose: wiggle_r,
-                    counts: 15,
+                    counts: 25,
                 },
                 GestureKeyframe {
                     target_pose: stand,
@@ -609,10 +615,26 @@ pub struct GesturePlayer {
     tick_in_kf: usize,
     segment_start: JointVec16,
     prev_wheel_angles: [f64; 4],
+    entry_blending: bool,
 }
 
 impl GesturePlayer {
-    pub fn start(clip: GestureClip, entry_pose: JointVec16) -> Self {
+    pub fn start(mut clip: GestureClip, entry_pose: JointVec16) -> Self {
+        let mut entry_blending = false;
+        if let Some(first) = clip.keyframes.first_mut() {
+            if first.counts == 0 {
+                let max_leg_diff = (0..WHEEL_START_INDEX)
+                    .map(|i| (first.target_pose[i] - entry_pose.0[i]).abs())
+                    .fold(0.0f64, f64::max);
+                if max_leg_diff > ENTRY_SNAP_TOL_RAD {
+                    let blend_ticks = ((max_leg_diff / (ENTRY_BLEND_LEG_VEL_RAD_S * GESTURE_DT_S))
+                        .ceil() as usize)
+                        .clamp(1, 50);
+                    first.counts = blend_ticks;
+                    entry_blending = true;
+                }
+            }
+        }
         let first_tick = if clip.keyframes.first().is_some_and(|k| k.counts > 0) {
             1
         } else {
@@ -625,6 +647,7 @@ impl GesturePlayer {
             tick_in_kf: first_tick,
             segment_start: entry_pose,
             prev_wheel_angles,
+            entry_blending,
         }
     }
 
@@ -656,8 +679,8 @@ impl GesturePlayer {
         let mut out = JointVec16::lerp(&self.segment_start, &target, t);
         if !self.clip.keeps_wheels {
             out = out.discard_wheels();
-        } else if kf.counts == 0 {
-            // Snap frame establishes the baseline wheel angle without an impulse velocity spike.
+        } else if kf.counts == 0 || (self.entry_blending && self.kf_idx == 0) {
+            // Snap / entry-alignment frame establishes baseline wheel angles without wheel spin.
             for w in 0..4 {
                 self.prev_wheel_angles[w] = target.0[WHEEL_START_INDEX + w];
                 out.0[WHEEL_START_INDEX + w] = 0.0;
@@ -675,6 +698,7 @@ impl GesturePlayer {
         if self.tick_in_kf >= kf.counts {
             self.segment_start = target;
             self.kf_idx += 1;
+            self.entry_blending = false;
             self.tick_in_kf = if self
                 .clip
                 .keyframes
@@ -730,9 +754,9 @@ mod tests {
         assert_eq!(play_bow.description, "玩耍鞠躬");
         assert_eq!(play_bow.duration_ms(), 3220);
 
-        assert_eq!(catalog.get("wiggle").unwrap().duration_ms(), 4620);
+        assert_eq!(catalog.get("wiggle").unwrap().duration_ms(), 5740);
         assert_eq!(catalog.get("stretch").unwrap().duration_ms(), 4820);
-        assert_eq!(catalog.get("dance").unwrap().duration_ms(), 26740);
+        assert_eq!(catalog.get("dance").unwrap().duration_ms(), 27720);
 
         assert!(catalog.get("bow").is_some());
         assert!(catalog.get("nod").is_some());
@@ -789,7 +813,7 @@ mod tests {
         catalog.reanchor_builtins(&shifted);
 
         assert_eq!(catalog.listed_clips().len(), 35);
-        assert_eq!(catalog.get("dance").unwrap().duration_ms(), 26740);
+        assert_eq!(catalog.get("dance").unwrap().duration_ms(), 27720);
         let bow = catalog.get("bow").unwrap();
         assert!((bow.keyframes.last().unwrap().target_pose[1] - (-0.85)).abs() < 1e-9);
     }
@@ -896,5 +920,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn all_gestures_within_speed_and_angle_caps() {
+        let builtins = GestureCatalog::with_builtins(&STANDING);
+        let mut external = GestureCatalog::with_builtins(&STANDING);
+        external.load_from_dir(&bundled_gestures_dir()).unwrap();
+
+        for clip in builtins
+            .listed_clips()
+            .into_iter()
+            .chain(external.listed_clips())
+        {
+            let mut prev = STANDING;
+            for (idx, kf) in clip.keyframes.iter().enumerate() {
+                for &q in &kf.target_pose[..WHEEL_START_INDEX] {
+                    assert!(
+                        q.abs() <= 2.76,
+                        "{} kf[{idx}] leg angle {q:.3} exceeds 2.75 rad safety margin",
+                        clip.name
+                    );
+                }
+                if idx > 0 || kf.counts > 0 {
+                    let dt = kf.counts.max(1) as f64 * GESTURE_DT_S;
+                    let max_leg_v = (0..WHEEL_START_INDEX)
+                        .map(|j| (kf.target_pose[j] - prev[j]).abs() / dt)
+                        .fold(0.0f64, f64::max);
+                    let max_whl_v = (WHEEL_START_INDEX..NUM_JOINTS)
+                        .map(|j| (kf.target_pose[j] - prev[j]).abs() / dt)
+                        .fold(0.0f64, f64::max);
+                    assert!(
+                        max_leg_v <= 1.05,
+                        "{} kf[{idx}] leg speed {max_leg_v:.2} rad/s exceeds 1.0 rad/s cap",
+                        clip.name
+                    );
+                    assert!(
+                        max_whl_v <= 0.85,
+                        "{} kf[{idx}] wheel speed {max_whl_v:.2} rad/s exceeds 0.8 rad/s cap",
+                        clip.name
+                    );
+                }
+                prev = kf.target_pose;
+            }
+        }
+    }
+
+    #[test]
+    fn player_blends_offset_entry_pose() {
+        let mut catalog = GestureCatalog::with_builtins(&STANDING);
+        catalog.load_from_dir(&bundled_gestures_dir()).unwrap();
+
+        let height_stand = [
+            -0.10, -0.80, 1.80, 0.10, 0.80, -1.80, 0.10, 0.80, -1.80, -0.10, -0.80, 1.80, 0.0, 0.0,
+            0.0, 0.0,
+        ];
+        let clip = catalog.get("play_bow").unwrap().clone();
+        let mut player = GesturePlayer::start(clip, JointVec16(height_stand));
+        let (first_out, done) = player.step();
+        assert!(!done);
+        let first_step = (0..WHEEL_START_INDEX)
+            .map(|j| (first_out.0[j] - height_stand[j]).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            first_step <= 0.02,
+            "entry blend must prevent startup snap; first tick moved {first_step:.3} rad"
+        );
     }
 }
