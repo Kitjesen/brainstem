@@ -732,6 +732,135 @@ mod linux_reader {
         js_mapper: JoystickPadMapper,
     }
 
+    const PROBE_SWITCH_TIMEOUT: Duration = Duration::from_millis(450);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SerialMode {
+        Subs115200_8N1,
+        Sbus100000_8E2,
+    }
+
+    impl SerialMode {
+        fn toggle(self) -> Self {
+            match self {
+                Self::Subs115200_8N1 => Self::Sbus100000_8E2,
+                Self::Sbus100000_8E2 => Self::Subs115200_8N1,
+            }
+        }
+
+        fn label(self) -> &'static str {
+            match self {
+                Self::Subs115200_8N1 => "SUBS 115200 8N1",
+                Self::Sbus100000_8E2 => "SBUS 100000 8E2",
+            }
+        }
+    }
+
+    struct SerialProtocolProbe {
+        mode: SerialMode,
+        locked: bool,
+        first_unmatched_rx: Option<Instant>,
+        subs_decoder: SubsStreamDecoder,
+        sbus_buf: Vec<u8>,
+    }
+
+    impl SerialProtocolProbe {
+        fn new(initial_mode: SerialMode) -> Self {
+            Self {
+                mode: initial_mode,
+                locked: false,
+                first_unmatched_rx: None,
+                subs_decoder: SubsStreamDecoder::default(),
+                sbus_buf: Vec::with_capacity(128),
+            }
+        }
+
+        fn reset_for_mode(&mut self, mode: SerialMode) {
+            self.mode = mode;
+            self.locked = false;
+            self.first_unmatched_rx = None;
+            self.subs_decoder = SubsStreamDecoder::default();
+            self.sbus_buf.clear();
+        }
+
+        fn decode_sbus_from_buf(&mut self, mut on_frame: impl FnMut(&[u16; 16], u8)) -> bool {
+            let mut decoded = false;
+            while self.sbus_buf.len() >= STANDARD_SBUS_FRAME_SIZE {
+                if self.sbus_buf[0] != SUBS_SYNC {
+                    self.sbus_buf.remove(0);
+                    continue;
+                }
+                let mut raw25 = [0u8; STANDARD_SBUS_FRAME_SIZE];
+                raw25.copy_from_slice(&self.sbus_buf[..STANDARD_SBUS_FRAME_SIZE]);
+                if let Some((channels, flags)) = decode_standard_sbus_frame(&raw25) {
+                    self.sbus_buf.drain(..STANDARD_SBUS_FRAME_SIZE);
+                    on_frame(&channels, flags);
+                    decoded = true;
+                } else {
+                    self.sbus_buf.remove(0);
+                }
+            }
+            if self.sbus_buf.len() > 256 {
+                self.sbus_buf.clear();
+            }
+            decoded
+        }
+
+        fn feed(
+            &mut self,
+            chunk: &[u8],
+            now: Instant,
+            mut on_frame: impl FnMut(&[u16; 16], u8),
+        ) -> Option<SerialMode> {
+            let mut decoded_any = false;
+            match self.mode {
+                SerialMode::Subs115200_8N1 => {
+                    self.subs_decoder.push_and_decode(chunk, |channels, flags| {
+                        decoded_any = true;
+                        on_frame(&channels, flags);
+                    });
+                    if !decoded_any {
+                        self.sbus_buf.extend_from_slice(chunk);
+                        decoded_any = self.decode_sbus_from_buf(&mut on_frame);
+                    } else {
+                        self.sbus_buf.clear();
+                    }
+                }
+                SerialMode::Sbus100000_8E2 => {
+                    self.sbus_buf.extend_from_slice(chunk);
+                    decoded_any = self.decode_sbus_from_buf(&mut on_frame);
+                }
+            }
+
+            if decoded_any {
+                self.first_unmatched_rx = None;
+                if !self.locked {
+                    self.locked = true;
+                    tracing::info!(
+                        protocol = self.mode.label(),
+                        "Yunzhuo serial protocol locked"
+                    );
+                }
+                return None;
+            }
+
+            if !chunk.is_empty() {
+                let start = *self.first_unmatched_rx.get_or_insert(now);
+                if now.saturating_duration_since(start) >= PROBE_SWITCH_TIMEOUT {
+                    let next_mode = self.mode.toggle();
+                    tracing::info!(
+                        from = self.mode.label(),
+                        to = next_mode.label(),
+                        "No valid remote frames within 450ms; switching serial protocol"
+                    );
+                    self.reset_for_mode(next_mode);
+                    return Some(next_mode);
+                }
+            }
+            None
+        }
+    }
+
     /// Combined Linux background reader for YunZhuo SBUS/SUBS serial (`DOSO_REMOTE_PORT`, e.g. `/dev/yunzhuo`)
     /// and Linux `/dev/input/js*` joystick with automatic `/dev/input/js0` hotplug discovery.
     pub struct LinuxRemoteInputReader {
@@ -809,7 +938,54 @@ mod linux_reader {
             guard.js_mapper.sample(now_us)
         }
 
-        fn open_yunzhuo_serial(port_path: &str) -> i32 {
+        fn configure_yunzhuo_serial(fd: i32, mode: SerialMode) -> bool {
+            unsafe {
+                let mut tty: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(fd, &mut tty) != 0 {
+                    return false;
+                }
+                libc::cfmakeraw(&mut tty);
+                tty.c_cflag |= libc::CLOCAL | libc::CREAD | libc::CS8;
+                tty.c_cflag &= !(libc::PARODD | libc::CRTSCTS);
+                match mode {
+                    SerialMode::Subs115200_8N1 => {
+                        if libc::cfsetispeed(&mut tty, libc::B115200) != 0
+                            || libc::cfsetospeed(&mut tty, libc::B115200) != 0
+                        {
+                            return false;
+                        }
+                        tty.c_cflag &= !(libc::CSTOPB | libc::PARENB);
+                    }
+                    SerialMode::Sbus100000_8E2 => {
+                        tty.c_cflag |= libc::PARENB | libc::CSTOPB;
+                    }
+                }
+                // With O_NONBLOCK, VMIN=1 ensures an empty TTY buffer returns EAGAIN instead of 0
+                // (VMIN=0 causes Linux n_tty read() to return 0 on empty buffer, mimicking EOF).
+                tty.c_cc[libc::VMIN] = 1;
+                tty.c_cc[libc::VTIME] = 0;
+                if libc::tcsetattr(fd, libc::TCSANOW, &tty) != 0 {
+                    return false;
+                }
+                if mode == SerialMode::Sbus100000_8E2 {
+                    let mut tty2: libc::termios2 = std::mem::zeroed();
+                    if libc::ioctl(fd, libc::TCGETS2 as _, &mut tty2) != 0 {
+                        return false;
+                    }
+                    tty2.c_cflag &= !libc::CBAUD;
+                    tty2.c_cflag |= libc::BOTHER;
+                    tty2.c_ispeed = 100_000;
+                    tty2.c_ospeed = 100_000;
+                    if libc::ioctl(fd, libc::TCSETS2 as _, &tty2) != 0 {
+                        return false;
+                    }
+                }
+                libc::tcflush(fd, libc::TCIFLUSH);
+                true
+            }
+        }
+
+        fn open_yunzhuo_serial(port_path: &str, mode: SerialMode) -> i32 {
             let Ok(c_path) = CString::new(port_path) else {
                 return -1;
             };
@@ -821,26 +997,7 @@ mod linux_reader {
                 if fd < 0 {
                     return -1;
                 }
-                let mut tty: libc::termios = std::mem::zeroed();
-                if libc::tcgetattr(fd, &mut tty) != 0 {
-                    libc::close(fd);
-                    return -1;
-                }
-                libc::cfmakeraw(&mut tty);
-                if libc::cfsetispeed(&mut tty, libc::B115200) != 0
-                    || libc::cfsetospeed(&mut tty, libc::B115200) != 0
-                {
-                    libc::close(fd);
-                    return -1;
-                }
-                tty.c_cflag |= libc::CLOCAL | libc::CREAD | libc::CS8;
-                tty.c_cflag &= !(libc::CSTOPB | libc::PARENB | libc::CRTSCTS);
-                // With O_NONBLOCK, VMIN=1 ensures an empty TTY buffer returns EAGAIN instead of 0
-                // (VMIN=0 causes Linux n_tty read() to return 0 on empty buffer, mimicking EOF).
-                tty.c_cc[libc::VMIN] = 1;
-                tty.c_cc[libc::VTIME] = 0;
-                libc::tcflush(fd, libc::TCIFLUSH);
-                if libc::tcsetattr(fd, libc::TCSANOW, &tty) != 0 {
+                if !Self::configure_yunzhuo_serial(fd, mode) {
                     libc::close(fd);
                     return -1;
                 }
@@ -898,8 +1055,8 @@ mod linux_reader {
         ) {
             let mut serial_fd: i32 = -1;
             let mut js_fd: i32 = -1;
-            let mut subs_decoder = SubsStreamDecoder::default();
-            let mut sbus_fallback_buf: Vec<u8> = Vec::with_capacity(128);
+            let mut preferred_mode = SerialMode::Subs115200_8N1;
+            let mut probe = SerialProtocolProbe::new(preferred_mode);
             let mut last_hotplug_scan = Instant::now() - Duration::from_secs(1);
 
             let mut serial_buf = [0u8; 512];
@@ -911,9 +1068,8 @@ mod linux_reader {
                     if serial_fd < 0 {
                         if let Some(ref port) = serial_port {
                             if Path::new(port).exists() {
-                                serial_fd = Self::open_yunzhuo_serial(port);
-                                subs_decoder = SubsStreamDecoder::default();
-                                sbus_fallback_buf.clear();
+                                serial_fd = Self::open_yunzhuo_serial(port, preferred_mode);
+                                probe.reset_for_mode(preferred_mode);
                             }
                         }
                     }
@@ -963,40 +1119,19 @@ mod linux_reader {
                             if n > 0 {
                                 let chunk = &serial_buf[..n as usize];
                                 let now_inst = Instant::now();
-                                let mut decoded_any = false;
-                                subs_decoder.push_and_decode(chunk, |channels, flags| {
-                                    decoded_any = true;
-                                    Self::apply_yunzhuo_channels(
-                                        &shared, now_inst, &channels, flags,
-                                    );
+                                let next_mode = probe.feed(chunk, now_inst, |channels, flags| {
+                                    Self::apply_yunzhuo_channels(&shared, now_inst, channels, flags);
                                 });
-                                if !decoded_any {
-                                    sbus_fallback_buf.extend_from_slice(chunk);
-                                    while sbus_fallback_buf.len() >= STANDARD_SBUS_FRAME_SIZE {
-                                        if sbus_fallback_buf[0] != SUBS_SYNC {
-                                            sbus_fallback_buf.remove(0);
-                                            continue;
-                                        }
-                                        let mut raw25 = [0u8; STANDARD_SBUS_FRAME_SIZE];
-                                        raw25.copy_from_slice(
-                                            &sbus_fallback_buf[..STANDARD_SBUS_FRAME_SIZE],
-                                        );
-                                        if let Some((channels, flags)) =
-                                            decode_standard_sbus_frame(&raw25)
-                                        {
-                                            sbus_fallback_buf.drain(..STANDARD_SBUS_FRAME_SIZE);
-                                            Self::apply_yunzhuo_channels(
-                                                &shared, now_inst, &channels, flags,
-                                            );
-                                        } else {
-                                            sbus_fallback_buf.remove(0);
-                                        }
+                                if probe.locked {
+                                    preferred_mode = probe.mode;
+                                }
+                                if let Some(target_mode) = next_mode {
+                                    preferred_mode = target_mode;
+                                    if !Self::configure_yunzhuo_serial(serial_fd, target_mode) {
+                                        unsafe { libc::close(serial_fd) };
+                                        serial_fd = -1;
+                                        break;
                                     }
-                                    if sbus_fallback_buf.len() > 256 {
-                                        sbus_fallback_buf.clear();
-                                    }
-                                } else {
-                                    sbus_fallback_buf.clear();
                                 }
                             } else if n == 0 {
                                 unsafe { libc::close(serial_fd) };
@@ -1139,7 +1274,10 @@ mod linux_reader {
                     .to_string_lossy()
                     .into_owned();
 
-                let fd = LinuxRemoteInputReader::open_yunzhuo_serial(&slave_path);
+                let fd = LinuxRemoteInputReader::open_yunzhuo_serial(
+                    &slave_path,
+                    SerialMode::Subs115200_8N1,
+                );
                 assert!(fd >= 0, "open_yunzhuo_serial failed on PTY {slave_path}");
 
                 let mut tty: libc::termios = std::mem::zeroed();
@@ -1159,6 +1297,115 @@ mod linux_reader {
                 libc::close(fd);
                 libc::close(master);
             }
+        }
+
+        #[test]
+        fn yunzhuo_serial_100k_8e2_configures_pty_termios2() {
+            unsafe {
+                let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+                assert!(master >= 0, "posix_openpt failed");
+                assert_eq!(libc::grantpt(master), 0, "grantpt failed");
+                assert_eq!(libc::unlockpt(master), 0, "unlockpt failed");
+                let mut name_buf = [0 as libc::c_char; 128];
+                assert_eq!(
+                    libc::ptsname_r(master, name_buf.as_mut_ptr(), name_buf.len()),
+                    0,
+                    "ptsname_r failed"
+                );
+                let slave_path = CStr::from_ptr(name_buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+
+                let fd = LinuxRemoteInputReader::open_yunzhuo_serial(
+                    &slave_path,
+                    SerialMode::Sbus100000_8E2,
+                );
+                assert!(fd >= 0, "open_yunzhuo_serial(100k 8E2) failed on PTY {slave_path}");
+
+                let mut tty2: libc::termios2 = std::mem::zeroed();
+                assert_eq!(libc::ioctl(fd, libc::TCGETS2 as _, &mut tty2), 0);
+                // Note: Linux PTY driver clears PARENB/CSTOPB in pty_set_termios(),
+                // so on a PTY we verify BOTHER 100000 baud, CS8, and VMIN/VTIME.
+                assert_eq!(tty2.c_cflag & libc::CSIZE, libc::CS8, "expected CS8");
+                assert_eq!(tty2.c_ispeed, 100_000, "expected c_ispeed=100000");
+                assert_eq!(tty2.c_ospeed, 100_000, "expected c_ospeed=100000");
+                assert_eq!(tty2.c_cc[libc::VMIN], 1);
+                assert_eq!(tty2.c_cc[libc::VTIME], 0);
+
+                libc::close(fd);
+                libc::close(master);
+            }
+        }
+
+        fn build_test_sbus25_frame(channels: &[u16; 16], flags: u8) -> [u8; STANDARD_SBUS_FRAME_SIZE] {
+            let mut frame = [0u8; STANDARD_SBUS_FRAME_SIZE];
+            frame[0] = SUBS_SYNC;
+            for (ch_idx, &val) in channels.iter().enumerate() {
+                let v = (val & 0x07FF) as u32;
+                let bit_offset = ch_idx * 11;
+                let byte_offset = 1 + (bit_offset >> 3);
+                let shift = bit_offset & 7;
+                let mut packed = v << shift;
+                frame[byte_offset] |= (packed & 0xFF) as u8;
+                packed >>= 8;
+                frame[byte_offset + 1] |= (packed & 0xFF) as u8;
+                if byte_offset + 2 < 23 {
+                    packed >>= 8;
+                    frame[byte_offset + 2] |= (packed & 0xFF) as u8;
+                }
+            }
+            frame[23] = flags;
+            frame[24] = 0x00;
+            frame
+        }
+
+        #[test]
+        fn serial_protocol_probe_switches_between_subs_and_sbus_on_unmatched_rx() {
+            let mut probe = SerialProtocolProbe::new(SerialMode::Subs115200_8N1);
+            let t0 = Instant::now();
+            let garbage = [0x1Fu8, 0xD2, 0xA3, 0x1E, 0x00];
+            let mut frames = Vec::new();
+
+            // First unmatched chunk starts the timer but does not switch yet.
+            assert_eq!(
+                probe.feed(&garbage, t0, |ch, fl| frames.push((*ch, fl))),
+                None
+            );
+            assert_eq!(probe.mode, SerialMode::Subs115200_8N1);
+
+            // After 450ms of unmatched bytes, probe switches to 100000 8E2 and clears stale buffers.
+            let t1 = t0 + PROBE_SWITCH_TIMEOUT;
+            assert_eq!(
+                probe.feed(&garbage, t1, |ch, fl| frames.push((*ch, fl))),
+                Some(SerialMode::Sbus100000_8E2)
+            );
+            assert_eq!(probe.mode, SerialMode::Sbus100000_8E2);
+            assert!(!probe.locked);
+
+            // Valid 25-byte SBUS frame decodes and locks 100k 8E2.
+            let expected = [1024u16; 16];
+            let sbus_frame = build_test_sbus25_frame(&expected, 0x00);
+            assert_eq!(
+                probe.feed(&sbus_frame, t1 + Duration::from_millis(20), |ch, fl| {
+                    frames.push((*ch, fl))
+                }),
+                None
+            );
+            assert!(probe.locked);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].0, expected);
+
+            // If receiver switches back to 115200 SUBS, unmatched bytes for >=450ms toggle back.
+            let t2 = t1 + Duration::from_millis(40);
+            assert_eq!(
+                probe.feed(&garbage, t2, |ch, fl| frames.push((*ch, fl))),
+                None
+            );
+            assert_eq!(
+                probe.feed(&garbage, t2 + PROBE_SWITCH_TIMEOUT, |ch, fl| frames.push((*ch, fl))),
+                Some(SerialMode::Subs115200_8N1)
+            );
+            assert_eq!(probe.mode, SerialMode::Subs115200_8N1);
         }
     }
 }
