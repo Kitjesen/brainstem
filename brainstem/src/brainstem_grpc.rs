@@ -60,7 +60,10 @@ fn control_status_from_guard(
         lease_remaining_ms: st.lease_remaining_ms,
         last_accepted_sequence: st.last_accepted_sequence,
         last_decision,
-        ready_for_walk: st.fsm_state == FsmState::Standing || st.fsm_state == FsmState::Walking,
+        ready_for_walk: st.fsm_state == FsmState::Standing
+            || st.fsm_state == FsmState::Walking
+            || (st.fsm_state == FsmState::Transitioning
+                && st.transition == BodyTransitionKind::Gesture),
         owner_id: st.source_owner_id,
         accepted_count: st.accepted_count,
         rejected_count: st.rejected_count,

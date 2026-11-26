@@ -504,9 +504,11 @@ impl BrainEngine {
     }
 
     pub fn stand_up(&mut self) -> Result<()> {
-        if self.fsm != FsmState::Grounded && self.fsm != FsmState::Walking {
+        let is_gesture = self.fsm == FsmState::Transitioning
+            && matches!(self.transition_task, Some(TransitionTask::Gesture(_)));
+        if self.fsm != FsmState::Grounded && self.fsm != FsmState::Walking && !is_gesture {
             bail!(
-                "StandUp requires Grounded or Walking state (current={:?})",
+                "StandUp requires Grounded, Walking, or active Gesture state (current={:?})",
                 self.fsm
             );
         }
@@ -593,6 +595,18 @@ impl BrainEngine {
     }
 
     pub fn sit_down(&mut self) -> Result<()> {
+        if self.fsm == FsmState::Transitioning
+            && matches!(
+                self.transition_task,
+                Some(TransitionTask::StandUp {
+                    pending_sit_down: true,
+                    ..
+                })
+            )
+        {
+            // Already recovering to upright standing before sitting down; ignore duplicate L2.
+            return Ok(());
+        }
         let is_gesture = self.fsm == FsmState::Transitioning
             && matches!(self.transition_task, Some(TransitionTask::Gesture(_)));
         let is_stand_up = self.fsm == FsmState::Transitioning
@@ -951,7 +965,11 @@ impl BrainEngine {
             }
             if damp_requested {
                 self.enter_damp();
-            } else if rising_l1 && (self.fsm == FsmState::Grounded || self.fsm == FsmState::Walking)
+            } else if rising_l1
+                && (self.fsm == FsmState::Grounded
+                    || self.fsm == FsmState::Walking
+                    || (self.fsm == FsmState::Transitioning
+                        && matches!(self.transition_task, Some(TransitionTask::Gesture(_)))))
             {
                 let _ = self.stand_up();
             } else if rising_l2
@@ -1907,10 +1925,41 @@ mod gesture_tests {
                 ..
             })
         ));
+        // Duplicate L2 during recovery must NOT abort standing recovery.
+        engine.sit_down().unwrap();
+        assert!(matches!(
+            engine.transition_task,
+            Some(super::TransitionTask::StandUp {
+                pending_sit_down: true,
+                ..
+            })
+        ));
 
         drive_to_completion(&mut engine, 200_000, 450);
         assert_eq!(engine.fsm, FsmState::Grounded);
         assert!(engine.grounded_hold_pose.is_some());
+    }
+
+    #[test]
+    fn stand_up_interrupts_running_gesture() {
+        let mut engine = standing_engine("flat_w5");
+        engine.play_gesture("sit_greet").unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+
+        for i in 1..=20u64 {
+            engine.tick_200hz(20_000 + i * 5_000);
+        }
+        engine.stand_up().unwrap();
+        assert!(matches!(
+            engine.transition_task,
+            Some(super::TransitionTask::StandUp {
+                pending_sit_down: false,
+                ..
+            })
+        ));
+
+        drive_to_completion(&mut engine, 200_000, 250);
+        assert_eq!(engine.fsm, FsmState::Standing);
     }
 
     #[test]

@@ -805,6 +805,18 @@ async fn grpc_lists_35_gestures_after_profile_switch() {
     let loaded = preload_gestures(&mut engine, Some(&gestures_dir), None, None);
     assert_eq!(loaded, 35);
 
+    // Also verify missing explicit DOSO_GESTURES_DIR falls back cleanly without breaking startup.
+    let mut fallback_engine = BrainEngine::new(
+        Box::new(BenchNullHal::new(false)),
+        SafetyConfig {
+            allow_motor_enable: false,
+            ..SafetyConfig::default()
+        },
+    );
+    let missing = PathBuf::from("/nonexistent/doso/gestures/dir");
+    let fb_loaded = preload_gestures(&mut fallback_engine, Some(&missing), None, None);
+    assert!(fb_loaded >= 5);
+
     let shared = Arc::new(SharedBrain {
         engine: Mutex::new(engine),
         boot_instant: Instant::now(),

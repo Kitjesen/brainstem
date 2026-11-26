@@ -150,9 +150,8 @@ pub fn preload_gestures(
                 warn!(
                     dir = %dir.display(),
                     error = %err,
-                    "failed loading DOSO_GESTURES_DIR; keeping built-in gestures"
+                    "failed loading DOSO_GESTURES_DIR; falling back to auto-detected gesture directories"
                 );
-                return engine.gestures.listed_clips().len();
             }
         }
     }
@@ -163,6 +162,9 @@ pub fn preload_gestures(
         Path::new(LEGACY_GESTURES_DIR),
     ];
     for candidate in candidates {
+        if gestures_dir.is_some_and(|tried| tried == candidate) {
+            continue;
+        }
         if GestureCatalog::resolve_dir_paths(candidate).is_some() {
             match engine.gestures.load_from_dir(candidate) {
                 Ok(count) => {
@@ -177,9 +179,8 @@ pub fn preload_gestures(
                     warn!(
                         dir = %candidate.display(),
                         error = %err,
-                        "failed loading auto-detected gesture library; keeping built-in gestures"
+                        "failed loading auto-detected gesture library; trying next candidate"
                     );
-                    return engine.gestures.listed_clips().len();
                 }
             }
         }
