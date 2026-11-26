@@ -299,6 +299,42 @@ impl SafetyGate {
         Ok(())
     }
 
+    /// Dispatches a gesture MIT frame without tilt trips or hard motor-disable fault latches.
+    ///
+    /// Command finiteness, zero wheel stiffness, and CAN numeric ranges are still validated so
+    /// malformed frames are never sent to hardware; if proprioception reports an anomaly while a
+    /// gesture is running, a warning is logged while keeping motors energized under controlled PD
+    /// so the robot never drops power mid-gesture.
+    pub fn dispatch_gesture_frame(
+        &mut self,
+        hal: &mut dyn HalBackend,
+        proprio: &ProprioFrame,
+        now_us: u64,
+        cmd: &MitCmd16,
+    ) -> std::result::Result<(), SafetyTripReason> {
+        if !self.motor_output_enabled {
+            return Ok(());
+        }
+        if let Err(reason) = Self::validate_mit_frame(cmd, None) {
+            self.rejected_frames += 1;
+            tracing::warn!(
+                ?reason,
+                "SafetyGate rejected malformed gesture MIT frame (keeping motors enabled)"
+            );
+            return Err(reason);
+        }
+        if let Err(reason) = self.check_proprio_health(proprio, now_us, false) {
+            tracing::warn!(
+                ?reason,
+                online_mask = format_args!("0x{:04x}", proprio.online_mask()),
+                imu_online = proprio.imu.online,
+                "Proprioception warning during gesture playback (no hard disable / no tilt trip)"
+            );
+        }
+        let _ = hal.send_mit_verified(cmd);
+        Ok(())
+    }
+
     fn trip_into_soft_damp(
         &mut self,
         hal: &mut dyn HalBackend,

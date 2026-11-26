@@ -263,19 +263,19 @@ fn build_builtin_clips(standing: &[f64; NUM_JOINTS]) -> Vec<GestureClip> {
             keyframes: vec![
                 GestureKeyframe {
                     target_pose: nod_down,
-                    counts: 15,
+                    counts: 20,
                 },
                 GestureKeyframe {
                     target_pose: stand,
-                    counts: 15,
+                    counts: 20,
                 },
                 GestureKeyframe {
                     target_pose: nod_down,
-                    counts: 15,
+                    counts: 20,
                 },
                 GestureKeyframe {
                     target_pose: stand,
-                    counts: 15,
+                    counts: 20,
                 },
             ],
         },
@@ -293,11 +293,11 @@ fn build_builtin_clips(standing: &[f64; NUM_JOINTS]) -> Vec<GestureClip> {
                 },
                 GestureKeyframe {
                     target_pose: wiggle_r,
-                    counts: 25,
+                    counts: 30,
                 },
                 GestureKeyframe {
                     target_pose: wiggle_l,
-                    counts: 25,
+                    counts: 30,
                 },
                 GestureKeyframe {
                     target_pose: stand,
@@ -337,15 +337,15 @@ fn build_builtin_clips(standing: &[f64; NUM_JOINTS]) -> Vec<GestureClip> {
             keyframes: vec![
                 GestureKeyframe {
                     target_pose: dance_crouch,
-                    counts: 30,
+                    counts: 36,
                 },
                 GestureKeyframe {
                     target_pose: wiggle_l,
-                    counts: 30,
+                    counts: 36,
                 },
                 GestureKeyframe {
                     target_pose: wiggle_r,
-                    counts: 25,
+                    counts: 30,
                 },
                 GestureKeyframe {
                     target_pose: stand,
@@ -746,17 +746,17 @@ mod tests {
         assert_eq!(catalog.listed_clips().len(), 35);
 
         let stand_idle = catalog.get("stand_idle").expect("stand_idle");
-        assert_eq!(stand_idle.duration_ms(), 4020);
+        assert_eq!(stand_idle.duration_ms(), 4040);
         assert!(!stand_idle.keeps_wheels);
         assert_eq!(stand_idle.end_pose, GesturePose::Standing);
 
         let play_bow = catalog.get("play_bow").expect("play_bow");
         assert_eq!(play_bow.description, "玩耍鞠躬");
-        assert_eq!(play_bow.duration_ms(), 3220);
+        assert_eq!(play_bow.duration_ms(), 3300);
 
-        assert_eq!(catalog.get("wiggle").unwrap().duration_ms(), 5740);
-        assert_eq!(catalog.get("stretch").unwrap().duration_ms(), 4820);
-        assert_eq!(catalog.get("dance").unwrap().duration_ms(), 27720);
+        assert_eq!(catalog.get("wiggle").unwrap().duration_ms(), 6720);
+        assert_eq!(catalog.get("stretch").unwrap().duration_ms(), 4900);
+        assert_eq!(catalog.get("dance").unwrap().duration_ms(), 30140);
 
         assert!(catalog.get("bow").is_some());
         assert!(catalog.get("nod").is_some());
@@ -813,7 +813,7 @@ mod tests {
         catalog.reanchor_builtins(&shifted);
 
         assert_eq!(catalog.listed_clips().len(), 35);
-        assert_eq!(catalog.get("dance").unwrap().duration_ms(), 27720);
+        assert_eq!(catalog.get("dance").unwrap().duration_ms(), 30140);
         let bow = catalog.get("bow").unwrap();
         assert!((bow.keyframes.last().unwrap().target_pose[1] - (-0.85)).abs() < 1e-9);
     }
@@ -928,38 +928,56 @@ mod tests {
         let mut external = GestureCatalog::with_builtins(&STANDING);
         external.load_from_dir(&bundled_gestures_dir()).unwrap();
 
-        for clip in builtins
+        for (is_external, clip) in builtins
             .listed_clips()
             .into_iter()
-            .chain(external.listed_clips())
+            .map(|c| (false, c))
+            .chain(external.listed_clips().into_iter().map(|c| (true, c)))
         {
             let mut prev = STANDING;
+            let mut prev_leg_v = [0.0f64; WHEEL_START_INDEX];
             for (idx, kf) in clip.keyframes.iter().enumerate() {
                 for &q in &kf.target_pose[..WHEEL_START_INDEX] {
                     assert!(
-                        q.abs() <= 2.76,
-                        "{} kf[{idx}] leg angle {q:.3} exceeds 2.75 rad safety margin",
+                        q.abs() <= 2.70,
+                        "{} kf[{idx}] leg angle {q:.3} exceeds 2.70 rad safety margin",
                         clip.name
                     );
                 }
                 if idx > 0 || kf.counts > 0 {
                     let dt = kf.counts.max(1) as f64 * GESTURE_DT_S;
-                    let max_leg_v = (0..WHEEL_START_INDEX)
-                        .map(|j| (kf.target_pose[j] - prev[j]).abs() / dt)
-                        .fold(0.0f64, f64::max);
+                    let mut cur_leg_v = [0.0f64; WHEEL_START_INDEX];
+                    let mut max_leg_v = 0.0f64;
+                    let mut max_leg_a = 0.0f64;
+                    for j in 0..WHEEL_START_INDEX {
+                        cur_leg_v[j] = (kf.target_pose[j] - prev[j]) / dt;
+                        max_leg_v = max_leg_v.max(cur_leg_v[j].abs());
+                        if is_external && idx > 0 {
+                            max_leg_a = max_leg_a
+                                .max(((cur_leg_v[j] - prev_leg_v[j]) / GESTURE_DT_S).abs());
+                        }
+                    }
                     let max_whl_v = (WHEEL_START_INDEX..NUM_JOINTS)
                         .map(|j| (kf.target_pose[j] - prev[j]).abs() / dt)
                         .fold(0.0f64, f64::max);
                     assert!(
-                        max_leg_v <= 1.05,
-                        "{} kf[{idx}] leg speed {max_leg_v:.2} rad/s exceeds 1.0 rad/s cap",
+                        max_leg_v <= 0.82,
+                        "{} kf[{idx}] leg speed {max_leg_v:.2} rad/s exceeds 0.80 rad/s cap",
                         clip.name
                     );
                     assert!(
-                        max_whl_v <= 0.85,
-                        "{} kf[{idx}] wheel speed {max_whl_v:.2} rad/s exceeds 0.8 rad/s cap",
+                        max_whl_v <= 0.72,
+                        "{} kf[{idx}] wheel speed {max_whl_v:.2} rad/s exceeds 0.70 rad/s cap",
                         clip.name
                     );
+                    if is_external && idx > 0 {
+                        assert!(
+                            max_leg_a <= 16.5,
+                            "{} kf[{idx}] leg accel {max_leg_a:.2} rad/s^2 exceeds 16 rad/s^2 cap",
+                            clip.name
+                        );
+                    }
+                    prev_leg_v = cur_leg_v;
                 }
                 prev = kf.target_pose;
             }

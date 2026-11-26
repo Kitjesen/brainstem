@@ -847,7 +847,7 @@ async fn grpc_lists_35_gestures_after_profile_switch() {
     let compat_list = raw_client.list_gestures(()).await.unwrap().into_inner();
     assert_eq!(compat_list.gestures.len(), 35);
     assert_eq!(compat_list.gestures[0].name, "stand_idle");
-    assert_eq!(compat_list.gestures[0].duration_ms, 4020);
+    assert_eq!(compat_list.gestures[0].duration_ms, 4040);
 
     // 2. Verify public DOSO-SDK `:5052` Gateway returns identical 35 gestures.
     let sdk_client = RobotClient::connect(format!("http://{gw_addr}"))
@@ -889,5 +889,5 @@ async fn grpc_lists_35_gestures_after_profile_switch() {
         .iter()
         .find(|g| g.name == "dance")
         .unwrap();
-    assert_eq!(dance.duration_ms, 27720);
+    assert_eq!(dance.duration_ms, 30140);
 }
