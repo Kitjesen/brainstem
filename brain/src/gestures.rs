@@ -9,6 +9,12 @@ use tracing::warn;
 /// Wheel motion threshold (rad) matching Dart `GestureDefinition.wheelEpsilon`.
 pub const WHEEL_EPSILON: f64 = 0.01;
 
+/// Nominal 50Hz control tick period (seconds) used to convert cumulative wheel angles into wheel `dq`.
+pub const GESTURE_DT_S: f64 = 0.02;
+
+/// Conservative wheel velocity clamp (rad/s) for keyframe angle differentiation (well below RS02 44 rad/s).
+pub const MAX_GESTURE_WHEEL_VEL_RAD_S: f64 = 12.0;
+
 /// Stand-up library clips that must never replace official `StandUp` / `RobotRecovery`.
 pub const LIBRARY_STAND_CLIP_NAMES: [&str; 2] = ["wake_stand", "stand_up"];
 
@@ -386,11 +392,19 @@ impl GestureCatalog {
     ///
     /// When an external catalog/library is loaded, its ordered entries are returned while
     /// non-overridden built-ins (e.g. `bow`, `nod`) remain playable via `get()`.
+    /// Stand-up utility clips (`stand_up`, `wake_stand`) are always excluded from listing.
     pub fn listed_clips(&self) -> Vec<&GestureClip> {
         if let Some(catalog) = &self.catalog_names {
-            catalog.iter().filter_map(|name| self.get(name)).collect()
+            catalog
+                .iter()
+                .filter(|name| !GestureClip::is_library_stand_clip(name))
+                .filter_map(|name| self.get(name))
+                .collect()
         } else {
-            self.clips.iter().collect()
+            self.clips
+                .iter()
+                .filter(|c| !GestureClip::is_library_stand_clip(&c.name))
+                .collect()
         }
     }
 
@@ -584,12 +598,17 @@ impl GestureCatalog {
     }
 }
 
-/// Active keyframe player matching `Gesture.doing` in `behaviour.dart`.
+/// Active 50Hz keyframe player.
+///
+/// Leg targets (`0..12`) are interpolated as joint angles (rad). For clips with `keeps_wheels`,
+/// wheel targets (`12..16`) in `library.json` store cumulative wheel angles (rad), so `step()`
+/// differentiates them at 50Hz into wheel angular velocities `dq` (rad/s) for `MitTarget::wheel_vel`.
 pub struct GesturePlayer {
     clip: GestureClip,
     kf_idx: usize,
     tick_in_kf: usize,
     segment_start: JointVec16,
+    prev_wheel_angles: [f64; 4],
 }
 
 impl GesturePlayer {
@@ -599,11 +618,13 @@ impl GesturePlayer {
         } else {
             0
         };
+        let prev_wheel_angles = std::array::from_fn(|w| entry_pose.0[WHEEL_START_INDEX + w]);
         Self {
             clip,
             kf_idx: 0,
             tick_in_kf: first_tick,
             segment_start: entry_pose,
+            prev_wheel_angles,
         }
     }
 
@@ -619,10 +640,11 @@ impl GesturePlayer {
         self.clip.keeps_wheels
     }
 
-    /// Returns `(pose, finished)`.
+    /// Returns `(action_cmd, finished)` where indices `0..12` are leg angles (rad)
+    /// and indices `12..16` are wheel angular velocities `dq` (rad/s).
     pub fn step(&mut self) -> (JointVec16, bool) {
         if self.kf_idx >= self.clip.keyframes.len() {
-            return (self.segment_start, true);
+            return (self.segment_start.discard_wheels(), true);
         }
         let kf = &self.clip.keyframes[self.kf_idx];
         let target = JointVec16(kf.target_pose);
@@ -631,9 +653,24 @@ impl GesturePlayer {
         } else {
             (self.tick_in_kf as f64 / kf.counts as f64).clamp(0.0, 1.0)
         };
-        let mut blended = JointVec16::lerp(&self.segment_start, &target, t);
+        let mut out = JointVec16::lerp(&self.segment_start, &target, t);
         if !self.clip.keeps_wheels {
-            blended = blended.discard_wheels();
+            out = out.discard_wheels();
+        } else if kf.counts == 0 {
+            // Snap frame establishes the baseline wheel angle without an impulse velocity spike.
+            for w in 0..4 {
+                self.prev_wheel_angles[w] = target.0[WHEEL_START_INDEX + w];
+                out.0[WHEEL_START_INDEX + w] = 0.0;
+            }
+        } else {
+            for w in 0..4 {
+                let idx = WHEEL_START_INDEX + w;
+                let cur_angle = out.0[idx];
+                let dq = ((cur_angle - self.prev_wheel_angles[w]) / GESTURE_DT_S)
+                    .clamp(-MAX_GESTURE_WHEEL_VEL_RAD_S, MAX_GESTURE_WHEEL_VEL_RAD_S);
+                self.prev_wheel_angles[w] = cur_angle;
+                out.0[idx] = dq;
+            }
         }
         if self.tick_in_kf >= kf.counts {
             self.segment_start = target;
@@ -649,10 +686,10 @@ impl GesturePlayer {
                 0
             };
             let done = self.kf_idx >= self.clip.keyframes.len();
-            (blended, done)
+            (out, done)
         } else {
             self.tick_in_kf += 1;
-            (blended, false)
+            (out, false)
         }
     }
 }
@@ -675,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_bundled_35_thunder_gestures_with_index_metadata() {
+    fn loads_bundled_35_gestures() {
         let mut catalog = GestureCatalog::with_builtins(&STANDING);
         let count = catalog
             .load_from_dir(&bundled_gestures_dir())
@@ -684,7 +721,6 @@ mod tests {
         assert!(catalog.has_external_catalog());
         assert_eq!(catalog.listed_clips().len(), 35);
 
-        // Verify key clips, overridden durations, wheel flags, and end poses.
         let stand_idle = catalog.get("stand_idle").expect("stand_idle");
         assert_eq!(stand_idle.duration_ms(), 4020);
         assert!(!stand_idle.keeps_wheels);
@@ -694,12 +730,10 @@ mod tests {
         assert_eq!(play_bow.description, "玩耍鞠躬");
         assert_eq!(play_bow.duration_ms(), 3220);
 
-        // Builtin names overridden by full library clips.
         assert_eq!(catalog.get("wiggle").unwrap().duration_ms(), 4620);
         assert_eq!(catalog.get("stretch").unwrap().duration_ms(), 4820);
         assert_eq!(catalog.get("dance").unwrap().duration_ms(), 26740);
 
-        // Legacy builtins `bow`/`nod` remain playable via get(), but are not listed beside catalog.
         assert!(catalog.get("bow").is_some());
         assert!(catalog.get("nod").is_some());
         let listed_names = catalog.names();
@@ -708,7 +742,6 @@ mod tests {
         assert!(!listed_names.contains(&"stand_up".to_string()));
         assert!(!listed_names.contains(&"wake_stand".to_string()));
 
-        // Verify wheel-keeping clips and sitting/lying end poses.
         let wheel_clips: HashSet<&str> = ["sit", "lie_down", "sit_wait", "sit_greet", "step_back"]
             .into_iter()
             .collect();
@@ -731,7 +764,6 @@ mod tests {
                 "end_pose mismatch for {}",
                 clip.name
             );
-            // Every leg joint across all 35 clips must stay within hardware limit (3.14 rad).
             for kf in &clip.keyframes {
                 for &q in &kf.target_pose[..WHEEL_START_INDEX] {
                     assert!(
@@ -746,7 +778,7 @@ mod tests {
     }
 
     #[test]
-    fn reanchor_builtins_preserves_external_library_across_profile_switches() {
+    fn reanchor_keeps_external_gestures() {
         let mut catalog = GestureCatalog::with_builtins(&STANDING);
         catalog.load_from_dir(&bundled_gestures_dir()).unwrap();
 
@@ -758,13 +790,12 @@ mod tests {
 
         assert_eq!(catalog.listed_clips().len(), 35);
         assert_eq!(catalog.get("dance").unwrap().duration_ms(), 26740);
-        // Non-overridden builtin `bow` gets re-anchored to the new standing pose.
         let bow = catalog.get("bow").unwrap();
         assert!((bow.keyframes.last().unwrap().target_pose[1] - (-0.85)).abs() < 1e-9);
     }
 
     #[test]
-    fn corrupt_library_json_rolls_back_atomically() {
+    fn corrupt_json_rolls_back() {
         let mut catalog = GestureCatalog::with_builtins(&STANDING);
         let err = catalog.load_from_json("{not valid json").unwrap_err();
         assert!(err.to_string().contains("failed parsing"));
@@ -773,35 +804,66 @@ mod tests {
     }
 
     #[test]
-    fn gesture_player_respects_keeps_wheels_and_zero_count_first_keyframe() {
+    fn listed_clips_hides_stand_up_clips() {
         let mut catalog = GestureCatalog::with_builtins(&STANDING);
-        catalog.load_from_dir(&bundled_gestures_dir()).unwrap();
-
-        let step_back = catalog.get("step_back").unwrap().clone();
-        assert!(step_back.keeps_wheels);
-        let mut player = GesturePlayer::start(step_back.clone(), JointVec16(STANDING));
-        let mut ticks = 0usize;
-        let mut saw_wheel_motion = false;
-        loop {
-            let (pose, done) = player.step();
-            ticks += 1;
-            if pose.0[12..16].iter().any(|v| v.abs() > 0.5) {
-                saw_wheel_motion = true;
-            }
-            if done {
-                break;
-            }
-            assert!(ticks < 5000, "player must terminate");
-        }
-        assert_eq!(ticks, step_back.tick_count());
-        assert!(saw_wheel_motion, "step_back must preserve wheel targets");
+        let raw = serde_json::json!([
+            { "name": "stand_up", "keyframes": [{ "targetPose": STANDING, "counts": 10 }] },
+            { "name": "wake_stand", "keyframes": [{ "targetPose": STANDING, "counts": 10 }] },
+            { "name": "play_bow", "keyframes": [{ "targetPose": STANDING, "counts": 10 }] },
+        ])
+        .to_string();
+        catalog.load_from_json(&raw).unwrap();
+        assert_eq!(catalog.names(), vec!["play_bow"]);
     }
 
     #[test]
-    fn builtin_fallback_gestures_match_thunder_zero_at_crouch_polarity() {
+    fn player_differentiates_wheel_velocity() {
+        let mut catalog = GestureCatalog::with_builtins(&STANDING);
+        catalog.load_from_dir(&bundled_gestures_dir()).unwrap();
+
+        for name in ["step_back", "lie_down"] {
+            let clip = catalog.get(name).unwrap().clone();
+            assert!(clip.keeps_wheels);
+            let expected_end_wheels = clip.keyframes.last().unwrap().target_pose;
+            let mut player = GesturePlayer::start(clip.clone(), JointVec16(STANDING));
+            let mut ticks = 0usize;
+            let mut integrated = [0.0f64; 4];
+            let mut last_wheel_dq = [0.0f64; 4];
+            let mut peak_dq = 0.0f64;
+            loop {
+                let (out, done) = player.step();
+                ticks += 1;
+                for w in 0..4 {
+                    let dq = out.0[WHEEL_START_INDEX + w];
+                    integrated[w] += dq * GESTURE_DT_S;
+                    last_wheel_dq[w] = dq;
+                    peak_dq = peak_dq.max(dq.abs());
+                }
+                if done {
+                    break;
+                }
+                assert!(ticks < 5000, "player must terminate");
+            }
+            assert_eq!(ticks, clip.tick_count());
+            assert!(peak_dq > 0.5 && peak_dq <= MAX_GESTURE_WHEEL_VEL_RAD_S);
+            assert!(
+                last_wheel_dq.iter().all(|v| v.abs() < 0.01),
+                "{name} final hold tick must have near-zero wheel velocity, got {last_wheel_dq:?}"
+            );
+            for w in 0..4 {
+                assert!(
+                    (integrated[w] - expected_end_wheels[WHEEL_START_INDEX + w]).abs() < 1e-3,
+                    "{name} wheel {w} integrated angle {} != expected {}",
+                    integrated[w],
+                    expected_end_wheels[WHEEL_START_INDEX + w]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_gestures_crouch_toward_zero() {
         let catalog = GestureCatalog::with_builtins(&STANDING);
-        // On Thunder V4 (0 rad = crouched/lying), bowing / nodding / crouching must move
-        // thigh & calf closer to 0 (smaller |angle| than STANDING), never raising up.
         for name in ["bow", "nod", "stretch"] {
             let kf0 = &catalog.get(name).unwrap().keyframes[0].target_pose;
             for idx in [1usize, 2, 4, 5] {

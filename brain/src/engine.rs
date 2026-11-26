@@ -751,6 +751,18 @@ impl BrainEngine {
         if self.fsm != FsmState::Standing {
             bail!("PlayGesture requires Standing state");
         }
+        if !self.safety.motor_output_enabled() {
+            bail!("PlayGesture refused: motors are disabled");
+        }
+        if let Some(reason) = self.safety.latched_fault() {
+            bail!("PlayGesture refused: latched safety fault {reason:?}");
+        }
+        if self.arbiter.owner() == ControlOwner::Yunzhuo {
+            bail!("PlayGesture rejected: YUNZHUO owns ControlArbiter");
+        }
+        if self.policies.active().is_none() {
+            bail!("PlayGesture refused: no active locomotion policy loaded");
+        }
         if GestureClip::is_library_stand_clip(name) {
             bail!("Gesture '{name}' cannot replace official StandUp");
         }
@@ -1295,6 +1307,13 @@ impl BrainEngine {
                                     match player.end_pose() {
                                         GesturePose::Standing => {
                                             self.fsm = FsmState::Standing;
+                                            if self.height.supported {
+                                                self.height.start_handover(
+                                                    applied_pose,
+                                                    stand_kp,
+                                                    stand_kd,
+                                                );
+                                            }
                                         }
                                         GesturePose::Sitting | GesturePose::Lying => {
                                             self.fsm = FsmState::Grounded;
@@ -1617,6 +1636,7 @@ mod gesture_tests {
 
     use doso_core::{FsmState, JointVec16, NUM_JOINTS, WHEEL_START_INDEX};
     use doso_hal::BenchNullHal;
+    use doso_policy::LoadedPolicyPackage;
     use doso_safety::SafetyConfig;
 
     use super::BrainEngine;
@@ -1627,15 +1647,14 @@ mod gesture_tests {
         0.0, 0.0,
     ];
 
-    fn bundled_gestures_dir() -> PathBuf {
+    fn repo_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
-            .join("data")
-            .join("gestures")
+            .to_path_buf()
     }
 
-    fn standing_engine_with_35_gestures() -> BrainEngine {
+    fn standing_engine(policy_dir: &str) -> BrainEngine {
         let mut engine = BrainEngine::new(
             Box::new(BenchNullHal::new(true)),
             SafetyConfig {
@@ -1643,12 +1662,17 @@ mod gesture_tests {
                 ..SafetyConfig::default()
             },
         );
+        let pkg = LoadedPolicyPackage::load_from_dir(
+            repo_root().join("models").join("packages").join(policy_dir),
+        )
+        .expect("baseline package must load");
+        engine.register_policy(pkg, Some("active")).unwrap();
+        engine.switch_profile("active").unwrap();
         engine
             .gestures
-            .load_from_dir(&bundled_gestures_dir())
+            .load_from_dir(&repo_root().join("data").join("gestures"))
             .expect("bundled 35 gestures must load");
         engine.enable_motors().unwrap();
-        // Drive one policy tick to populate proprio, then enter Standing directly for unit test.
         engine.tick_200hz(10_000);
         engine.fsm = FsmState::Standing;
         engine.last_commanded_pose = JointVec16(STANDING);
@@ -1668,8 +1692,8 @@ mod gesture_tests {
     }
 
     #[test]
-    fn play_bow_completes_back_to_standing_with_zero_wheels() {
-        let mut engine = standing_engine_with_35_gestures();
+    fn play_bow_returns_to_standing() {
+        let mut engine = standing_engine("flat_w5");
         engine.play_gesture("play_bow").unwrap();
         assert_eq!(engine.fsm, FsmState::Transitioning);
 
@@ -1681,9 +1705,9 @@ mod gesture_tests {
     }
 
     #[test]
-    fn lie_down_and_sit_finish_in_grounded_with_zeroed_wheel_hold() {
+    fn sit_and_lie_down_end_grounded() {
         for clip_name in ["sit", "lie_down"] {
-            let mut engine = standing_engine_with_35_gestures();
+            let mut engine = standing_engine("flat_w5");
             engine.play_gesture(clip_name).unwrap();
             assert_eq!(engine.fsm, FsmState::Transitioning);
 
@@ -1704,8 +1728,8 @@ mod gesture_tests {
     }
 
     #[test]
-    fn step_back_keeps_wheel_targets_during_playback_and_brakes_on_completion() {
-        let mut engine = standing_engine_with_35_gestures();
+    fn step_back_rolls_then_stops() {
+        let mut engine = standing_engine("flat_w5");
         engine.play_gesture("step_back").unwrap();
 
         let mut saw_nonzero_wheel = false;
@@ -1724,19 +1748,19 @@ mod gesture_tests {
                 break;
             }
         }
-        assert!(saw_nonzero_wheel, "step_back must drive wheel targets");
+        assert!(saw_nonzero_wheel, "step_back must drive wheel velocity");
         assert_eq!(engine.fsm, FsmState::Standing);
         assert!(
             engine.last_commanded_pose.0[WHEEL_START_INDEX..]
                 .iter()
                 .all(|v| v.abs() < 1e-12),
-            "step_back completion must zero wheels so Standing never keeps rolling"
+            "step_back completion must zero wheels"
         );
     }
 
     #[test]
-    fn refuses_stand_up_utility_clips_even_if_registered() {
-        let mut engine = standing_engine_with_35_gestures();
+    fn refuses_stand_up_clips() {
+        let mut engine = standing_engine("flat_w5");
         for forbidden in ["stand_up", "wake_stand"] {
             engine
                 .gestures
@@ -1756,5 +1780,53 @@ mod gesture_tests {
             let err = engine.play_gesture(forbidden).unwrap_err();
             assert!(err.to_string().contains("StandUp"));
         }
+    }
+
+    #[test]
+    fn play_gesture_enforces_safety_guards() {
+        // 1. Disabled motors refused even if FSM is Standing.
+        let mut engine = standing_engine("flat_w5");
+        engine
+            .safety
+            .disable_motors(engine.hal.as_mut(), false)
+            .unwrap();
+        let err = engine.play_gesture("play_bow").unwrap_err();
+        assert!(err.to_string().contains("motors are disabled"));
+
+        // 2. Yunzhuo remote ownership blocks gRPC gesture trigger.
+        let mut engine = standing_engine("flat_w5");
+        engine.arbiter.preempt_yunzhuo(10_000);
+        let err = engine.play_gesture("play_bow").unwrap_err();
+        assert!(err.to_string().contains("YUNZHUO"));
+
+        // 3. No active policy loaded is refused.
+        let mut bare = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        bare.enable_motors().unwrap();
+        bare.fsm = FsmState::Standing;
+        let err = bare.play_gesture("bow").unwrap_err();
+        assert!(err.to_string().contains("no active locomotion policy"));
+    }
+
+    #[test]
+    fn height_mode_starts_handover_after_gesture() {
+        let mut engine = standing_engine("single_frame_height_v2");
+        assert!(engine.height.supported);
+        engine.height.clear_handover();
+        assert!(!engine.height.is_handover_active());
+
+        engine.play_gesture("play_bow").unwrap();
+        drive_to_completion(&mut engine, 20_000, 300);
+
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert!(
+            engine.height.is_handover_active(),
+            "height profile must smooth-handover after gesture finishes"
+        );
     }
 }

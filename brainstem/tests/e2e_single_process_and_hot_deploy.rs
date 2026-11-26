@@ -788,7 +788,7 @@ async fn health_safety_fields_and_ed25519_signature_verification() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bundled_35_gesture_library_exposed_over_both_grpc_ports_and_survives_profile_switch() {
+async fn grpc_lists_35_gestures_after_profile_switch() {
     let mut engine = BrainEngine::new(
         Box::new(BenchNullHal::new(false)),
         SafetyConfig {
