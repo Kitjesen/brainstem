@@ -195,10 +195,16 @@ fn build_builtin_clips(standing: &[f64; NUM_JOINTS]) -> Vec<GestureClip> {
         p
     };
 
+    // Thunder V4 `SetZero` calibrates 0.0 rad at the fully crouched / lying pose, and standing up
+    // moves legs away from 0 to FR(-0.93, +1.96), FL(+0.93, -1.96), RR(+0.93, -1.96), RL(-0.93, +1.96).
+    // Therefore lowering / crouching a leg MUST move thigh & calf TOWARD 0.0 (reducing |angle|),
+    // while raising / extending moves AWAY from 0.0 (increasing |angle|).
     let bow_down = off([
-        0.0, -0.35, 0.55, 0.0, 0.35, -0.55, 0.0, -0.1, 0.15, 0.0, 0.1, -0.15,
+        0.0, 0.35, -0.55, 0.0, -0.35, 0.55, 0.0, 0.05, -0.10, 0.0, -0.05, 0.10,
     ]);
-    let nod_down = off([0.0, -0.2, 0.3, 0.0, 0.2, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    let nod_down = off([
+        0.0, 0.20, -0.30, 0.0, -0.20, 0.30, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]);
     let wiggle_l = off([
         0.22, 0.0, 0.0, 0.22, 0.0, 0.0, -0.22, 0.0, 0.0, -0.22, 0.0, 0.0,
     ]);
@@ -206,10 +212,10 @@ fn build_builtin_clips(standing: &[f64; NUM_JOINTS]) -> Vec<GestureClip> {
         -0.22, 0.0, 0.0, -0.22, 0.0, 0.0, 0.22, 0.0, 0.0, 0.22, 0.0, 0.0,
     ]);
     let stretch_front = off([
-        0.0, 0.35, -0.55, 0.0, -0.35, 0.55, 0.0, -0.25, 0.4, 0.0, 0.25, -0.4,
+        0.0, 0.35, -0.55, 0.0, -0.35, 0.55, 0.0, 0.10, -0.15, 0.0, -0.10, 0.15,
     ]);
     let dance_crouch = off([
-        0.0, -0.45, 0.68, 0.0, 0.45, -0.68, 0.0, 0.45, -0.68, 0.0, -0.45, 0.68,
+        0.0, 0.35, -0.55, 0.0, -0.35, 0.55, 0.0, -0.35, 0.55, 0.0, 0.35, -0.55,
     ]);
 
     vec![
@@ -789,5 +795,44 @@ mod tests {
         }
         assert_eq!(ticks, step_back.tick_count());
         assert!(saw_wheel_motion, "step_back must preserve wheel targets");
+    }
+
+    #[test]
+    fn builtin_fallback_gestures_match_thunder_zero_at_crouch_polarity() {
+        let catalog = GestureCatalog::with_builtins(&STANDING);
+        // On Thunder V4 (0 rad = crouched/lying), bowing / nodding / crouching must move
+        // thigh & calf closer to 0 (smaller |angle| than STANDING), never raising up.
+        for name in ["bow", "nod", "stretch"] {
+            let kf0 = &catalog.get(name).unwrap().keyframes[0].target_pose;
+            for idx in [1usize, 2, 4, 5] {
+                assert!(
+                    kf0[idx].abs() < STANDING[idx].abs(),
+                    "builtin '{name}' front joint {idx} moved away from 0 ({} vs standing {})",
+                    kf0[idx],
+                    STANDING[idx]
+                );
+            }
+        }
+        let dance_kf0 = &catalog.get("dance").unwrap().keyframes[0].target_pose;
+        for idx in [1usize, 2, 4, 5, 7, 8, 10, 11] {
+            assert!(
+                dance_kf0[idx].abs() < STANDING[idx].abs(),
+                "builtin 'dance' crouch joint {idx} must move toward 0 ({} vs standing {})",
+                dance_kf0[idx],
+                STANDING[idx]
+            );
+        }
+        for clip in catalog.listed_clips() {
+            for kf in &clip.keyframes {
+                for &q in &kf.target_pose[..WHEEL_START_INDEX] {
+                    assert!(
+                        q.is_finite() && q.abs() <= doso_safety::DEFAULT_MAX_LEG_JOINT_RAD,
+                        "builtin '{}' joint {} out of range",
+                        clip.name,
+                        q
+                    );
+                }
+            }
+        }
     }
 }
