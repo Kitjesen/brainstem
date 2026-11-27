@@ -850,7 +850,9 @@ impl BrainEngine {
         } else if self.fsm == FsmState::Walking && cmd.is_zero() {
             self.walk_cmd = WalkCommand::default();
             return Ok(());
-        } else if !cmd.is_zero() {
+        } else if !cmd.is_zero() && self.force_wheel_stop {
+            self.walk_entry_pose = self.last_commanded_pose.discard_wheels();
+            self.walk_entry_frame = 0;
             self.force_wheel_stop = false;
         }
         self.walk_cmd = cmd;
@@ -1054,8 +1056,11 @@ impl BrainEngine {
             self.yunzhuo_h_saw_low = false;
         }
         if self.arbiter.expire_if_needed(now_us) && self.fsm == FsmState::Walking {
+            let was_moving = !self.walk_cmd.is_zero();
             self.walk_cmd = WalkCommand::default();
-            self.force_wheel_stop = true;
+            if was_moving {
+                self.force_wheel_stop = true;
+            }
         }
 
         self.tick_counter = self.tick_counter.wrapping_add(1);
