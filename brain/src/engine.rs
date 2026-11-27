@@ -931,12 +931,26 @@ impl BrainEngine {
                 if !h {
                     self.yunzhuo_h_saw_low = true;
                     if self.prev_yunzhuo_h == Some(true) {
+                        tracing::info!(
+                            "YunZhuo H falling edge -> releasing control and disabling motors"
+                        );
                         self.arbiter.release_yunzhuo();
-                        let _ = self.disable_motors(false);
+                        if let Err(err) = self.disable_motors(false) {
+                            tracing::warn!(error = %err, "YunZhuo H disable_motors failed");
+                        }
                     }
+                } else if self.prev_yunzhuo_h.is_none() {
+                    tracing::warn!(
+                        "YunZhuo connected with H already high; toggle H low then high to enable motors"
+                    );
                 } else if self.prev_yunzhuo_h == Some(false) && self.yunzhuo_h_saw_low {
+                    tracing::info!(
+                        "YunZhuo H rising edge -> preempting arbiter and enabling motors"
+                    );
                     self.arbiter.preempt_yunzhuo(now_us);
-                    let _ = self.enable_motors();
+                    if let Err(err) = self.enable_motors() {
+                        tracing::warn!(error = %err, "YunZhuo H enable_motors refused");
+                    }
                 }
                 self.prev_yunzhuo_h = Some(h);
             } else {
@@ -971,7 +985,9 @@ impl BrainEngine {
                     || (self.fsm == FsmState::Transitioning
                         && matches!(self.transition_task, Some(TransitionTask::Gesture(_)))))
             {
-                let _ = self.stand_up();
+                if let Err(err) = self.stand_up() {
+                    tracing::warn!(error = %err, fsm = ?self.fsm, "YunZhuo L1 stand_up refused");
+                }
             } else if rising_l2
                 && (self.fsm == FsmState::Standing
                     || self.fsm == FsmState::Walking
@@ -981,7 +997,9 @@ impl BrainEngine {
                             Some(TransitionTask::StandUp { .. } | TransitionTask::Gesture(_))
                         )))
             {
-                let _ = self.sit_down();
+                if let Err(err) = self.sit_down() {
+                    tracing::warn!(error = %err, fsm = ?self.fsm, "YunZhuo L2 sit_down refused");
+                }
             } else if (self.fsm == FsmState::Standing
                 || self.fsm == FsmState::Walking
                 || (self.fsm == FsmState::Transitioning
@@ -1001,6 +1019,34 @@ impl BrainEngine {
                 });
             }
         } else {
+            // Match legacy Dart `safeEnableRequests` + `hardStopDog`:
+            // losing an active YunZhuo link (>150ms watchdog or disconnect) while H was high
+            // hard-stops walking and revokes motor enable (requiring H low -> high on recovery).
+            // Never disrupt an active gRPC session when an idle (H=false) receiver disconnects.
+            if self.prev_yunzhuo_h == Some(true) {
+                tracing::warn!(
+                    fsm = ?self.fsm,
+                    "YunZhuo signal lost (>150ms) while H was active; hard-stopping and disabling motors"
+                );
+                if self.fsm == FsmState::Walking {
+                    self.walk_cmd = WalkCommand::default();
+                    self.force_wheel_stop = true;
+                }
+                self.arbiter.release_yunzhuo();
+                if let Err(err) = self.disable_motors(false) {
+                    tracing::warn!(error = %err, "YunZhuo loss disable_motors failed");
+                }
+            } else if self.arbiter.owner() == ControlOwner::Yunzhuo {
+                tracing::warn!(
+                    fsm = ?self.fsm,
+                    "Remote input lost (>150ms) while owning ControlArbiter; hard-stopping"
+                );
+                if self.fsm == FsmState::Walking {
+                    self.walk_cmd = WalkCommand::default();
+                    self.force_wheel_stop = true;
+                }
+                self.arbiter.release_yunzhuo();
+            }
             self.prev_pad_l1 = false;
             self.prev_pad_l2 = false;
             self.prev_pad_r1 = false;

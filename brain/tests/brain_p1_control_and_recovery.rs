@@ -1793,3 +1793,110 @@ fn grpc_renew_control_lease_preserves_sequence() {
     arbiter.renew_grpc_seq("op-a", 2, 500_000).unwrap();
     assert_eq!(arbiter.last_sequence(), 2);
 }
+
+#[test]
+fn yunzhuo_active_signal_loss_disables_motors_while_idle_disconnect_preserves_grpc() {
+    let mock_state = Arc::new(Mutex::new(SharedMockState::default()));
+    let mut engine = BrainEngine::new(
+        Box::new(ControllableHal::new(true, mock_state.clone())),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    load_baseline_packages(&mut engine);
+
+    let mut now_us = 10_000u64;
+    let tick4 = |eng: &mut BrainEngine, t: &mut u64| {
+        for _ in 0..4 {
+            *t += 5_000;
+            eng.tick_200hz(*t);
+        }
+    };
+
+    // 1. Idle YunZhuo (H=false) present while gRPC drives -> disconnecting YunZhuo MUST NOT stop gRPC
+    mock_state.lock().unwrap().pad = RemotePadState {
+        active: true,
+        h_enabled: Some(false),
+        ..RemotePadState::default()
+    };
+    tick4(&mut engine, &mut now_us);
+
+    engine.arbiter.acquire_grpc("app-op", now_us).unwrap();
+    engine.enable_motors().unwrap();
+    engine.stand_up().unwrap();
+    for _ in 0..=155 {
+        tick4(&mut engine, &mut now_us);
+    }
+    engine.arbiter.acquire_grpc("app-op", now_us).unwrap();
+    let grpc_cmd = WalkCommand {
+        vx: 0.4,
+        vy: 0.0,
+        yaw: 0.0,
+    };
+    engine.set_walk_velocity(grpc_cmd).unwrap();
+    tick4(&mut engine, &mut now_us);
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+
+    // Unplug idle YunZhuo receiver (active -> false while H was false)
+    mock_state.lock().unwrap().pad = RemotePadState::default();
+    tick4(&mut engine, &mut now_us);
+    assert!(engine.status_snapshot(now_us).motor_output_enabled);
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+    assert_eq!(engine.walk_command(), grpc_cmd);
+
+    // Reset to Grounded for Part 2
+    engine.disable_motors(false).unwrap();
+
+    // 2. Active YunZhuo drives Walking via H low->high, L1 standup, stick push ->
+    //    >150ms signal loss (pad.active -> false) immediately hard-stops & disables motors,
+    //    and recovery requires H low -> high (matching Dart safeEnableRequests).
+    mock_state.lock().unwrap().pad = RemotePadState {
+        active: true,
+        h_enabled: Some(false),
+        ..RemotePadState::default()
+    };
+    tick4(&mut engine, &mut now_us);
+    mock_state.lock().unwrap().pad.h_enabled = Some(true);
+    tick4(&mut engine, &mut now_us);
+    assert!(engine.status_snapshot(now_us).motor_output_enabled);
+
+    mock_state.lock().unwrap().pad.l1 = true;
+    now_us += 5_000;
+    engine.tick_200hz(now_us);
+    mock_state.lock().unwrap().pad.l1 = false;
+    for _ in 0..=155 {
+        tick4(&mut engine, &mut now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+
+    mock_state.lock().unwrap().pad.ly = 0.7;
+    tick4(&mut engine, &mut now_us);
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+    assert!(engine.walk_command().vx > 0.1);
+
+    // Signal lost (>150ms watchdog expiry in LinuxRemoteInputReader -> active=false)
+    mock_state.lock().unwrap().pad = RemotePadState::default();
+    tick4(&mut engine, &mut now_us);
+    let lost = engine.status_snapshot(now_us);
+    assert!(!lost.motor_output_enabled);
+    assert_eq!(lost.fsm_state, FsmState::Grounded);
+    assert_eq!(lost.source_owner, ControlOwner::None);
+    assert_eq!(engine.walk_command(), WalkCommand::default());
+
+    // Signal returns with H STILL high -> must NOT silently re-enable motors until H goes low -> high
+    mock_state.lock().unwrap().pad = RemotePadState {
+        active: true,
+        h_enabled: Some(true),
+        ..RemotePadState::default()
+    };
+    tick4(&mut engine, &mut now_us);
+    assert!(!engine.status_snapshot(now_us).motor_output_enabled);
+
+    // Toggle H low -> high cleanly re-enables motors
+    mock_state.lock().unwrap().pad.h_enabled = Some(false);
+    tick4(&mut engine, &mut now_us);
+    mock_state.lock().unwrap().pad.h_enabled = Some(true);
+    tick4(&mut engine, &mut now_us);
+    assert!(engine.status_snapshot(now_us).motor_output_enabled);
+}

@@ -86,3 +86,137 @@ pub fn decode_standard_sbus_frame(
     }
     Some((channels, frame[23]))
 }
+
+/// Wire framing protocol locked by [`YunZhuoStreamDecoder`] or serial mode probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YunZhuoWireProtocol {
+    /// 35-byte XOR-checksummed YunZhuo SUBS framing (`115200 8N1`).
+    Subs35,
+    /// Standard 25-byte packed Futaba SBUS framing over `115200 8N1`.
+    StandardSbus25,
+    /// Standard 25-byte packed Futaba SBUS framing over native `100000 8E2`.
+    Sbus100k8E2,
+}
+
+impl YunZhuoWireProtocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Subs35 => "SUBS 115200 8N1",
+            Self::StandardSbus25 => "SBUS 115200 8N1",
+            Self::Sbus100k8E2 => "SBUS 100000 8E2",
+        }
+    }
+}
+
+/// Auto-locking stream decoder that prefers XOR-checksummed 35-byte YunZhuo SUBS
+/// and only falls back to 25-byte SBUS after confirming two back-to-back 25-byte frames.
+///
+/// Locking prevents partial reads (e.g. 25..34 bytes of a 35-byte SUBS frame) from
+/// false-matching unchecksummed 25-byte SBUS frames and injecting bogus failsafe flags.
+#[derive(Default)]
+pub struct YunZhuoStreamDecoder {
+    subs: SubsStreamDecoder,
+    sbus_buf: Vec<u8>,
+    locked: Option<YunZhuoWireProtocol>,
+}
+
+impl YunZhuoStreamDecoder {
+    pub fn protocol(&self) -> Option<YunZhuoWireProtocol> {
+        self.locked
+    }
+
+    pub fn reset(&mut self) {
+        self.subs = SubsStreamDecoder::default();
+        self.sbus_buf.clear();
+        self.locked = None;
+    }
+
+    pub fn push_and_decode<F: FnMut([u16; 16], u8, YunZhuoWireProtocol)>(
+        &mut self,
+        chunk: &[u8],
+        mut on_frame: F,
+    ) {
+        match self.locked {
+            Some(YunZhuoWireProtocol::Subs35) => {
+                self.subs.push_and_decode(chunk, |channels, flags| {
+                    on_frame(channels, flags, YunZhuoWireProtocol::Subs35);
+                });
+            }
+            Some(YunZhuoWireProtocol::StandardSbus25 | YunZhuoWireProtocol::Sbus100k8E2) => {
+                self.sbus_buf.extend_from_slice(chunk);
+                self.drain_standard_sbus(&mut on_frame);
+            }
+            None => {
+                let mut decoded_subs = false;
+                self.subs.push_and_decode(chunk, |channels, flags| {
+                    decoded_subs = true;
+                    on_frame(channels, flags, YunZhuoWireProtocol::Subs35);
+                });
+                if decoded_subs {
+                    self.locked = Some(YunZhuoWireProtocol::Subs35);
+                    self.sbus_buf.clear();
+                    return;
+                }
+
+                self.sbus_buf.extend_from_slice(chunk);
+                // Require 2 consecutive aligned 25-byte frames before locking StandardSbus25
+                // so a partial 35-byte SUBS frame never false-triggers SBUS decoding.
+                let two_frames = STANDARD_SBUS_FRAME_SIZE * 2;
+                let mut i = 0usize;
+                while i + two_frames <= self.sbus_buf.len() {
+                    if self.sbus_buf[i] != SUBS_SYNC
+                        || self.sbus_buf[i + STANDARD_SBUS_FRAME_SIZE] != SUBS_SYNC
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    let mut raw1 = [0u8; STANDARD_SBUS_FRAME_SIZE];
+                    let mut raw2 = [0u8; STANDARD_SBUS_FRAME_SIZE];
+                    raw1.copy_from_slice(&self.sbus_buf[i..i + STANDARD_SBUS_FRAME_SIZE]);
+                    raw2.copy_from_slice(
+                        &self.sbus_buf[i + STANDARD_SBUS_FRAME_SIZE..i + two_frames],
+                    );
+                    if decode_standard_sbus_frame(&raw1).is_some()
+                        && decode_standard_sbus_frame(&raw2).is_some()
+                    {
+                        if i > 0 {
+                            self.sbus_buf.drain(..i);
+                        }
+                        self.locked = Some(YunZhuoWireProtocol::StandardSbus25);
+                        self.subs = SubsStreamDecoder::default();
+                        self.drain_standard_sbus(&mut on_frame);
+                        return;
+                    }
+                    i += 1;
+                }
+                if self.sbus_buf.len() > 256 {
+                    let drop_len = self.sbus_buf.len() - (two_frames - 1);
+                    self.sbus_buf.drain(..drop_len);
+                }
+            }
+        }
+    }
+
+    fn drain_standard_sbus<F: FnMut([u16; 16], u8, YunZhuoWireProtocol)>(
+        &mut self,
+        on_frame: &mut F,
+    ) {
+        while self.sbus_buf.len() >= STANDARD_SBUS_FRAME_SIZE {
+            if self.sbus_buf[0] != SUBS_SYNC {
+                self.sbus_buf.remove(0);
+                continue;
+            }
+            let mut raw25 = [0u8; STANDARD_SBUS_FRAME_SIZE];
+            raw25.copy_from_slice(&self.sbus_buf[..STANDARD_SBUS_FRAME_SIZE]);
+            if let Some((channels, flags)) = decode_standard_sbus_frame(&raw25) {
+                self.sbus_buf.drain(..STANDARD_SBUS_FRAME_SIZE);
+                on_frame(channels, flags, YunZhuoWireProtocol::StandardSbus25);
+            } else {
+                self.sbus_buf.remove(0);
+            }
+        }
+        if self.sbus_buf.len() > 256 {
+            self.sbus_buf.clear();
+        }
+    }
+}
