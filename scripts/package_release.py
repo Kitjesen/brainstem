@@ -137,7 +137,16 @@ def main() -> int:
     manifest_bytes = (json.dumps(manifest_obj, indent=2) + "\n").encode("utf-8")
     release_bytes = (json.dumps(release_obj, indent=2) + "\n").encode("utf-8")
 
-    # 1. Core universal ARM64 binary tarball
+    # Collect 35-gesture library entries first so both the core OTA archive and standalone tarball share them
+    gestures_dir = repo_root / "data" / "gestures"
+    gesture_entries: list[tuple[str, bytes, int]] = []
+    for name in ("index.json", "library.json"):
+        p = gestures_dir / name
+        if not p.is_file():
+            raise SystemExit(f"Missing gesture file: {p}")
+        gesture_entries.append((f"data/gestures/{name}", read_normalized(p), 0o644))
+
+    # 1. Core universal ARM64 binary + bundled gestures tarball (atomic OTA package)
     bs_tar_name = f"doso-brainstem-{tag}-linux-arm64.tar.gz"
     bs_tar_path = out_dir / bs_tar_name
     bs_tar_sha = write_tar_gz(
@@ -147,17 +156,11 @@ def main() -> int:
             ("bin/doso-cli", cli_bytes, 0o755),
             ("manifest.json", manifest_bytes, 0o644),
             ("release.json", release_bytes, 0o644),
+            *gesture_entries,
         ],
     )
 
-    # 2. 35-gesture library tarball (normalized LF)
-    gestures_dir = repo_root / "data" / "gestures"
-    gesture_entries: list[tuple[str, bytes, int]] = []
-    for name in ("index.json", "library.json"):
-        p = gestures_dir / name
-        if not p.is_file():
-            raise SystemExit(f"Missing gesture file: {p}")
-        gesture_entries.append((f"data/gestures/{name}", read_normalized(p), 0o644))
+    # 2. Standalone 35-gesture library tarball (normalized LF)
     gestures_tar_name = f"doso-gestures-{tag}.tar.gz"
     gestures_tar_path = out_dir / gestures_tar_name
     gestures_tar_sha = write_tar_gz(gestures_tar_path, gesture_entries)
@@ -217,7 +220,7 @@ def main() -> int:
 
 | Asset | Contents | SHA-256 |
 |---|---|---|
-| `{bs_tar_name}` | `bin/doso-brainstem`, `bin/doso-cli`, `manifest.json`, `release.json`, `SHA256SUMS` | `{bs_tar_sha}` |
+| `{bs_tar_name}` | `bin/doso-brainstem`, `bin/doso-cli`, `data/gestures/{{index,library}}.json`, `manifest.json`, `release.json`, `SHA256SUMS` | `{bs_tar_sha}` |
 | `{gestures_tar_name}` | 35 onboard gestures (`data/gestures/{{index,library}}.json`, LF) | `{gestures_tar_sha}` |
 | `{models_tar_name}` | RL policy packages (`flat_w5`, `stairs_cts_v39`, `height_th3f11` [default `height`, `0.15~0.44m`], `recovery_v89`, plus preserved `single_frame_height_v2` fallback) | `{models_tar_sha}` |
 | `SHA256SUMS.txt` | Top-level archive checksums | — |

@@ -187,6 +187,89 @@ def cloud_api_json(
         return err.code, parsed
 
 
+def _ensure_canary_rollout(
+    *,
+    cloud_url: str,
+    api_token: str,
+    release_id: str,
+    channel: str,
+    model: str,
+    hw_rev: str,
+    existing_releases: list[Any],
+) -> None:
+    """Abort superseded non-terminal rollouts for the same model+channel and start a canary rollout.
+
+    Canary ring receives the release immediately; prod stages always keep `autoPromote: False`
+    so production cutover remains an explicit manual click in DOSO-OTA Console.
+    """
+    rel_channel_map: dict[str, str] = {
+        str(r.get("releaseId") or ""): str(r.get("channel") or "")
+        for r in existing_releases
+        if isinstance(r, dict) and r.get("releaseId")
+    }
+    rel_channel_map[release_id] = channel
+
+    st_ro, rollouts = cloud_api_json(cloud_url, "GET", "/v1/rollouts", api_token)
+    if st_ro != 200 or not isinstance(rollouts, list):
+        raise SystemExit(f"Failed to query cloud rollouts (HTTP {st_ro}): {rollouts}")
+
+    already_active_same = False
+    for ro in rollouts:
+        if not isinstance(ro, dict):
+            continue
+        rid = str(ro.get("rolloutId") or "")
+        status = str(ro.get("status") or "")
+        ro_rel = str(ro.get("releaseId") or "")
+        ro_model = str(ro.get("targetModel") or "")
+        if status in ("completed", "aborted"):
+            continue
+        if ro_rel == release_id:
+            already_active_same = True
+            continue
+        if ro_model == model and rel_channel_map.get(ro_rel) == channel:
+            st_ab, ab_body = cloud_api_json(
+                cloud_url, "POST", f"/v1/rollouts/{urllib.parse.quote(rid)}/abort", api_token
+            )
+            if st_ab not in (200, 204):
+                print(f"WARN: failed to abort superseded rollout {rid} (HTTP {st_ab}): {ab_body}", flush=True)
+            else:
+                print(f"OTA_ROLLOUT_SUPERSEDED oldRolloutId={rid} oldReleaseId={ro_rel} channel={channel}", flush=True)
+
+    if already_active_same:
+        print(f"OTA_ROLLOUT_ALREADY_ACTIVE releaseId={release_id}", flush=True)
+        return
+
+    if channel == "stable":
+        stages = [
+            {"name": "canary", "ring": "canary", "percent": 100, "bakeSeconds": 0, "autoPromote": False},
+            {"name": "prod-10", "ring": "prod", "percent": 10, "bakeSeconds": 1800, "autoPromote": False},
+            {"name": "prod-100", "ring": "prod", "percent": 100, "bakeSeconds": 0, "autoPromote": False},
+        ]
+    else:
+        stages = [
+            {"name": "canary", "ring": "canary", "percent": 100, "bakeSeconds": 0, "autoPromote": False},
+        ]
+
+    rollout_id = sanitize_release_id(f"ro-{release_id}")
+    payload: dict[str, Any] = {
+        "rolloutId": rollout_id,
+        "releaseId": release_id,
+        "targetModel": model,
+        "stages": stages,
+        "circuitBreaker": {"maxFailureCount": 1, "maxFailureRate": 0.05},
+    }
+    if hw_rev.strip().lower() not in ("", "*", "any", "arm64-universal"):
+        payload["targetHardwareRevision"] = hw_rev.strip()
+
+    st_cr, created = cloud_api_json(cloud_url, "POST", "/v1/rollouts", api_token, body=payload)
+    if st_cr not in (200, 201):
+        raise SystemExit(f"Failed to create auto canary rollout (HTTP {st_cr}): {created}")
+    print(
+        f"OTA_ROLLOUT_CREATED rolloutId={rollout_id} releaseId={release_id} channel={channel} stages={len(stages)}",
+        flush=True,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sync packaged brainstem archive to DOSO private OSS & Cloud OTA")
     parser.add_argument("--tag", required=True, help="Git release tag (e.g. v0.0.6 or v0.0.6-qa.1)")
@@ -195,10 +278,16 @@ def main() -> int:
     parser.add_argument("--release-id", default="", help="Optional custom releaseId")
     parser.add_argument("--sequence", type=int, default=0, help="Optional explicit sequence (>0); auto-incremented if 0")
     parser.add_argument("--model", default=os.environ.get("DOSO_DEFAULT_MODEL", "THUNDER 01"))
-    parser.add_argument("--hw-rev", default=os.environ.get("DOSO_DEFAULT_HW_REV", "rdk-s100p"))
+    parser.add_argument("--hw-rev", default=os.environ.get("DOSO_DEFAULT_HW_REV", "arm64-universal"))
     parser.add_argument("--key-id", default=os.environ.get("DOSO_SIGNING_KEY_ID", "release-key-2026-01"))
     parser.add_argument("--min-battery", type=int, default=20)
     parser.add_argument("--health-timeout-ms", type=int, default=30000)
+    parser.add_argument(
+        "--auto-rollout",
+        default="canary",
+        choices=("canary", "none"),
+        help="Automatically supersede old rollouts of the same channel and create a canary rollout (prod stays manual promote)",
+    )
     parser.add_argument("--overwrite", action="store_true", help="Overwrite OSS object if key already exists")
     parser.add_argument("--dry-run", action="store_true", help="Validate and print plan without uploading or registering")
     parser.add_argument(
@@ -245,6 +334,16 @@ def main() -> int:
     )
     if existing_same and str(existing_same.get("artifactSha256", "")).lower() == sha256.lower():
         print(f"OTA_ALREADY_SYNCED releaseId={release_id} sequence={existing_same.get('sequence')} sha256={sha256[:12]}")
+        if args.auto_rollout == "canary" and not args.dry_run:
+            _ensure_canary_rollout(
+                cloud_url=cloud_url,
+                api_token=api_token,
+                release_id=release_id,
+                channel=channel,
+                model=args.model.strip(),
+                hw_rev=args.hw_rev.strip(),
+                existing_releases=existing_list,
+            )
         return 0
 
     max_seq = max((int(r.get("sequence") or 0) for r in existing_list if isinstance(r, dict)), default=200)
@@ -312,6 +411,16 @@ def main() -> int:
         raise SystemExit(f"Cloud OTA register failed (HTTP {st_reg}): {reg_body}")
 
     print(f"OTA_SYNC_OK releaseId={release_id} channel={channel} version={version} sequence={sequence} sha256={sha256[:12]}")
+    if args.auto_rollout == "canary":
+        _ensure_canary_rollout(
+            cloud_url=cloud_url,
+            api_token=api_token,
+            release_id=release_id,
+            channel=channel,
+            model=args.model.strip(),
+            hw_rev=args.hw_rev.strip(),
+            existing_releases=existing_list,
+        )
     return 0
 
 

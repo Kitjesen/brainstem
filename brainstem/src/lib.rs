@@ -3,7 +3,7 @@ pub mod fatal_cleanup;
 pub mod hot_deploy;
 pub mod watchdog;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use doso_brain::{BrainEngine, GestureCatalog, DEFAULT_GESTURES_DIR, LEGACY_GESTURES_DIR};
@@ -101,9 +101,17 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
 /// Resolution order:
 /// 1. Explicit `library_override` (`THUNDER_GESTURE_LIBRARY`) + optional `catalog_override` (`THUNDER_GESTURE_CATALOG`)
 /// 2. Explicit `gestures_dir` (`--gestures-dir` / `DOSO_GESTURES_DIR`)
-/// 3. Auto-detected default directories: `/opt/doso/data/gestures`, `./data/gestures`, `/home/sunrise/gesture-library/gestures`
+/// 3. Release-bundled gestures next to the running binary (`<release_root>/data/gestures`, e.g. `/opt/doso/current/data/gestures`)
+/// 4. Auto-detected default directories: `/opt/doso/data/gestures`, `./data/gestures`, `/home/sunrise/gesture-library/gestures`
 ///
 /// Missing or corrupt gesture files never block locomotion startup: built-in clips stay active and a warning is logged.
+fn release_bundled_gestures_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let bin_dir = exe.parent()?;
+    let release_root = bin_dir.parent()?;
+    Some(release_root.join("data").join("gestures"))
+}
+
 pub fn preload_gestures(
     engine: &mut BrainEngine,
     gestures_dir: Option<&Path>,
@@ -157,13 +165,16 @@ pub fn preload_gestures(
         }
     }
 
-    let candidates = [
-        Path::new(DEFAULT_GESTURES_DIR),
-        Path::new("data/gestures"),
-        Path::new(LEGACY_GESTURES_DIR),
-    ];
-    for candidate in candidates {
-        if gestures_dir.is_some_and(|tried| tried == candidate) {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
+    if let Some(bundled) = release_bundled_gestures_dir() {
+        candidates.push(bundled);
+    }
+    candidates.push(PathBuf::from(DEFAULT_GESTURES_DIR));
+    candidates.push(PathBuf::from("data/gestures"));
+    candidates.push(PathBuf::from(LEGACY_GESTURES_DIR));
+
+    for candidate in &candidates {
+        if gestures_dir.is_some_and(|tried| tried == candidate.as_path()) {
             continue;
         }
         if GestureCatalog::resolve_dir_paths(candidate).is_some() {

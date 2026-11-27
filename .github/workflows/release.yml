@@ -25,6 +25,14 @@ on:
         required: false
         default: true
         type: boolean
+      auto_rollout:
+        description: "Auto-rollout mode after sync (canary: auto-deliver to canary ring, prod manual; none: register only)"
+        required: false
+        default: "canary"
+        type: choice
+        options:
+          - canary
+          - none
 
 permissions:
   contents: write
@@ -134,4 +142,6 @@ jobs:
             --tag "${{ steps.meta.outputs.tag }}" \
             --archive "dist/doso-brainstem-${{ steps.meta.outputs.tag }}-linux-arm64.tar.gz" \
             --channel "${{ inputs.channel || 'auto' }}" \
+            --hw-rev "arm64-universal" \
+            --auto-rollout "${{ inputs.auto_rollout || 'canary' }}" \
             --overwrite
