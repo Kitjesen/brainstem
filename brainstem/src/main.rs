@@ -676,6 +676,48 @@ async fn main() -> Result<()> {
     let signal_name = doso_brainstem::fatal_cleanup::wait_for_shutdown_signal().await;
     info!(signal = signal_name, "Shutting down doso-brainstem...");
 
+    // Match legacy Dart `thunder.dart:1634-1675`:
+    // If motors are energized and robot is not yet Grounded, run graceful SitDown via the live
+    // RT loop (up to 8s) and wait for verified motor disable before stopping the RT thread.
+    let needs_graceful_sit = shared
+        .engine
+        .lock()
+        .map(|mut eng| eng.begin_graceful_shutdown())
+        .unwrap_or(false);
+    if needs_graceful_sit {
+        info!("Shutdown: waiting up to 8s for graceful SitDown to Grounded...");
+        let sit_deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < sit_deadline {
+            let done = shared
+                .engine
+                .lock()
+                .map(|eng| {
+                    let snap = eng.status_snapshot(0);
+                    snap.fsm_state == doso_core::FsmState::Grounded || !snap.motor_output_enabled
+                })
+                .unwrap_or(true);
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if let Ok(mut eng) = shared.engine.lock() {
+            let _ = eng.disable_motors(false);
+        }
+        let disable_deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < disable_deadline {
+            let confirmed = shared
+                .engine
+                .lock()
+                .map(|eng| eng.hal.motor_disable_confirmed())
+                .unwrap_or(true);
+            if confirmed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     // Deterministic shutdown order:
     // 1) stop RT loop -> 2) passive damping + disable_motors(false) -> 3) watchdog.stop() -> 4) shut down servers
     stop_flag.store(true, Ordering::SeqCst);
