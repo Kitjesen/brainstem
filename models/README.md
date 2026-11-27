@@ -8,7 +8,8 @@
 | :--- | :--- | :--- | :--- |
 | **平地 (`flat`)** | `packages/flat_w5/` | `obs [1, 53]` → `@0 [1, 16]` | 单帧 clipped 53D（17 行 YAML） |
 | **楼梯 (`stairs`)** | `packages/stairs_cts_v39/` | `history [1, 530]` (TermMajor×10) + `single_obs [1, 53]` → `actions [1, 16]` | 双输入 CTS + `12 rad/s` 腿部限速（20 行 YAML） |
-| **站高调节 (`height`)** | `packages/single_frame_height_v2/` | `obs [1, 58]` → `@0 [1, 16]` | `0.25–0.50 m` (`0.05 m/s`) + 100 帧平滑过渡 |
+| **站高调节 (`height`)** | `packages/height_th3f11/` | `observation [1, 58]` → `action [1, 16]` | `0.15–0.44057 m` (`0.12 m/s`, TH3F11 保守下限；底层训练至 `0.10 m`) + 100 帧平滑过渡 |
+| **站高备选 (`single_frame_height_v2`)** | `packages/single_frame_height_v2/` | `obs [1, 58]` → `@0 [1, 16]` | `0.25–0.50 m` (`0.05 m/s`) 保留回滚备选 |
 | **摔倒恢复 (`recovery`)** | `packages/recovery_v89/` | `history [1, 360]` (`6×60`) → `raw_action [1, 16]` + `features [1, 56]` | 6×60 滑窗 + 相位时钟 + 动态 batch |
 
 ## 2. 15 行极简 `policy.yaml` 示例
@@ -66,7 +67,7 @@ gains:
 
 ```bash
 # 1) 一键推送验证并热绑定槽位（SHA256 -> ORT 预热 -> Golden 门禁 -> 50帧 Shadow 试跑）
-doso-cli --admin-url http://192.168.66.13:5054 push ./models/packages/single_frame_height_v2 --slot height --shadow-frames 50
+doso-cli --admin-url http://192.168.66.13:5054 push ./models/packages/height_th3f11 --slot height --shadow-frames 50
 
 # 2) 一键秒级回滚到上一验证通过策略
 doso-cli --admin-url http://192.168.66.13:5054 rollback --slot height
@@ -74,5 +75,6 @@ doso-cli --admin-url http://192.168.66.13:5054 rollback --slot height
 
 ## 6. ONNX SHA256 校验值
 
+- `height/height_th3f11_policy.onnx`: `0d8a2d0a83d895063b78010dff394ce8f4b992afa5119ebd77cb7eba9a5873dc`
 - `height/single_frame_height_v2_policy.onnx`: `318bff03d1b765f30553bf5aea85a2b413f58a8a2078eae830a097e6475dffb5`
 - `recovery/policy_estimator_actor.onnx`: `1089a94bfe90749b9f4360cab99ffd4ade18a87956e43cf03dbd22f1c0e73016`

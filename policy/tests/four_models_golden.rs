@@ -16,6 +16,7 @@ fn all_four_real_onnx_models_match_dart_brainstem_goldens_to_1e_5() {
     let root = packages_root();
     for pkg_name in [
         "flat_w5",
+        "height_th3f11",
         "single_frame_height_v2",
         "stairs_cts_v39",
         "recovery_v89",

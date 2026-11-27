@@ -162,12 +162,13 @@ def main() -> int:
     gestures_tar_path = out_dir / gestures_tar_name
     gestures_tar_sha = write_tar_gz(gestures_tar_path, gesture_entries)
 
-    # 3. 4 RL policy models tarball
+    # 3. RL policy models tarball (4 default slots + preserved single_frame_height_v2 fallback)
     models_root = repo_root / "models"
     model_rel_paths = [
         "operator_modes.json",
         "thunder_flat_w5_model89999_static_b1_arm64.onnx",
         "thunder_cts_moe_v39_model61128_static_b1_arm64.onnx",
+        "height/height_th3f11_policy.onnx",
         "height/single_frame_height_v2.json",
         "height/single_frame_height_v2_policy.onnx",
         "recovery/model.json",
@@ -179,6 +180,8 @@ def main() -> int:
         "packages/flat_w5/golden.json",
         "packages/stairs_cts_v39/policy.yaml",
         "packages/stairs_cts_v39/golden.json",
+        "packages/height_th3f11/policy.yaml",
+        "packages/height_th3f11/golden.json",
         "packages/single_frame_height_v2/policy.yaml",
         "packages/single_frame_height_v2/golden.json",
         "packages/recovery_v89/policy.yaml",
@@ -216,7 +219,7 @@ def main() -> int:
 |---|---|---|
 | `{bs_tar_name}` | `bin/doso-brainstem`, `bin/doso-cli`, `manifest.json`, `release.json`, `SHA256SUMS` | `{bs_tar_sha}` |
 | `{gestures_tar_name}` | 35 onboard gestures (`data/gestures/{{index,library}}.json`, LF) | `{gestures_tar_sha}` |
-| `{models_tar_name}` | 4 RL policy packages (`flat_w5`, `stairs_cts_v39`, `single_frame_height_v2`, `recovery_v89`) | `{models_tar_sha}` |
+| `{models_tar_name}` | RL policy packages (`flat_w5`, `stairs_cts_v39`, `height_th3f11` [default `height`, `0.15~0.44m`], `recovery_v89`, plus preserved `single_frame_height_v2` fallback) | `{models_tar_sha}` |
 | `SHA256SUMS.txt` | Top-level archive checksums | — |
 
 ### Embedded Binary Checksums

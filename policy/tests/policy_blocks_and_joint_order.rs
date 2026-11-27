@@ -165,6 +165,26 @@ gains:
     assert_eq!(height_m.command_limits.vx_max, 0.5);
     assert_eq!(height_m.command_limits.vy_max, 0.3);
     assert_eq!(height_m.command_limits.yaw_max, 0.3);
+
+    let th3f11_m = PolicyManifest::from_yaml_str(
+        &std::fs::read_to_string(root.join("height_th3f11/policy.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(th3f11_m.gains.stand_kd[12], 1.0);
+    assert!(!th3f11_m.action_decode.force_zero_wheel_on_stop);
+    assert_eq!(th3f11_m.action_decode.raw_clip, Some([-100.0, 100.0]));
+    assert_eq!(th3f11_m.command_limits.vx_max, 0.5);
+    assert_eq!(th3f11_m.command_limits.vy_max, 0.3);
+    assert_eq!(th3f11_m.command_limits.yaw_max, 0.5);
+    let bh = th3f11_m
+        .capabilities
+        .body_height
+        .as_ref()
+        .expect("height_th3f11 must declare body_height");
+    assert_eq!(bh.min_m, 0.15);
+    assert_eq!(bh.max_m, 0.44057);
+    assert_eq!(bh.default_m, 0.44057);
+    assert_eq!(bh.rate_mps, 0.12);
 }
 
 #[test]

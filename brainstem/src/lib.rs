@@ -13,13 +13,14 @@ use tracing::{info, warn};
 use crate::hot_deploy::{PersistedSlotBindings, SLOT_BINDINGS_FILE};
 
 /// Preloads the 4 canonical Thunder baseline policy packages (`flat_w5`, `stairs_cts_v39`,
-/// `single_frame_height_v2`, `recovery_v89`), any extra hot-persisted packages found in
-/// `packages_dir`, and restores persisted slot bindings (if `.doso_slots.json` is present).
+/// `height_th3f11`, `recovery_v89`), any extra packages found in `packages_dir` (including
+/// preserved fallback packages like `single_frame_height_v2` and hot-persisted policies),
+/// and restores persisted slot bindings (if `.doso_slots.json` is present).
 pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result<()> {
     let slot_defaults = [
         ("flat_w5", Some("flat")),
         ("stairs_cts_v39", Some("stairs")),
-        ("single_frame_height_v2", Some("height")),
+        ("height_th3f11", Some("height")),
         ("recovery_v89", None),
     ];
     for (dir_name, slot) in slot_defaults {
@@ -191,4 +192,55 @@ pub fn preload_gestures(
         "no external gesture library found; using built-in gestures"
     );
     engine.gestures.listed_clips().len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use doso_hal::BenchNullHal;
+    use doso_safety::SafetyConfig;
+
+    #[test]
+    fn preload_packages_binds_height_slot_to_th3f11_and_keeps_v2_fallback() {
+        let packages_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("models")
+            .join("packages");
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(false)),
+            SafetyConfig::default(),
+        );
+        preload_packages(&mut engine, &packages_dir).expect("preload_packages must succeed");
+
+        assert_eq!(
+            engine.policies.slots().get("height").map(String::as_str),
+            Some("height_th3f11")
+        );
+        assert!(
+            engine
+                .policies
+                .locomotion_names()
+                .iter()
+                .any(|n| n == "single_frame_height_v2"),
+            "single_frame_height_v2 fallback must remain loaded"
+        );
+
+        engine.switch_profile("height").expect("switch to height");
+        assert_eq!(engine.policies.active_name(), "height_th3f11");
+        engine
+            .set_body_height(0.15)
+            .expect("0.15m floor must be accepted");
+        engine
+            .set_body_height(0.44057)
+            .expect("0.44057m ceiling must be accepted");
+        assert!(
+            engine.set_body_height(0.10).is_err(),
+            "0.10m must be rejected under conservative 0.15m floor"
+        );
+        assert!(
+            engine.set_body_height(0.50).is_err(),
+            "0.50m must be rejected above 0.44057m ceiling"
+        );
+    }
 }
