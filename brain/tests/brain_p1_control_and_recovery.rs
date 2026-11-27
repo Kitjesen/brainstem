@@ -1900,3 +1900,121 @@ fn yunzhuo_active_signal_loss_disables_motors_while_idle_disconnect_preserves_gr
     tick4(&mut engine, &mut now_us);
     assert!(engine.status_snapshot(now_us).motor_output_enabled);
 }
+
+#[test]
+fn yunzhuo_voluntary_stop_preserves_policy_wheel_balance_and_emergency_resume_reblends() {
+    let mock_state = Arc::new(Mutex::new(SharedMockState::default()));
+    let mut engine = BrainEngine::new(
+        Box::new(ControllableHal::new(true, mock_state.clone())),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    load_baseline_packages(&mut engine);
+
+    let mut now_us = 10_000u64;
+    let tick4 = |eng: &mut BrainEngine, t: &mut u64| {
+        for _ in 0..4 {
+            *t += 5_000;
+            eng.tick_200hz(*t);
+        }
+    };
+
+    // Bring robot to Standing via YunZhuo H rising edge + L1
+    mock_state.lock().unwrap().pad = RemotePadState {
+        active: true,
+        h_enabled: Some(false),
+        ..RemotePadState::default()
+    };
+    tick4(&mut engine, &mut now_us);
+    mock_state.lock().unwrap().pad.h_enabled = Some(true);
+    tick4(&mut engine, &mut now_us);
+    mock_state.lock().unwrap().pad.l1 = true;
+    now_us += 5_000;
+    engine.tick_200hz(now_us);
+    mock_state.lock().unwrap().pad.l1 = false;
+    for _ in 0..=155 {
+        tick4(&mut engine, &mut now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+
+    // 1. Push YunZhuo stick to enter Walking and clear the 25-frame entry blend
+    mock_state.lock().unwrap().pad.ly = 0.6;
+    for _ in 0..30 {
+        tick4(&mut engine, &mut now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+
+    // 2. Release stick to center (voluntary zero-velocity stop while YunZhuo link remains live)
+    //    and wait >500ms past the 350ms arbiter lease expiry.
+    mock_state.lock().unwrap().pad.ly = 0.0;
+    for _ in 0..30 {
+        tick4(&mut engine, &mut now_us);
+    }
+    let snap = engine.status_snapshot(now_us);
+    assert_eq!(snap.fsm_state, FsmState::Walking);
+    assert_eq!(
+        snap.source_owner,
+        ControlOwner::None,
+        "idle centered YunZhuo stick must still release arbiter after 350ms for Voice/App"
+    );
+    assert_eq!(engine.walk_command(), WalkCommand::default());
+    {
+        let cmd = mock_state.lock().unwrap().last_cmd;
+        let max_wheel_dq = cmd.0[12..16]
+            .iter()
+            .map(|j| j.dq.abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_wheel_dq > 0.05,
+            "voluntary YunZhuo stop on flat_w5 (forceZeroWheelOnStop=false) must NOT set force_wheel_stop and kill wheel balance (got max wheel dq={max_wheel_dq})"
+        );
+    }
+
+    // 3. Emergency mid-motion gRPC lease expiry STILL trips force_wheel_stop=true,
+    //    and resuming motion smoothly re-blends wheels from 0 instead of single-tick impulse.
+    engine.arbiter.acquire_grpc("op-timeout", now_us).unwrap();
+    engine
+        .set_walk_velocity(WalkCommand {
+            vx: 0.5,
+            vy: 0.0,
+            yaw: 0.0,
+        })
+        .unwrap();
+    tick4(&mut engine, &mut now_us);
+    now_us += 400_000;
+    tick4(&mut engine, &mut now_us);
+    {
+        let cmd = mock_state.lock().unwrap().last_cmd;
+        for w in 12..16 {
+            assert_eq!(cmd.0[w].dq, 0.0, "mid-motion lease expiry must zero wheel {w}");
+        }
+    }
+
+    // Resume via YunZhuo stick push: first blended tick must start smoothly at wheel dq == 0.0
+    mock_state.lock().unwrap().pad.ly = 0.5;
+    tick4(&mut engine, &mut now_us);
+    {
+        let cmd = mock_state.lock().unwrap().last_cmd;
+        for w in 12..16 {
+            assert!(
+                cmd.0[w].dq.abs() < 1e-9,
+                "first tick resuming from force_wheel_stop must smooth-blend from 0 (wheel {w} dq={})",
+                cmd.0[w].dq
+            );
+        }
+    }
+    // After blend completes, wheels actively drive again
+    for _ in 0..26 {
+        tick4(&mut engine, &mut now_us);
+    }
+    {
+        let cmd = mock_state.lock().unwrap().last_cmd;
+        let max_wheel_dq = cmd.0[12..16]
+            .iter()
+            .map(|j| j.dq.abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_wheel_dq > 0.5, "wheels must ramp back up smoothly after resume blend");
+    }
+}
