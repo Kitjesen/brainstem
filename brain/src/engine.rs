@@ -848,11 +848,10 @@ impl BrainEngine {
             self.force_wheel_stop = false;
             self.fsm = FsmState::Walking;
         } else if self.fsm == FsmState::Walking && cmd.is_zero() {
+            self.force_wheel_stop = false;
             self.walk_cmd = WalkCommand::default();
             return Ok(());
-        } else if !cmd.is_zero() && self.force_wheel_stop {
-            self.walk_entry_pose = self.last_commanded_pose.discard_wheels();
-            self.walk_entry_frame = 0;
+        } else if !cmd.is_zero() {
             self.force_wheel_stop = false;
         }
         self.walk_cmd = cmd;
@@ -1055,12 +1054,12 @@ impl BrainEngine {
             self.prev_yunzhuo_h = None;
             self.yunzhuo_h_saw_low = false;
         }
+        // Match legacy Dart `ControlArbiter`: ownership expiry only releases owner and
+        // zeroes stale velocity commands; it never sets `force_wheel_stop` (reserved for
+        // real hardware link-loss `hardStopDog`), so zero-command wheel balance follows
+        // the active profile's `forceZeroWheelOnStop` policy (e.g. `flat_w5` = false).
         if self.arbiter.expire_if_needed(now_us) && self.fsm == FsmState::Walking {
-            let was_moving = !self.walk_cmd.is_zero();
             self.walk_cmd = WalkCommand::default();
-            if was_moving {
-                self.force_wheel_stop = true;
-            }
         }
 
         self.tick_counter = self.tick_counter.wrapping_add(1);
