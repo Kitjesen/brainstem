@@ -1164,7 +1164,8 @@ fn walk_zero_lease_expiry_stand_up_exit_and_damp_wheel_kd_parity() {
         assert!((cmd.0[1].kp - 80.0).abs() < 1e-9);
     }
 
-    // 2. Lease expiry during Walking keeps Walking, zeroes walk_cmd, and forces wheel_dq == 0.0!
+    // 2. Lease expiry during Walking keeps Walking, releases owner, zeroes walk_cmd,
+    //    and leaves wheel balance to the active profile (flat_w5 forceZeroWheelOnStop=false).
     engine.arbiter.acquire_grpc("op-1", now_us).unwrap();
     engine
         .set_walk_velocity(WalkCommand {
@@ -1173,21 +1174,28 @@ fn walk_zero_lease_expiry_stand_up_exit_and_damp_wheel_kd_parity() {
             yaw: 0.2,
         })
         .unwrap();
-    step_50hz(&mut engine, &mut now_us);
+    for _ in 0..25 {
+        step_50hz(&mut engine, &mut now_us);
+    }
     // Jump past 350ms lease expiry without renewal
     now_us += 400_000;
     step_50hz(&mut engine, &mut now_us);
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+    assert_eq!(
+        engine.status_snapshot(now_us).source_owner,
+        ControlOwner::None
+    );
     assert_eq!(engine.walk_command(), WalkCommand::default());
     {
         let cmd = mock_state.lock().unwrap().last_cmd;
-        for w in 12..16 {
-            assert_eq!(
-                cmd.0[w].dq, 0.0,
-                "lease-expiry force_wheel_stop must zero wheel {w} dq, got {}",
-                cmd.0[w].dq
-            );
-        }
+        let max_wheel_dq = cmd.0[12..16]
+            .iter()
+            .map(|j| j.dq.abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_wheel_dq > 0.05,
+            "lease expiry on flat_w5 (forceZeroWheelOnStop=false) must NOT force_wheel_stop (got max wheel dq={max_wheel_dq})"
+        );
     }
 
     // 3. Explicit stand_up() from Walking cleanly transitions back to Standing
@@ -1902,7 +1910,7 @@ fn yunzhuo_active_signal_loss_disables_motors_while_idle_disconnect_preserves_gr
 }
 
 #[test]
-fn yunzhuo_voluntary_stop_preserves_policy_wheel_balance_and_emergency_resume_reblends() {
+fn dart_parity_arbiter_expiry_preserves_wheel_balance_and_hard_stop_resumes_directly() {
     let mock_state = Arc::new(Mutex::new(SharedMockState::default()));
     let mut engine = BrainEngine::new(
         Box::new(ControllableHal::new(true, mock_state.clone())),
@@ -1939,7 +1947,7 @@ fn yunzhuo_voluntary_stop_preserves_policy_wheel_balance_and_emergency_resume_re
     }
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
 
-    // 1. Push YunZhuo stick to enter Walking and clear the 25-frame entry blend
+    // 1. Push YunZhuo stick to enter Walking and clear the one-time 25-frame Standing->Walking blend
     mock_state.lock().unwrap().pad.ly = 0.6;
     for _ in 0..30 {
         tick4(&mut engine, &mut now_us);
@@ -1968,12 +1976,12 @@ fn yunzhuo_voluntary_stop_preserves_policy_wheel_balance_and_emergency_resume_re
             .fold(0.0_f64, f64::max);
         assert!(
             max_wheel_dq > 0.05,
-            "voluntary YunZhuo stop on flat_w5 (forceZeroWheelOnStop=false) must NOT set force_wheel_stop and kill wheel balance (got max wheel dq={max_wheel_dq})"
+            "voluntary YunZhuo stop on flat_w5 (forceZeroWheelOnStop=false) must keep policy wheel balance (got max wheel dq={max_wheel_dq})"
         );
     }
 
-    // 3. Emergency mid-motion gRPC lease expiry STILL trips force_wheel_stop=true,
-    //    and resuming motion smoothly re-blends wheels from 0 instead of single-tick impulse.
+    // 3. Mid-motion gRPC lease expiry zeroes walk_cmd and releases owner,
+    //    delegating braking & leg stabilization to flat_w5 (NO forced wheel cutoff).
     engine.arbiter.acquire_grpc("op-timeout", now_us).unwrap();
     engine
         .set_walk_velocity(WalkCommand {
@@ -1985,36 +1993,67 @@ fn yunzhuo_voluntary_stop_preserves_policy_wheel_balance_and_emergency_resume_re
     tick4(&mut engine, &mut now_us);
     now_us += 400_000;
     tick4(&mut engine, &mut now_us);
-    {
-        let cmd = mock_state.lock().unwrap().last_cmd;
-        for w in 12..16 {
-            assert_eq!(cmd.0[w].dq, 0.0, "mid-motion lease expiry must zero wheel {w}");
-        }
-    }
-
-    // Resume via YunZhuo stick push: first blended tick must start smoothly at wheel dq == 0.0
-    mock_state.lock().unwrap().pad.ly = 0.5;
-    tick4(&mut engine, &mut now_us);
-    {
-        let cmd = mock_state.lock().unwrap().last_cmd;
-        for w in 12..16 {
-            assert!(
-                cmd.0[w].dq.abs() < 1e-9,
-                "first tick resuming from force_wheel_stop must smooth-blend from 0 (wheel {w} dq={})",
-                cmd.0[w].dq
-            );
-        }
-    }
-    // After blend completes, wheels actively drive again
-    for _ in 0..26 {
-        tick4(&mut engine, &mut now_us);
-    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+    assert_eq!(
+        engine.status_snapshot(now_us).source_owner,
+        ControlOwner::None
+    );
+    assert_eq!(engine.walk_command(), WalkCommand::default());
     {
         let cmd = mock_state.lock().unwrap().last_cmd;
         let max_wheel_dq = cmd.0[12..16]
             .iter()
             .map(|j| j.dq.abs())
             .fold(0.0_f64, f64::max);
-        assert!(max_wheel_dq > 0.5, "wheels must ramp back up smoothly after resume blend");
+        assert!(
+            max_wheel_dq > 0.05,
+            "gRPC lease expiry on flat_w5 must let policy actively brake and stabilize legs (got max wheel dq={max_wheel_dq})"
+        );
+    }
+
+    // 4. Real hardware remote link loss (Xbox-style pad.active=false without H) STILL hard-stops wheels,
+    //    and resuming inside Walking clears force_wheel_stop directly WITHOUT re-running the 0.5s entry blend.
+    mock_state.lock().unwrap().pad = RemotePadState {
+        active: true,
+        h_enabled: None,
+        ly: 0.5,
+        ..RemotePadState::default()
+    };
+    tick4(&mut engine, &mut now_us);
+    assert_eq!(
+        engine.status_snapshot(now_us).source_owner,
+        ControlOwner::Yunzhuo
+    );
+    mock_state.lock().unwrap().pad.active = false;
+    tick4(&mut engine, &mut now_us);
+    {
+        let cmd = mock_state.lock().unwrap().last_cmd;
+        for w in 12..16 {
+            assert_eq!(
+                cmd.0[w].dq, 0.0,
+                "real remote disconnect hard-stop must zero wheel {w}"
+            );
+        }
+    }
+
+    // Reconnect and push stick: must clear force_wheel_stop immediately on the very first tick
+    // without freezing legs in a 25-frame walk_entry blend (matching legacy Dart cms.dart).
+    mock_state.lock().unwrap().pad = RemotePadState {
+        active: true,
+        h_enabled: None,
+        ly: 0.5,
+        ..RemotePadState::default()
+    };
+    tick4(&mut engine, &mut now_us);
+    {
+        let cmd = mock_state.lock().unwrap().last_cmd;
+        let max_wheel_dq = cmd.0[12..16]
+            .iter()
+            .map(|j| j.dq.abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_wheel_dq > 0.05,
+            "resuming inside Walking must clear force_wheel_stop directly without re-running 0.5s entry blend (got max wheel dq={max_wheel_dq})"
+        );
     }
 }
