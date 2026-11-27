@@ -553,14 +553,17 @@ impl YunZhuoModeStateMachine {
             }
         };
 
-        // Edge-triggered button detection (L1 standup, L2 sitdown, R1 damp) when H is enabled
+        // Edge-triggered button detection (L1 standup, L2 sitdown, R1 standup) when H is enabled.
+        // Matches legacy Dart `thunder/lib/src/real_control_dog.dart`:
+        // - R1 requests safe StandUp (never Damp/motor cut)
+        // - Red button (CH13) is the sole hardware E-stop (`damp_btn` / `damp_triggered`)
         let dog_buttons_allowed =
             state.h && (!self.ch5_gates_dog_drive || self.mode != YunZhuoControlMode::Arm);
         let standup_triggered = self.l1_edge.update(dog_buttons_allowed, state.l1);
         let sitdown_triggered = self.l2_edge.update(dog_buttons_allowed, state.l2);
-        let r1_damp_triggered = self.r1_edge.update(dog_buttons_allowed, state.r1);
+        let r1_triggered = self.r1_edge.update(dog_buttons_allowed, state.r1);
         let r2_triggered = self.r2_edge.update(dog_buttons_allowed, state.r2);
-        let damp_triggered = state.red || r1_damp_triggered;
+        let damp_triggered = state.red;
 
         let pad = RemotePadState {
             active: true,
@@ -570,7 +573,7 @@ impl YunZhuoModeStateMachine {
             ry: ry_out,
             l1: standup_triggered,
             l2: sitdown_triggered,
-            r1: r1_damp_triggered,
+            r1: r1_triggered,
             r2: r2_triggered,
             damp_btn: state.red,
             h_enabled: Some(state.h),
@@ -1398,17 +1401,17 @@ mod linux_reader {
             if let Ok(mut guard) = shared.lock() {
                 let rel_us = now_inst.saturating_duration_since(guard.boot).as_micros() as u64;
                 let yz = YunZhuoState::from_channels(channels, flags);
-                let snap = guard.yunzhuo_machine.update(&yz, rel_us);
-                guard.yunzhuo_pad = snap.pad;
                 guard.live_status.protocol = Some(protocol);
                 guard.live_status.frames_rx = guard.live_status.frames_rx.saturating_add(1);
                 guard.live_status.healthy = yz.healthy;
-                guard.live_status.h = yz.h;
-                guard.live_status.ch5 = yz.g_s;
-                guard.live_status.knob = yz.knob;
-                guard.live_status.direction_armed = snap.direction_armed;
 
                 if yz.healthy {
+                    let snap = guard.yunzhuo_machine.update(&yz, rel_us);
+                    guard.yunzhuo_pad = snap.pad;
+                    guard.live_status.h = yz.h;
+                    guard.live_status.ch5 = yz.g_s;
+                    guard.live_status.knob = yz.knob;
+                    guard.live_status.direction_armed = snap.direction_armed;
                     if !guard.receiving_logged || guard.unhealthy_warned {
                         tracing::info!(
                             port = port_label,
@@ -1454,17 +1457,20 @@ mod linux_reader {
                         guard.pending_r2 = true;
                     }
                 } else {
+                    // Match legacy Dart `real_controller.dart:138-140`:
+                    // Drop individual `frame_lost`/`failsafe` frames without immediately wiping
+                    // `yunzhuo_last_rx` or `yunzhuo_pad`. A single 2.4GHz RF drop will recover on
+                    // the next healthy frame, while sustained loss (>150ms without healthy frames)
+                    // still trips the `sample()` input watchdog (`YUNZHUO_WATCHDOG_TIMEOUT_US`).
                     if !guard.unhealthy_warned {
                         tracing::warn!(
                             port = port_label,
                             protocol = protocol.as_str(),
                             flags = format_args!("0x{:02x}", flags),
-                            "YunZhuo RF link unhealthy (frame_lost/failsafe); input reset"
+                            "YunZhuo RF frame unhealthy (frame_lost/failsafe); dropping frame (150ms watchdog active)"
                         );
                         guard.unhealthy_warned = true;
                     }
-                    guard.unarmed_warned = false;
-                    guard.yunzhuo_last_rx = None;
                 }
             }
         }
@@ -1644,6 +1650,66 @@ mod linux_reader {
                 Some(SerialMode::Subs115200_8N1)
             );
             assert_eq!(probe.mode, SerialMode::Subs115200_8N1);
+        }
+
+        #[test]
+        fn single_rf_frame_lost_packet_does_not_kill_active_link_before_150ms_watchdog() {
+            let t0 = Instant::now();
+            let shared = Arc::new(Mutex::new(SharedRemoteSlot {
+                boot: t0,
+                yunzhuo_machine: YunZhuoModeStateMachine::default(),
+                yunzhuo_pad: RemotePadState::default(),
+                yunzhuo_last_rx: None,
+                pending_l1: false,
+                pending_l2: false,
+                pending_r1: false,
+                pending_r2: false,
+                receiving_logged: false,
+                unhealthy_warned: false,
+                unarmed_warned: false,
+                live_status: YunZhuoLiveStatus::default(),
+                js_mapper: LinuxJoystickMapper::new(None),
+            }));
+            let mut ch = [1002u16; 16];
+            ch[15] = SBUS_HIGH; // H = on
+
+            // Healthy frame activates YunZhuo link
+            LinuxRemoteInputReader::apply_yunzhuo_channels(
+                &shared,
+                "/dev/yunzhuo",
+                YunZhuoWireProtocol::Subs35,
+                t0 + Duration::from_millis(20),
+                &ch,
+                0x00,
+            );
+            {
+                let g = shared.lock().unwrap();
+                assert!(g.yunzhuo_pad.active);
+                assert_eq!(g.yunzhuo_pad.h_enabled, Some(true));
+                assert_eq!(g.yunzhuo_last_rx, Some(t0 + Duration::from_millis(20)));
+            }
+
+            // Single 2.4GHz RF frame_lost (0x04) packet MUST NOT clear yunzhuo_last_rx or pad.active
+            LinuxRemoteInputReader::apply_yunzhuo_channels(
+                &shared,
+                "/dev/yunzhuo",
+                YunZhuoWireProtocol::Subs35,
+                t0 + Duration::from_millis(34),
+                &ch,
+                0x04,
+            );
+            {
+                let g = shared.lock().unwrap();
+                assert!(
+                    g.yunzhuo_pad.active,
+                    "single frame_lost packet must not immediately drop active link"
+                );
+                assert_eq!(
+                    g.yunzhuo_last_rx,
+                    Some(t0 + Duration::from_millis(20)),
+                    "unhealthy frame must neither advance nor wipe yunzhuo_last_rx"
+                );
+            }
         }
     }
 }

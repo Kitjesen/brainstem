@@ -681,39 +681,45 @@ fn remote_pad_rising_edge_transitions_and_stick_mapping() {
     step_200hz(&mut engine, &mut now_us, 155 * 4);
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
 
-    // 4. Rising R1 -> Damping even while Yunzhuo owns ControlArbiter!
+    // 4. Rising R1 in Standing follows legacy Dart StandUp semantics (never drops into Damping!)
     mock_state.lock().unwrap().pad.r1 = true;
-    step_200hz(&mut engine, &mut now_us, 1);
-    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Damping);
-
-    // Held R1 does not re-reset Damping; after ramp (5) + settle (50) stationary ticks, motors disable
-    step_200hz(&mut engine, &mut now_us, 60 * 4);
-    let after_damp = engine.status_snapshot(now_us);
-    assert_eq!(after_damp.fsm_state, FsmState::Grounded);
-    assert!(
-        !after_damp.motor_output_enabled,
-        "Damp completion to Grounded must disable motors"
+    step_200hz(&mut engine, &mut now_us, 4);
+    assert_eq!(
+        engine.status_snapshot(now_us).fsm_state,
+        FsmState::Standing,
+        "R1 must never trigger Damping/motor cut in Standing (legacy Dart StandUp parity)"
     );
+    assert!(engine.status_snapshot(now_us).motor_output_enabled);
+    mock_state.lock().unwrap().pad.r1 = false;
+    step_200hz(&mut engine, &mut now_us, 1);
+
+    // 5. Red button (`damp_btn`) is an instant hardware E-stop: immediately disables motors
+    //    (clear_errors=true) and resets FSM to Grounded without 1-5s damping delay.
+    mock_state.lock().unwrap().pad.damp_btn = true;
+    step_200hz(&mut engine, &mut now_us, 1);
+    let after_red = engine.status_snapshot(now_us);
+    assert_eq!(after_red.fsm_state, FsmState::Grounded);
+    assert!(
+        !after_red.motor_output_enabled,
+        "Red E-stop must immediately disable motors"
+    );
+    mock_state.lock().unwrap().pad.damp_btn = false;
+    step_200hz(&mut engine, &mut now_us, 1);
 
     // Rising L1 while motors are disabled must NOT transition out of Grounded
-    mock_state.lock().unwrap().pad.r1 = false;
     mock_state.lock().unwrap().pad.l1 = true;
     step_200hz(&mut engine, &mut now_us, 1);
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Grounded);
     mock_state.lock().unwrap().pad.l1 = false;
     step_200hz(&mut engine, &mut now_us, 1);
 
-    // 5. damp_btn in disabled Grounded is ignored; after enable_motors(), damp_btn triggers Damping
+    // Re-enabling motors + pressing Red again immediately cuts motors cleanly
+    engine.enable_motors().unwrap();
+    assert!(engine.status_snapshot(now_us).motor_output_enabled);
     mock_state.lock().unwrap().pad.damp_btn = true;
     step_200hz(&mut engine, &mut now_us, 1);
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Grounded);
-    mock_state.lock().unwrap().pad.damp_btn = false;
-    step_200hz(&mut engine, &mut now_us, 1);
-
-    engine.enable_motors().unwrap();
-    mock_state.lock().unwrap().pad.damp_btn = true;
-    step_200hz(&mut engine, &mut now_us, 1);
-    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Damping);
+    assert!(!engine.status_snapshot(now_us).motor_output_enabled);
 }
 
 #[test]
@@ -911,8 +917,8 @@ fn walk_tick_zero_does_not_trip_profile_bound_and_damp_ramps_from_infer_kp() {
         );
     }
     assert!(
-        (damp_tick0_cmd.0[0].kp - 73.0).abs() < 1e-6,
-        "Damp tick 0 hip kp should start at active infer_kp=73.0, got {}",
+        (damp_tick0_cmd.0[0].kp - 73.0 * 0.8).abs() < 1e-6,
+        "Damp tick 1 hip kp should step immediately to 80% of active infer_kp=73.0 (58.4), got {}",
         damp_tick0_cmd.0[0].kp
     );
 
@@ -2056,4 +2062,208 @@ fn dart_parity_arbiter_expiry_preserves_wheel_balance_and_hard_stop_resumes_dire
             "resuming inside Walking must clear force_wheel_stop directly without re-running 0.5s entry blend (got max wheel dq={max_wheel_dq})"
         );
     }
+}
+
+#[test]
+fn p0_dart_safety_parity_red_estop_r1_l1_settle_soft_trip_and_low_voltage() {
+    let mock_state = Arc::new(Mutex::new(SharedMockState::default()));
+    let mut engine = BrainEngine::new(
+        Box::new(ControllableHal::new(true, mock_state.clone())),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    load_baseline_packages(&mut engine);
+
+    let mut now_us = 10_000u64;
+    let tick4 = |eng: &mut BrainEngine, t: &mut u64| {
+        for _ in 0..4 {
+            *t += 5_000;
+            eng.tick_200hz(*t);
+        }
+    };
+
+    // ── 1. Red E-stop aborts active Recovery & clears fault; H requires low->high re-arm ──
+    let rec_token = engine.recovery.enter("op-rec-estop", true, now_us).unwrap();
+    engine
+        .recovery
+        .enable(&rec_token, doso_core::JointVec16::zero(), now_us)
+        .unwrap();
+    tick4(&mut engine, &mut now_us);
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Recovery);
+
+    // gRPC damp() must also abort active Recovery instead of being overwritten back to Recovery
+    engine.damp().unwrap();
+    tick4(&mut engine, &mut now_us);
+    assert!(!engine.recovery.selected());
+    assert_ne!(engine.status_snapshot(now_us).fsm_state, FsmState::Recovery);
+
+    // Enter Recovery again and hit YunZhuo Red E-stop
+    let rec_token2 = engine.recovery.enter("op-rec-red", true, now_us).unwrap();
+    engine
+        .recovery
+        .enable(&rec_token2, doso_core::JointVec16::zero(), now_us)
+        .unwrap();
+    mock_state.lock().unwrap().pad = RemotePadState {
+        active: true,
+        h_enabled: Some(true),
+        damp_btn: true,
+        ..RemotePadState::default()
+    };
+    tick4(&mut engine, &mut now_us);
+    assert!(!engine.recovery.selected());
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Grounded);
+    assert!(!engine.status_snapshot(now_us).motor_output_enabled);
+    mock_state.lock().unwrap().pad.damp_btn = false;
+
+    // Cycle H low -> high to arm and stand up
+    mock_state.lock().unwrap().pad.h_enabled = Some(false);
+    tick4(&mut engine, &mut now_us);
+    mock_state.lock().unwrap().pad.h_enabled = Some(true);
+    tick4(&mut engine, &mut now_us);
+    assert!(engine.status_snapshot(now_us).motor_output_enabled);
+    mock_state.lock().unwrap().pad.l1 = true;
+    now_us += 5_000;
+    engine.tick_200hz(now_us);
+    mock_state.lock().unwrap().pad.l1 = false;
+    for _ in 0..=155 {
+        tick4(&mut engine, &mut now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+
+    // ── 2. Walking + L1/R1 settle guard (`wheel < 0.5 rad/s` & `gyro < 0.15 rad/s` for 300ms) ──
+    mock_state.lock().unwrap().pad.ly = 0.6;
+    for _ in 0..30 {
+        tick4(&mut engine, &mut now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+
+    // Pressing L1 while stick is deflected MUST be ignored (stays Walking, no abrupt Kp=200 lockup)
+    mock_state.lock().unwrap().pad.l1 = true;
+    tick4(&mut engine, &mut now_us);
+    mock_state.lock().unwrap().pad.l1 = false;
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+
+    // Release stick, keep wheels rolling fast (dq = 2.0 rad/s), press R1 -> must wait to settle!
+    mock_state.lock().unwrap().pad.ly = 0.0;
+    tick4(&mut engine, &mut now_us);
+    let mut rolling_proprio = *engine.latest_proprio();
+    rolling_proprio.joints[12].dq = 2.0;
+    mock_state.lock().unwrap().pad.r1 = true;
+    for _ in 0..4 {
+        now_us += 5_000;
+        engine.inject_sim_state(rolling_proprio);
+        engine.tick_200hz(now_us);
+    }
+    mock_state.lock().unwrap().pad.r1 = false;
+    for _ in 0..10 {
+        for _ in 0..4 {
+            now_us += 5_000;
+            engine.inject_sim_state(rolling_proprio);
+            engine.tick_200hz(now_us);
+        }
+    }
+    assert_eq!(
+        engine.status_snapshot(now_us).fsm_state,
+        FsmState::Walking,
+        "R1 while wheels still rolling (>0.5 rad/s) must wait for settle and never Damp"
+    );
+
+    // Now wheels & gyro are stationary -> after 15 ticks (300ms), smoothly transitions to StandUp
+    let mut settled_proprio = *engine.latest_proprio();
+    for j in &mut settled_proprio.joints {
+        j.dq = 0.0;
+    }
+    settled_proprio.imu.gyro_rad_s = [0.0; 3];
+    for _ in 0..20 {
+        for _ in 0..4 {
+            now_us += 5_000;
+            engine.inject_sim_state(settled_proprio);
+            engine.tick_200hz(now_us);
+        }
+    }
+    assert_eq!(
+        engine.status_snapshot(now_us).fsm_state,
+        FsmState::Transitioning,
+        "settled R1 in Walking must transition into fixed StandUp"
+    );
+    for _ in 0..=155 {
+        tick4(&mut engine, &mut now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+
+    // ── 3. TiltExceeded soft-trip holds pure passive damping (kp == 0.0), ZERO 100% Kp rebound! ──
+    let mut tilted = *engine.latest_proprio();
+    tilted.imu.projected_gravity = [1.0, 0.0, 0.0];
+    for _ in 0..4 {
+        now_us += 5_000;
+        engine.inject_sim_state(tilted);
+        engine.tick_200hz(now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Damping);
+    for tick_idx in 0..10 {
+        for _ in 0..4 {
+            now_us += 5_000;
+            engine.tick_200hz(now_us);
+            let cmd = mock_state.lock().unwrap().last_cmd;
+            for j in 0..12 {
+                assert_eq!(
+                    cmd.0[j].kp, 0.0,
+                    "soft-trip damp tick {tick_idx} joint {j} must NEVER spike Kp back above 0.0 (got {})",
+                    cmd.0[j].kp
+                );
+            }
+        }
+    }
+    // Red button clears the TiltExceeded fault latch from transmitter without needing gRPC
+    mock_state.lock().unwrap().pad.damp_btn = true;
+    tick4(&mut engine, &mut now_us);
+    mock_state.lock().unwrap().pad.damp_btn = false;
+    assert!(!engine.status_snapshot(now_us).critical_motor_fault);
+    assert!(!engine.status_snapshot(now_us).motor_output_enabled);
+
+    // ── 4. Low-voltage (<42.0V for 1s) triggers graceful SitDown -> Grounded -> disable ──
+    mock_state.lock().unwrap().pad.h_enabled = Some(false);
+    tick4(&mut engine, &mut now_us);
+    mock_state.lock().unwrap().pad.h_enabled = Some(true);
+    tick4(&mut engine, &mut now_us);
+    mock_state.lock().unwrap().pad.l1 = true;
+    now_us += 5_000;
+    engine.tick_200hz(now_us);
+    mock_state.lock().unwrap().pad.l1 = false;
+    for _ in 0..=155 {
+        tick4(&mut engine, &mut now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+
+    let mut low_v = *engine.latest_proprio();
+    for j in &mut low_v.joints {
+        j.vbus_v = 41.5;
+    }
+    for _ in 0..55 {
+        for _ in 0..4 {
+            now_us += 5_000;
+            engine.inject_sim_state(low_v);
+            engine.tick_200hz(now_us);
+        }
+    }
+    assert_eq!(
+        engine.status_snapshot(now_us).fsm_state,
+        FsmState::Transitioning,
+        "sustained <42.0V must initiate graceful SitDown"
+    );
+    for _ in 0..170 {
+        for _ in 0..4 {
+            now_us += 5_000;
+            engine.inject_sim_state(low_v);
+            engine.tick_200hz(now_us);
+        }
+    }
+    let after_lv = engine.status_snapshot(now_us);
+    assert_eq!(after_lv.fsm_state, FsmState::Grounded);
+    assert!(
+        !after_lv.motor_output_enabled,
+        "low-voltage graceful SitDown must disable motors upon reaching Grounded"
+    );
 }

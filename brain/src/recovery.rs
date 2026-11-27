@@ -234,6 +234,13 @@ impl RecoveryRuntime {
         if !self.selected || token.is_empty() || token != self.session_token {
             bail!("Recovery session mismatch");
         }
+        self.force_abort();
+        Ok(())
+    }
+
+    /// Unconditionally aborts any active Recovery session (used by hardware Red E-stop,
+    /// `Damp`, `clear_motor_fault`, and graceful shutdown).
+    pub fn force_abort(&mut self) {
         self.selected = false;
         self.phase = RecoveryPhase::Disabled;
         self.session_token.clear();
@@ -242,7 +249,6 @@ impl RecoveryRuntime {
         self.recovering_ticks = 0;
         self.phase_ticks = 0;
         self.motor_disable_confirmed = true;
-        Ok(())
     }
 
     /// 50Hz tick while selected; returns `Some(MitCmd16)` when motors should be driven, or `Err` on expiry/timeout/fault.

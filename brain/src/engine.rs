@@ -24,6 +24,24 @@ const DAMP_LEG_VEL_THRESH_RAD_S: f64 = 0.15;
 const DAMP_WHEEL_VEL_THRESH_RAD_S: f64 = 0.25;
 const DAMP_GYRO_THRESH_RAD_S: f64 = 0.15;
 
+/// Walking -> StandUp settle thresholds matching legacy Dart `real_control_dog.dart:192-196`.
+const STAND_UP_SETTLE_WHEEL_MAX_RAD_S: f64 = 0.5;
+const STAND_UP_SETTLE_GYRO_MAX_RAD_S: f64 = 0.15;
+const STAND_UP_SETTLE_REQUIRED_TICKS: usize = 15; // 300ms @ 50Hz
+const STAND_UP_SETTLE_TIMEOUT_TICKS: usize = 100; // 2.0s @ 50Hz
+
+/// Battery low-voltage protection matching legacy Dart `thunder.dart:1401-1434`.
+const LOW_VOLTAGE_THRESHOLD_V: f32 = 42.0;
+const LOW_VOLTAGE_DEBOUNCE_TICKS: usize = 50; // 1.0s continuous @ 50Hz
+const LOW_VOLTAGE_SIT_TIMEOUT_TICKS: usize = 400; // 8.0s @ 50Hz
+
+#[derive(Debug, Clone, Copy)]
+struct PendingWalkStandUp {
+    button: &'static str,
+    stable_ticks: usize,
+    waited_ticks: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(i32)]
 pub enum SpeedMode {
@@ -152,8 +170,12 @@ pub struct BrainEngine {
     prev_pad_l1: bool,
     prev_pad_l2: bool,
     prev_pad_r1: bool,
+    prev_pad_red: bool,
     prev_yunzhuo_h: Option<bool>,
     yunzhuo_h_saw_low: bool,
+    pending_walk_stand_up: Option<PendingWalkStandUp>,
+    low_voltage_ticks: usize,
+    low_voltage_shutdown_ticks: Option<usize>,
     tick_counter: u64,
 }
 
@@ -194,8 +216,12 @@ impl BrainEngine {
             prev_pad_l1: false,
             prev_pad_l2: false,
             prev_pad_r1: false,
+            prev_pad_red: false,
             prev_yunzhuo_h: None,
             yunzhuo_h_saw_low: false,
+            pending_walk_stand_up: None,
+            low_voltage_ticks: 0,
+            low_voltage_shutdown_ticks: None,
             tick_counter: 0,
         }
     }
@@ -481,6 +507,9 @@ impl BrainEngine {
         self.walk_cmd = WalkCommand::default();
         self.force_wheel_stop = false;
         self.transition_task = None;
+        self.pending_walk_stand_up = None;
+        self.low_voltage_ticks = 0;
+        self.low_voltage_shutdown_ticks = None;
         self.grounded_hold_pose = None;
         self.last_active_mit = None;
         if self.fsm != FsmState::External && self.fsm != FsmState::Recovery {
@@ -495,8 +524,12 @@ impl BrainEngine {
         self.walk_cmd = WalkCommand::default();
         self.force_wheel_stop = false;
         self.transition_task = None;
+        self.pending_walk_stand_up = None;
+        self.low_voltage_ticks = 0;
+        self.low_voltage_shutdown_ticks = None;
         self.grounded_hold_pose = None;
         self.last_active_mit = None;
+        self.recovery.force_abort();
         self.external = ExternalSessionState::default();
         self.fsm = FsmState::Grounded;
         tracing::info!("Motor fault latch cleared; FSM reset to Grounded");
@@ -546,6 +579,7 @@ impl BrainEngine {
     ) {
         self.walk_cmd = WalkCommand::default();
         self.force_wheel_stop = false;
+        self.pending_walk_stand_up = None;
         self.grounded_hold_pose = None;
         self.trace_tick_counter = 0;
         self.fsm = FsmState::Transitioning;
@@ -582,6 +616,7 @@ impl BrainEngine {
     fn begin_sit_down_from(&mut self, start: JointVec16, target: JointVec16, total: usize) {
         self.walk_cmd = WalkCommand::default();
         self.force_wheel_stop = false;
+        self.pending_walk_stand_up = None;
         self.grounded_hold_pose = None;
         self.trace_tick_counter = 0;
         self.fsm = FsmState::Transitioning;
@@ -644,7 +679,32 @@ impl BrainEngine {
         Ok(())
     }
 
+    /// Initiates graceful SitDown (or fallback Damp) on SIGTERM/SIGINT while the RT loop is
+    /// still active. Returns `true` when motors are currently enabled and the caller should wait
+    /// for `Grounded` before disabling motors and stopping the RT loop.
+    pub fn begin_graceful_shutdown(&mut self) -> bool {
+        self.recovery.force_abort();
+        self.external = ExternalSessionState::default();
+        self.pending_walk_stand_up = None;
+        self.arbiter.force_revoke();
+        self.walk_cmd = WalkCommand::default();
+        self.force_wheel_stop = false;
+        if !self.safety.motor_output_enabled() {
+            return false;
+        }
+        if self.fsm == FsmState::Grounded {
+            return true;
+        }
+        if self.fsm != FsmState::Damping && self.sit_down().is_err() {
+            self.enter_damp();
+        }
+        true
+    }
+
     fn enter_damp(&mut self) {
+        self.recovery.force_abort();
+        self.external = ExternalSessionState::default();
+        self.pending_walk_stand_up = None;
         if self.fsm == FsmState::Damping
             || (self.fsm == FsmState::Grounded && !self.safety.motor_output_enabled())
         {
@@ -654,6 +714,8 @@ impl BrainEngine {
         self.walk_cmd = WalkCommand::default();
         self.force_wheel_stop = false;
         self.grounded_hold_pose = None;
+        // Never keep re-sending stale high-Kp Walking/Standing frames on intermediate 200Hz ticks.
+        self.last_active_mit = None;
         self.fsm = FsmState::Damping;
         tracing::info!("Entered analytic Damping soft-stop");
         self.transition_task = Some(TransitionTask::Damp {
@@ -666,6 +728,138 @@ impl BrainEngine {
             settle_counts: DAMP_SETTLE_COUNTS,
             post_ramp_ticks: 0,
         });
+    }
+
+    /// Enters Damping directly at `kp = 0` (passive damping) after `SafetyGate::trip_into_soft_damp`
+    /// has already dispatched `passive_damping_frame`. Prevents the `kp=0 -> 100% entry_kp -> 0`
+    /// torque rebound during a tilt/fall trip while still waiting for stationary settle before cut.
+    fn enter_passive_damp_settle(&mut self, proprio: &ProprioFrame) {
+        self.recovery.force_abort();
+        self.external = ExternalSessionState::default();
+        self.pending_walk_stand_up = None;
+        self.arbiter.force_revoke();
+        self.walk_cmd = WalkCommand::default();
+        self.force_wheel_stop = false;
+        self.grounded_hold_pose = None;
+        self.fsm = FsmState::Damping;
+        let (stand_kp, stand_kd) = self.active_stand_gains();
+        let _ = stand_kp;
+        let damp_kd = Self::build_damp_kd(&stand_kd, self.safety.config().damp_kd_wheel);
+        self.transition_task = Some(TransitionTask::Damp {
+            entry: proprio.positions().discard_wheels(),
+            entry_kp: JointVec16::zero(),
+            entry_kd: damp_kd,
+            tick: DAMP_RAMP_COUNTS,
+            ramp_counts: DAMP_RAMP_COUNTS,
+            settled_ticks: 0,
+            settle_counts: DAMP_SETTLE_COUNTS,
+            post_ramp_ticks: 0,
+        });
+        self.last_active_mit = Some((
+            self.safety.passive_damping_frame(proprio),
+            MitDispatchMode::ProtectiveDamp,
+        ));
+    }
+
+    fn request_walk_stand_up_after_settle(&mut self, button: &'static str, stick_active: bool) {
+        if stick_active || !self.walk_cmd.is_zero() {
+            tracing::warn!(
+                button,
+                "{button} ignored while controller/walk command is non-zero — release the stick first"
+            );
+            return;
+        }
+        if self.pending_walk_stand_up.is_some() {
+            tracing::info!(
+                button,
+                "{button} standUp already waiting for robot to settle"
+            );
+            return;
+        }
+        tracing::info!(
+            button,
+            wheel_max = STAND_UP_SETTLE_WHEEL_MAX_RAD_S,
+            gyro_max = STAND_UP_SETTLE_GYRO_MAX_RAD_S,
+            "{button} -> waiting for zero-command settle before fixed StandUp"
+        );
+        self.pending_walk_stand_up = Some(PendingWalkStandUp {
+            button,
+            stable_ticks: 0,
+            waited_ticks: 0,
+        });
+    }
+
+    fn is_walk_settle_stationary(proprio: &ProprioFrame) -> bool {
+        let wheels_ok = proprio.joints[WHEEL_START_INDEX..NUM_JOINTS]
+            .iter()
+            .all(|j| j.dq.is_finite() && j.dq.abs() < STAND_UP_SETTLE_WHEEL_MAX_RAD_S);
+        let gyro_ok = proprio
+            .imu
+            .gyro_rad_s
+            .iter()
+            .all(|&g| g.is_finite() && g.abs() < STAND_UP_SETTLE_GYRO_MAX_RAD_S);
+        wheels_ok && gyro_ok
+    }
+
+    fn tick_low_voltage_protection(&mut self, proprio: &ProprioFrame) {
+        if let Some(elapsed) = self.low_voltage_shutdown_ticks.as_mut() {
+            if self.fsm == FsmState::Grounded || !self.safety.motor_output_enabled() {
+                if self.safety.motor_output_enabled() {
+                    tracing::error!("Low voltage: reached Grounded, disabling motors");
+                    let _ = self.disable_motors(false);
+                }
+                self.low_voltage_shutdown_ticks = None;
+                self.low_voltage_ticks = 0;
+            } else if *elapsed >= LOW_VOLTAGE_SIT_TIMEOUT_TICKS {
+                tracing::error!("Low voltage: Grounded timeout (8s), force disabling motors");
+                let _ = self.disable_motors(false);
+                self.low_voltage_shutdown_ticks = None;
+                self.low_voltage_ticks = 0;
+            } else {
+                *elapsed += 1;
+            }
+            return;
+        }
+
+        if !self.safety.motor_output_enabled() {
+            self.low_voltage_ticks = 0;
+            return;
+        }
+
+        let min_vbus = proprio
+            .joints
+            .iter()
+            .filter(|j| j.online && j.vbus_v.is_finite() && j.vbus_v > 1.0)
+            .map(|j| j.vbus_v)
+            .fold(None::<f32>, |acc, v| Some(acc.map_or(v, |cur| cur.min(v))));
+
+        if let Some(v) = min_vbus {
+            if v < LOW_VOLTAGE_THRESHOLD_V {
+                self.low_voltage_ticks += 1;
+                if self.low_voltage_ticks >= LOW_VOLTAGE_DEBOUNCE_TICKS {
+                    tracing::error!(
+                        vbus_min_v = v,
+                        threshold_v = LOW_VOLTAGE_THRESHOLD_V,
+                        fsm = ?self.fsm,
+                        "LOW VOLTAGE: initiating graceful SitDown -> motor disable"
+                    );
+                    self.low_voltage_ticks = 0;
+                    if self.fsm == FsmState::Grounded {
+                        let _ = self.disable_motors(false);
+                    } else {
+                        self.recovery.force_abort();
+                        self.external = ExternalSessionState::default();
+                        self.pending_walk_stand_up = None;
+                        if self.fsm != FsmState::Damping && self.sit_down().is_err() {
+                            self.enter_damp();
+                        }
+                        self.low_voltage_shutdown_ticks = Some(0);
+                    }
+                }
+                return;
+            }
+        }
+        self.low_voltage_ticks = 0;
     }
 
     fn is_proprio_stationary(proprio: &ProprioFrame) -> bool {
@@ -721,13 +915,9 @@ impl BrainEngine {
                     tracing::warn!(
                         ?reason,
                         prev_fsm = ?self.fsm,
-                        "SafetyGate soft-tripped; entering Damping before motor disable"
+                        "SafetyGate soft-tripped; holding passive damping until stationary before motor disable"
                     );
-                    self.enter_damp();
-                    self.last_active_mit = Some((
-                        self.safety.passive_damping_frame(proprio),
-                        MitDispatchMode::ProtectiveDamp,
-                    ));
+                    self.enter_passive_damp_settle(proprio);
                 } else {
                     tracing::warn!(
                         ?reason,
@@ -962,32 +1152,66 @@ impl BrainEngine {
             let rising_l1 = pad.l1 && !self.prev_pad_l1;
             let rising_l2 = pad.l2 && !self.prev_pad_l2;
             let rising_r1 = pad.r1 && !self.prev_pad_r1;
+            let rising_red = pad.damp_btn && !self.prev_pad_red;
             self.prev_pad_l1 = pad.l1;
             self.prev_pad_l2 = pad.l2;
             self.prev_pad_r1 = pad.r1;
+            self.prev_pad_red = pad.damp_btn;
 
             let stick_active = pad.lx.abs() > 0.10
                 || pad.ly.abs() > 0.10
                 || pad.rx.abs() > 0.10
                 || pad.ry.abs() > 0.10;
-            let damp_requested = (pad.damp_btn || rising_r1)
-                && self.fsm != FsmState::Damping
-                && (self.fsm != FsmState::Grounded || self.safety.motor_output_enabled());
-            let remote_action = damp_requested || rising_l1 || rising_l2 || stick_active;
+            let red_estop_active = pad.damp_btn
+                && (rising_red
+                    || self.safety.motor_output_enabled()
+                    || self.safety.latched_fault().is_some()
+                    || self.recovery.selected()
+                    || self.external.active);
+            let stand_up_button = if rising_l1 {
+                Some("L1")
+            } else if rising_r1 {
+                Some("R1")
+            } else {
+                None
+            };
+            let remote_action =
+                red_estop_active || rising_l1 || rising_l2 || rising_r1 || stick_active;
 
-            if remote_action {
+            if stick_active && self.pending_walk_stand_up.take().is_some() {
+                tracing::info!(
+                    "Pending walk StandUp cancelled — controller command resumed before robot settled"
+                );
+            }
+
+            if remote_action && !red_estop_active {
                 self.arbiter.preempt_yunzhuo(now_us);
             }
-            if damp_requested {
-                self.enter_damp();
-            } else if rising_l1
-                && (self.fsm == FsmState::Grounded
-                    || self.fsm == FsmState::Walking
+            if red_estop_active {
+                // Match legacy Dart `real_control_dog.dart:487-496`:
+                // Red button is an instant hardware E-stop: immediately disables motors with
+                // `clear_errors = true`, clears latched safety faults, aborts Recovery/External,
+                // and requires cycling H low -> high before re-enabling.
+                tracing::warn!(
+                    fsm = ?self.fsm,
+                    "YunZhuo RED E-STOP -> immediate disable_motors(clear_errors=true) & fault clear"
+                );
+                if let Err(err) = self.clear_motor_fault() {
+                    tracing::warn!(error = %err, "Red E-stop clear_motor_fault failed");
+                }
+                if pad.h_enabled.is_some() {
+                    self.yunzhuo_h_saw_low = false;
+                }
+            } else if let Some(button) = stand_up_button {
+                if self.fsm == FsmState::Walking {
+                    self.request_walk_stand_up_after_settle(button, stick_active);
+                } else if self.fsm == FsmState::Grounded
                     || (self.fsm == FsmState::Transitioning
-                        && matches!(self.transition_task, Some(TransitionTask::Gesture(_)))))
-            {
-                if let Err(err) = self.stand_up() {
-                    tracing::warn!(error = %err, fsm = ?self.fsm, "YunZhuo L1 stand_up refused");
+                        && matches!(self.transition_task, Some(TransitionTask::Gesture(_))))
+                {
+                    if let Err(err) = self.stand_up() {
+                        tracing::warn!(error = %err, fsm = ?self.fsm, button, "YunZhuo stand_up refused");
+                    }
                 }
             } else if rising_l2
                 && (self.fsm == FsmState::Standing
@@ -999,7 +1223,7 @@ impl BrainEngine {
                         )))
             {
                 if let Err(err) = self.sit_down() {
-                    tracing::warn!(error = %err, fsm = ?self.fsm, "YunZhuo L2 sit_down refused");
+                    tracing::warn!(error = %err, "YunZhuo L2 sit_down refused");
                 }
             } else if (self.fsm == FsmState::Standing
                 || self.fsm == FsmState::Walking
@@ -1051,8 +1275,10 @@ impl BrainEngine {
             self.prev_pad_l1 = false;
             self.prev_pad_l2 = false;
             self.prev_pad_r1 = false;
+            self.prev_pad_red = false;
             self.prev_yunzhuo_h = None;
             self.yunzhuo_h_saw_low = false;
+            self.pending_walk_stand_up = None;
         }
         // Match legacy Dart `ControlArbiter`: ownership expiry only releases owner and
         // zeroes stale velocity commands; it never sets `force_wheel_stop` (reserved for
@@ -1180,6 +1406,7 @@ impl BrainEngine {
         }
 
         // 3. 50Hz Built-in FSM transitions & Locomotion
+        self.tick_low_voltage_protection(&proprio);
         let bh_cmd = self.height.tick_height(0.02);
         let (stand_kp, stand_kd) = self.active_stand_gains();
         let (infer_kp, infer_kd) = self.active_infer_gains();
@@ -1352,6 +1579,11 @@ impl BrainEngine {
                             settle_counts,
                             post_ramp_ticks,
                         } => {
+                            // Match legacy Dart `GainManager.advanceDampRamp`: increment `tick`
+                            // before computing `t` so tick 1 immediately steps down to 80% Kp
+                            // (0.8 -> 0.6 -> 0.4 -> 0.2 -> 0.0) and settle counting only begins
+                            // once Kp == 0.0.
+                            *tick = tick.saturating_add(1);
                             let t = if *ramp_counts == 0 {
                                 1.0
                             } else {
@@ -1373,7 +1605,6 @@ impl BrainEngine {
                                 .dispatch_protective_damp_checked(&proprio, now_us, &cmd)
                                 .is_ok()
                             {
-                                *tick += 1;
                                 let mut finished = false;
                                 if *tick >= *ramp_counts {
                                     *post_ramp_ticks += 1;
@@ -1519,6 +1750,54 @@ impl BrainEngine {
                 );
             }
             FsmState::Walking => {
+                // Evaluate pending L1/R1 Walking -> StandUp settle guard (matching Dart
+                // `real_control_dog.dart:657-729`: 300ms with wheel < 0.5 rad/s and gyro < 0.15 rad/s).
+                if let Some(mut pending) = self.pending_walk_stand_up.take() {
+                    if !self.walk_cmd.is_zero() {
+                        tracing::info!(
+                            button = pending.button,
+                            "Pending walk StandUp cancelled — walk command non-zero"
+                        );
+                    } else {
+                        pending.waited_ticks += 1;
+                        if Self::is_walk_settle_stationary(&proprio) {
+                            pending.stable_ticks += 1;
+                        } else {
+                            pending.stable_ticks = 0;
+                        }
+                        if pending.stable_ticks >= STAND_UP_SETTLE_REQUIRED_TICKS {
+                            tracing::info!(
+                                button = pending.button,
+                                "{} settled -> starting fixed StandUp",
+                                pending.button
+                            );
+                            if let Err(err) = self.stand_up() {
+                                tracing::warn!(error = %err, button = pending.button, "Settled walk StandUp refused");
+                            }
+                        } else if pending.waited_ticks >= STAND_UP_SETTLE_TIMEOUT_TICKS {
+                            tracing::warn!(
+                                button = pending.button,
+                                "{} standUp settle timeout (2s) — keeping ONNX zero-command balance",
+                                pending.button
+                            );
+                        } else {
+                            self.pending_walk_stand_up = Some(pending);
+                        }
+                    }
+                }
+                if self.fsm != FsmState::Walking {
+                    self.record_history(
+                        now_us,
+                        &proprio,
+                        prev_action,
+                        self.last_commanded_pose,
+                        stand_kp,
+                        stand_kd,
+                        Vec::new(),
+                    );
+                    return;
+                }
+
                 let walk_cmd = self.walk_cmd;
                 let entry_pose = self.walk_entry_pose;
                 let entry_frame = self.walk_entry_frame;

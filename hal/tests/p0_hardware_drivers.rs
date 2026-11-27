@@ -452,14 +452,20 @@ fn yunzhuo_arm_instant_exit_ramps_speed_scale_buttons_and_watchdog() {
     assert!(!h_just_on.standup_triggered);
     assert!(!h_just_on.direction_armed);
 
-    // Toggling L1 (true->false), L2 (false->true), R1 (false->true) while H is enabled triggers one-shot edges
+    // Toggling L1 (true->false), L2 (false->true), R1 (false->true) while H is enabled triggers one-shot edges.
+    // Matching legacy Dart `real_control_dog.dart`: R1 requests StandUp (NOT damp_triggered); only Red sets damp_triggered.
     yz.l1 = false;
     yz.l2 = true;
     yz.r1 = true;
     let edges = sm.update(&yz, t_btn + 40_000);
     assert!(edges.standup_triggered);
     assert!(edges.sitdown_triggered);
-    assert!(edges.damp_triggered);
+    assert!(edges.pad.r1);
+    assert!(!edges.damp_triggered);
+
+    yz.red = true;
+    let red_snap = sm.update(&yz, t_btn + 60_000);
+    assert!(red_snap.damp_triggered && red_snap.pad.damp_btn);
 
     unreachable_check_edges(&mut sm);
 }
@@ -472,6 +478,7 @@ fn unreachable_check_edges(sm: &mut YunZhuoModeStateMachine) {
     let first = sm.update(&s, 10_000);
     assert!(!first.standup_triggered);
     assert!(!first.sitdown_triggered);
+    assert!(!first.pad.r1);
     assert!(!first.damp_triggered);
 
     // Flip L1 (true -> false), L2 (false -> true), R1 (false -> true)
@@ -481,13 +488,13 @@ fn unreachable_check_edges(sm: &mut YunZhuoModeStateMachine) {
     let flipped = sm.update(&s, 30_000);
     assert!(flipped.standup_triggered && flipped.pad.l1);
     assert!(flipped.sitdown_triggered && flipped.pad.l2);
-    assert!(flipped.damp_triggered && flipped.pad.r1);
+    assert!(flipped.pad.r1 && !flipped.damp_triggered);
 
     // Holding same switch positions on next frame does NOT re-trigger
     let held = sm.update(&s, 50_000);
     assert!(!held.standup_triggered && !held.pad.l1);
     assert!(!held.sitdown_triggered && !held.pad.l2);
-    assert!(!held.damp_triggered && !held.pad.r1);
+    assert!(!held.pad.r1 && !held.damp_triggered);
 
     // Enter Dog, then trigger >150ms watchdog frame loss -> resets to Neutral!
     for step in 0..=6 {
