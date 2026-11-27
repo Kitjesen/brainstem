@@ -7,6 +7,9 @@ pub use engine::{
     BodyHeightState, BrainEngine, BrainStatusSnapshot, ExternalSessionState, HistoryFrameSnapshot,
     SpeedMode,
 };
-pub use gestures::{GestureCatalog, GestureClip, GestureKeyframe};
+pub use gestures::{
+    GestureCatalog, GestureClip, GestureKeyframe, GesturePose, DEFAULT_GESTURES_DIR,
+    LEGACY_GESTURES_DIR, LIBRARY_STAND_CLIP_NAMES,
+};
 pub use handover::{blend_walk_entry, BodyHeightController};
 pub use recovery::{RecoveryPhase, RecoveryRuntime, RecoverySnapshot};

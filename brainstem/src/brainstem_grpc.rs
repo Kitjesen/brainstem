@@ -60,7 +60,10 @@ fn control_status_from_guard(
         lease_remaining_ms: st.lease_remaining_ms,
         last_accepted_sequence: st.last_accepted_sequence,
         last_decision,
-        ready_for_walk: st.fsm_state == FsmState::Standing || st.fsm_state == FsmState::Walking,
+        ready_for_walk: st.fsm_state == FsmState::Standing
+            || st.fsm_state == FsmState::Walking
+            || (st.fsm_state == FsmState::Transitioning
+                && st.transition == BodyTransitionKind::Gesture),
         owner_id: st.source_owner_id,
         accepted_count: st.accepted_count,
         rejected_count: st.rejected_count,
@@ -789,16 +792,12 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         let guard = self.shared.engine.lock().unwrap();
         let gestures = guard
             .gestures
-            .names()
+            .listed_clips()
             .into_iter()
-            .filter_map(|n| {
-                let c = guard.gestures.get(&n)?;
-                let counts: usize = c.keyframes.iter().map(|k| k.counts).sum();
-                Some(rpc::GestureInfo {
-                    name: c.name.clone(),
-                    description: c.description.clone(),
-                    duration_ms: (counts * 20) as i32,
-                })
+            .map(|c| rpc::GestureInfo {
+                name: c.name.clone(),
+                description: c.description.clone(),
+                duration_ms: c.duration_ms(),
             })
             .collect();
         Ok(Response::new(rpc::GestureList { gestures }))

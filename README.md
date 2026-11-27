@@ -16,6 +16,7 @@ brainstem/
 ├── brain/                      # L4 (doso-brain) 200Hz/50Hz 主控、动作库、站高、11 阶段跌倒恢复
 ├── brainstem/                  # (doso-brainstem) 单进程服务 (:5052 / :5054 / :13145 / :13146 / SHM)
 ├── cli/                        # (doso-cli) 策略校验、热推送与一键回滚 CLI
+├── data/gestures/              # 35 套 Thunder V4 站姿稀疏关键帧动作库 (library.json + index.json)
 ├── deploy/                     # 板端 /opt/doso + /etc/doso + Core 4-5 硬实时配置
 ├── models/packages/            # 4 套声明式基准策略包 (flat_w5 / stairs_cts_v39 / height_v2 / recovery_v89)
 └── tools/export_doso_policy.py # 一条命令自动嗅探 ONNX -> 生成 Golden -> 零重启热推送

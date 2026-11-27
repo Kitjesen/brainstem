@@ -13,7 +13,7 @@ use doso_policy::{
 use doso_safety::{SafetyConfig, SafetyGate};
 use serde::{Deserialize, Serialize};
 
-use crate::gestures::{GestureCatalog, GesturePlayer};
+use crate::gestures::{GestureCatalog, GestureClip, GesturePlayer, GesturePose};
 use crate::handover::{blend_walk_entry, BodyHeightController};
 use crate::recovery::{RecoveryRuntime, RecoverySnapshot};
 
@@ -83,6 +83,13 @@ pub struct BrainStatusSnapshot {
     pub active_profile: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MitDispatchMode {
+    Normal { enforce_tilt: bool },
+    ProtectiveDamp,
+    Gesture,
+}
+
 enum TransitionTask {
     StandUp {
         start: JointVec16,
@@ -132,8 +139,8 @@ pub struct BrainEngine {
     last_commanded_pose: JointVec16,
     last_commanded_kp: JointVec16,
     last_commanded_kd: JointVec16,
-    /// Cached `(cmd, is_protective_damp, enforce_tilt)` re-dispatched on 200Hz non-policy ticks.
-    last_active_mit: Option<(MitCmd16, bool, bool)>,
+    /// Cached `(cmd, dispatch_mode)` re-dispatched on 200Hz non-policy ticks.
+    last_active_mit: Option<(MitCmd16, MitDispatchMode)>,
     grounded_hold_pose: Option<JointVec16>,
     trace_tick_counter: u64,
     latest_proprio: ProprioFrame,
@@ -258,8 +265,8 @@ impl BrainEngine {
         self.sync_height_spec();
         self.height.clear_handover();
         if let Some(pkg) = self.policies.active() {
-            self.gestures =
-                GestureCatalog::with_builtins(&pkg.graph.manifest().kinematics.standing_pose);
+            self.gestures
+                .reanchor_builtins(&pkg.graph.manifest().kinematics.standing_pose);
         }
         Ok(active)
     }
@@ -497,9 +504,11 @@ impl BrainEngine {
     }
 
     pub fn stand_up(&mut self) -> Result<()> {
-        if self.fsm != FsmState::Grounded && self.fsm != FsmState::Walking {
+        let is_gesture = self.fsm == FsmState::Transitioning
+            && matches!(self.transition_task, Some(TransitionTask::Gesture(_)));
+        if self.fsm != FsmState::Grounded && self.fsm != FsmState::Walking && !is_gesture {
             bail!(
-                "StandUp requires Grounded or Walking state (current={:?})",
+                "StandUp requires Grounded, Walking, or active Gesture state (current={:?})",
                 self.fsm
             );
         }
@@ -586,10 +595,28 @@ impl BrainEngine {
     }
 
     pub fn sit_down(&mut self) -> Result<()> {
+        if self.fsm == FsmState::Transitioning
+            && matches!(
+                self.transition_task,
+                Some(TransitionTask::StandUp {
+                    pending_sit_down: true,
+                    ..
+                })
+            )
+        {
+            // Already recovering to upright standing before sitting down; ignore duplicate L2.
+            return Ok(());
+        }
+        let is_gesture = self.fsm == FsmState::Transitioning
+            && matches!(self.transition_task, Some(TransitionTask::Gesture(_)));
         let is_stand_up = self.fsm == FsmState::Transitioning
             && matches!(self.transition_task, Some(TransitionTask::StandUp { .. }));
-        if self.fsm != FsmState::Standing && self.fsm != FsmState::Walking && !is_stand_up {
-            bail!("SitDown requires Standing, Walking, or active StandUp transition");
+        if self.fsm != FsmState::Standing
+            && self.fsm != FsmState::Walking
+            && !is_stand_up
+            && !is_gesture
+        {
+            bail!("SitDown requires Standing, Walking, or active StandUp/Gesture transition");
         }
         let kinematics = {
             let Some(pkg) = self.policies.active() else {
@@ -598,7 +625,8 @@ impl BrainEngine {
             pkg.graph.manifest().kinematics.clone()
         };
         let start = self.latest_proprio.positions().discard_wheels();
-        if self.fsm == FsmState::Walking {
+        if self.fsm == FsmState::Walking || is_gesture {
+            // Recover smoothly back to upright standing before sitting down.
             let standing_target = JointVec16(kinematics.standing_pose).discard_wheels();
             self.begin_stand_up_from(start, standing_target, kinematics.stand_up_counts, true);
         } else {
@@ -676,7 +704,7 @@ impl BrainEngine {
         );
         match res {
             Ok(()) => {
-                self.last_active_mit = Some((*cmd, false, enforce_tilt));
+                self.last_active_mit = Some((*cmd, MitDispatchMode::Normal { enforce_tilt }));
             }
             Err(reason) => {
                 self.arbiter.force_revoke();
@@ -696,8 +724,10 @@ impl BrainEngine {
                         "SafetyGate soft-tripped; entering Damping before motor disable"
                     );
                     self.enter_damp();
-                    self.last_active_mit =
-                        Some((self.safety.passive_damping_frame(proprio), true, false));
+                    self.last_active_mit = Some((
+                        self.safety.passive_damping_frame(proprio),
+                        MitDispatchMode::ProtectiveDamp,
+                    ));
                 } else {
                     tracing::warn!(
                         ?reason,
@@ -728,7 +758,7 @@ impl BrainEngine {
             .dispatch_protective_damp(self.hal.as_mut(), proprio, now_us, cmd);
         match res {
             Ok(()) => {
-                self.last_active_mit = Some((*cmd, true, false));
+                self.last_active_mit = Some((*cmd, MitDispatchMode::ProtectiveDamp));
             }
             Err(reason) => {
                 tracing::warn!(
@@ -747,17 +777,56 @@ impl BrainEngine {
         res
     }
 
+    fn dispatch_gesture_checked(
+        &mut self,
+        proprio: &ProprioFrame,
+        now_us: u64,
+        cmd: &MitCmd16,
+    ) -> std::result::Result<(), doso_safety::SafetyTripReason> {
+        let res = self
+            .safety
+            .dispatch_gesture_frame(self.hal.as_mut(), proprio, now_us, cmd);
+        if res.is_ok() {
+            self.last_active_mit = Some((*cmd, MitDispatchMode::Gesture));
+        }
+        res
+    }
+
     pub fn play_gesture(&mut self, name: &str) -> Result<()> {
         if self.fsm != FsmState::Standing {
             bail!("PlayGesture requires Standing state");
         }
+        if !self.safety.motor_output_enabled() {
+            bail!("PlayGesture refused: motors are disabled");
+        }
+        if let Some(reason) = self.safety.latched_fault() {
+            bail!("PlayGesture refused: latched safety fault {reason:?}");
+        }
+        if self.arbiter.owner() == ControlOwner::Yunzhuo {
+            bail!("PlayGesture rejected: YUNZHUO owns ControlArbiter");
+        }
+        if self.policies.active().is_none() {
+            bail!("PlayGesture refused: no active locomotion policy loaded");
+        }
+        if GestureClip::is_library_stand_clip(name) {
+            bail!("Gesture '{name}' cannot replace official StandUp");
+        }
         let Some(clip) = self.gestures.get(name).cloned() else {
             bail!("Unknown gesture '{name}'");
         };
+        if clip.start_pose != GesturePose::Standing {
+            bail!(
+                "Gesture '{name}' requires {:?} start pose, not Standing",
+                clip.start_pose
+            );
+        }
         self.fsm = FsmState::Transitioning;
+        if let Some((_, mode)) = &mut self.last_active_mit {
+            *mode = MitDispatchMode::Gesture;
+        }
         self.transition_task = Some(TransitionTask::Gesture(GesturePlayer::start(
             clip,
-            self.last_commanded_pose,
+            self.last_commanded_pose.discard_wheels(),
         )));
         Ok(())
     }
@@ -767,7 +836,10 @@ impl BrainEngine {
             bail!("WalkCommand contains non-finite component");
         }
         let cmd = self.clamp_walk_for_mode(cmd, self.speed_mode);
-        if self.fsm == FsmState::Standing && !cmd.is_zero() {
+        let is_gesture = self.fsm == FsmState::Transitioning
+            && matches!(self.transition_task, Some(TransitionTask::Gesture(_)));
+        if (self.fsm == FsmState::Standing || is_gesture) && !cmd.is_zero() {
+            self.transition_task = None;
             if let Some(pkg) = self.policies.active_mut() {
                 pkg.reset();
             }
@@ -859,12 +931,26 @@ impl BrainEngine {
                 if !h {
                     self.yunzhuo_h_saw_low = true;
                     if self.prev_yunzhuo_h == Some(true) {
+                        tracing::info!(
+                            "YunZhuo H falling edge -> releasing control and disabling motors"
+                        );
                         self.arbiter.release_yunzhuo();
-                        let _ = self.disable_motors(false);
+                        if let Err(err) = self.disable_motors(false) {
+                            tracing::warn!(error = %err, "YunZhuo H disable_motors failed");
+                        }
                     }
+                } else if self.prev_yunzhuo_h.is_none() {
+                    tracing::warn!(
+                        "YunZhuo connected with H already high; toggle H low then high to enable motors"
+                    );
                 } else if self.prev_yunzhuo_h == Some(false) && self.yunzhuo_h_saw_low {
+                    tracing::info!(
+                        "YunZhuo H rising edge -> preempting arbiter and enabling motors"
+                    );
                     self.arbiter.preempt_yunzhuo(now_us);
-                    let _ = self.enable_motors();
+                    if let Err(err) = self.enable_motors() {
+                        tracing::warn!(error = %err, "YunZhuo H enable_motors refused");
+                    }
                 }
                 self.prev_yunzhuo_h = Some(h);
             } else {
@@ -893,17 +979,32 @@ impl BrainEngine {
             }
             if damp_requested {
                 self.enter_damp();
-            } else if rising_l1 && (self.fsm == FsmState::Grounded || self.fsm == FsmState::Walking)
+            } else if rising_l1
+                && (self.fsm == FsmState::Grounded
+                    || self.fsm == FsmState::Walking
+                    || (self.fsm == FsmState::Transitioning
+                        && matches!(self.transition_task, Some(TransitionTask::Gesture(_)))))
             {
-                let _ = self.stand_up();
+                if let Err(err) = self.stand_up() {
+                    tracing::warn!(error = %err, fsm = ?self.fsm, "YunZhuo L1 stand_up refused");
+                }
             } else if rising_l2
                 && (self.fsm == FsmState::Standing
                     || self.fsm == FsmState::Walking
                     || (self.fsm == FsmState::Transitioning
-                        && matches!(self.transition_task, Some(TransitionTask::StandUp { .. }))))
+                        && matches!(
+                            self.transition_task,
+                            Some(TransitionTask::StandUp { .. } | TransitionTask::Gesture(_))
+                        )))
             {
-                let _ = self.sit_down();
-            } else if (self.fsm == FsmState::Standing || self.fsm == FsmState::Walking)
+                if let Err(err) = self.sit_down() {
+                    tracing::warn!(error = %err, fsm = ?self.fsm, "YunZhuo L2 sit_down refused");
+                }
+            } else if (self.fsm == FsmState::Standing
+                || self.fsm == FsmState::Walking
+                || (self.fsm == FsmState::Transitioning
+                    && matches!(self.transition_task, Some(TransitionTask::Gesture(_)))
+                    && stick_active))
                 && (stick_active || self.arbiter.owner() == ControlOwner::Yunzhuo)
             {
                 let lim = self.active_command_limits();
@@ -918,6 +1019,34 @@ impl BrainEngine {
                 });
             }
         } else {
+            // Match legacy Dart `safeEnableRequests` + `hardStopDog`:
+            // losing an active YunZhuo link (>150ms watchdog or disconnect) while H was high
+            // hard-stops walking and revokes motor enable (requiring H low -> high on recovery).
+            // Never disrupt an active gRPC session when an idle (H=false) receiver disconnects.
+            if self.prev_yunzhuo_h == Some(true) {
+                tracing::warn!(
+                    fsm = ?self.fsm,
+                    "YunZhuo signal lost (>150ms) while H was active; hard-stopping and disabling motors"
+                );
+                if self.fsm == FsmState::Walking {
+                    self.walk_cmd = WalkCommand::default();
+                    self.force_wheel_stop = true;
+                }
+                self.arbiter.release_yunzhuo();
+                if let Err(err) = self.disable_motors(false) {
+                    tracing::warn!(error = %err, "YunZhuo loss disable_motors failed");
+                }
+            } else if self.arbiter.owner() == ControlOwner::Yunzhuo {
+                tracing::warn!(
+                    fsm = ?self.fsm,
+                    "Remote input lost (>150ms) while owning ControlArbiter; hard-stopping"
+                );
+                if self.fsm == FsmState::Walking {
+                    self.walk_cmd = WalkCommand::default();
+                    self.force_wheel_stop = true;
+                }
+                self.arbiter.release_yunzhuo();
+            }
             self.prev_pad_l1 = false;
             self.prev_pad_l2 = false;
             self.prev_pad_r1 = false;
@@ -1023,12 +1152,23 @@ impl BrainEngine {
 
         if !is_policy_tick {
             if self.safety.motor_output_enabled() {
-                if let Some((cmd, is_damp, enforce_tilt)) = self.last_active_mit {
-                    if is_damp {
-                        let _ = self.dispatch_protective_damp_checked(&proprio, now_us, &cmd);
-                    } else {
-                        let _ =
-                            self.dispatch_mit_checked(&proprio, now_us, enforce_tilt, None, &cmd);
+                if let Some((cmd, mode)) = self.last_active_mit {
+                    match mode {
+                        MitDispatchMode::ProtectiveDamp => {
+                            let _ = self.dispatch_protective_damp_checked(&proprio, now_us, &cmd);
+                        }
+                        MitDispatchMode::Normal { enforce_tilt } => {
+                            let _ = self.dispatch_mit_checked(
+                                &proprio,
+                                now_us,
+                                enforce_tilt,
+                                None,
+                                &cmd,
+                            );
+                        }
+                        MitDispatchMode::Gesture => {
+                            let _ = self.dispatch_gesture_checked(&proprio, now_us, &cmd);
+                        }
                     }
                 }
             }
@@ -1271,23 +1411,45 @@ impl BrainEngine {
                         }
                         TransitionTask::Gesture(player) => {
                             let (pose, done) = player.step();
-                            self.last_commanded_pose = pose;
-                            let cmd = MitCmd16::from_action_and_gains(&pose, &stand_kp, &stand_kd);
+                            let applied_pose = if done { pose.discard_wheels() } else { pose };
+                            self.last_commanded_pose = applied_pose;
+                            let cmd = MitCmd16::from_action_and_gains(
+                                &applied_pose,
+                                &stand_kp,
+                                &stand_kd,
+                            );
                             if self
-                                .dispatch_mit_checked(&proprio, now_us, true, None, &cmd)
+                                .dispatch_gesture_checked(&proprio, now_us, &cmd)
                                 .is_ok()
                             {
                                 if done {
-                                    self.fsm = FsmState::Standing;
+                                    match player.end_pose() {
+                                        GesturePose::Standing => {
+                                            self.fsm = FsmState::Standing;
+                                            if self.height.supported {
+                                                self.height.start_handover(
+                                                    applied_pose,
+                                                    stand_kp,
+                                                    stand_kd,
+                                                );
+                                            }
+                                        }
+                                        GesturePose::Sitting | GesturePose::Lying => {
+                                            self.fsm = FsmState::Grounded;
+                                            self.grounded_hold_pose = Some(applied_pose);
+                                        }
+                                    }
                                 } else {
                                     self.transition_task = Some(task);
                                 }
+                            } else {
+                                self.fsm = FsmState::Standing;
                             }
                             self.record_history(
                                 now_us,
                                 &proprio,
                                 prev_action,
-                                pose,
+                                applied_pose,
                                 stand_kp,
                                 stand_kd,
                                 Vec::new(),
@@ -1585,6 +1747,323 @@ impl BrainEngine {
             (JointVec16(g.stand_kp), JointVec16(g.stand_kd))
         } else {
             (JointVec16::zero(), JointVec16::zero())
+        }
+    }
+}
+
+#[cfg(test)]
+mod gesture_tests {
+    use std::path::PathBuf;
+
+    use doso_core::{FsmState, JointVec16, NUM_JOINTS, WHEEL_START_INDEX};
+    use doso_hal::BenchNullHal;
+    use doso_policy::LoadedPolicyPackage;
+    use doso_safety::SafetyConfig;
+
+    use super::BrainEngine;
+    use crate::gestures::{GestureClip, GestureKeyframe, GesturePose};
+
+    const STANDING: [f64; NUM_JOINTS] = [
+        -0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0,
+        0.0, 0.0,
+    ];
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    fn standing_engine(policy_dir: &str) -> BrainEngine {
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let pkg = LoadedPolicyPackage::load_from_dir(
+            repo_root().join("models").join("packages").join(policy_dir),
+        )
+        .expect("baseline package must load");
+        engine.register_policy(pkg, Some("active")).unwrap();
+        engine.switch_profile("active").unwrap();
+        engine
+            .gestures
+            .load_from_dir(&repo_root().join("data").join("gestures"))
+            .expect("bundled 35 gestures must load");
+        engine.enable_motors().unwrap();
+        engine.tick_200hz(10_000);
+        engine.fsm = FsmState::Standing;
+        engine.last_commanded_pose = JointVec16(STANDING);
+        engine
+    }
+
+    fn drive_to_completion(engine: &mut BrainEngine, start_us: u64, max_50hz_ticks: usize) -> u64 {
+        let mut now_us = start_us;
+        for _ in 0..(max_50hz_ticks * 4) {
+            now_us += 5_000;
+            engine.tick_200hz(now_us);
+            if engine.fsm != FsmState::Transitioning {
+                break;
+            }
+        }
+        now_us
+    }
+
+    #[test]
+    fn play_bow_returns_to_standing() {
+        let mut engine = standing_engine("flat_w5");
+        engine.play_gesture("play_bow").unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+
+        drive_to_completion(&mut engine, 20_000, 300);
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert!(engine.last_commanded_pose.0[WHEEL_START_INDEX..]
+            .iter()
+            .all(|v| v.abs() < 1e-12));
+    }
+
+    #[test]
+    fn sit_and_lie_down_end_grounded() {
+        for clip_name in ["sit", "lie_down"] {
+            let mut engine = standing_engine("flat_w5");
+            engine.play_gesture(clip_name).unwrap();
+            assert_eq!(engine.fsm, FsmState::Transitioning);
+
+            drive_to_completion(&mut engine, 20_000, 300);
+            assert_eq!(
+                engine.fsm,
+                FsmState::Grounded,
+                "{clip_name} must settle in Grounded"
+            );
+            let hold = engine
+                .grounded_hold_pose
+                .expect("grounded_hold_pose must be latched");
+            assert!(
+                hold.0[WHEEL_START_INDEX..].iter().all(|v| v.abs() < 1e-12),
+                "{clip_name} grounded hold must brake all wheels to 0"
+            );
+        }
+    }
+
+    #[test]
+    fn step_back_rolls_then_stops() {
+        let mut engine = standing_engine("flat_w5");
+        engine.play_gesture("step_back").unwrap();
+
+        let mut saw_nonzero_wheel = false;
+        let mut now_us = 20_000u64;
+        for _ in 0..1200 {
+            now_us += 5_000;
+            engine.tick_200hz(now_us);
+            if engine.fsm == FsmState::Transitioning
+                && engine.last_commanded_pose.0[WHEEL_START_INDEX..]
+                    .iter()
+                    .any(|v| v.abs() > 0.5)
+            {
+                saw_nonzero_wheel = true;
+            }
+            if engine.fsm != FsmState::Transitioning {
+                break;
+            }
+        }
+        assert!(saw_nonzero_wheel, "step_back must drive wheel velocity");
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert!(
+            engine.last_commanded_pose.0[WHEEL_START_INDEX..]
+                .iter()
+                .all(|v| v.abs() < 1e-12),
+            "step_back completion must zero wheels"
+        );
+    }
+
+    #[test]
+    fn refuses_stand_up_clips() {
+        let mut engine = standing_engine("flat_w5");
+        for forbidden in ["stand_up", "wake_stand"] {
+            engine
+                .gestures
+                .upsert(GestureClip {
+                    name: forbidden.into(),
+                    description: "forbidden".into(),
+                    keeps_wheels: false,
+                    start_pose: GesturePose::Standing,
+                    end_pose: GesturePose::Standing,
+                    duration_ms: None,
+                    keyframes: vec![GestureKeyframe {
+                        target_pose: STANDING,
+                        counts: 5,
+                    }],
+                })
+                .unwrap();
+            let err = engine.play_gesture(forbidden).unwrap_err();
+            assert!(err.to_string().contains("StandUp"));
+        }
+    }
+
+    #[test]
+    fn play_gesture_enforces_safety_guards() {
+        // 1. Disabled motors refused even if FSM is Standing.
+        let mut engine = standing_engine("flat_w5");
+        engine
+            .safety
+            .disable_motors(engine.hal.as_mut(), false)
+            .unwrap();
+        let err = engine.play_gesture("play_bow").unwrap_err();
+        assert!(err.to_string().contains("motors are disabled"));
+
+        // 2. Yunzhuo remote ownership blocks gRPC gesture trigger.
+        let mut engine = standing_engine("flat_w5");
+        engine.arbiter.preempt_yunzhuo(10_000);
+        let err = engine.play_gesture("play_bow").unwrap_err();
+        assert!(err.to_string().contains("YUNZHUO"));
+
+        // 3. No active policy loaded is refused.
+        let mut bare = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        bare.enable_motors().unwrap();
+        bare.fsm = FsmState::Standing;
+        let err = bare.play_gesture("bow").unwrap_err();
+        assert!(err.to_string().contains("no active locomotion policy"));
+    }
+
+    #[test]
+    fn height_mode_starts_handover_after_gesture() {
+        let mut engine = standing_engine("single_frame_height_v2");
+        assert!(engine.height.supported);
+        engine.height.clear_handover();
+        assert!(!engine.height.is_handover_active());
+
+        engine.play_gesture("play_bow").unwrap();
+        drive_to_completion(&mut engine, 20_000, 300);
+
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert!(
+            engine.height.is_handover_active(),
+            "height profile must smooth-handover after gesture finishes"
+        );
+    }
+
+    #[test]
+    fn sit_down_interrupts_running_gesture() {
+        let mut engine = standing_engine("flat_w5");
+        engine.play_gesture("dance").unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+
+        // Advance a few ticks mid-dance, then interrupt with SitDown.
+        for i in 1..=20u64 {
+            engine.tick_200hz(20_000 + i * 5_000);
+        }
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        engine.sit_down().unwrap();
+        // Must first recover to Standing (StandUp with pending_sit_down=true) before sitting!
+        assert!(matches!(
+            engine.transition_task,
+            Some(super::TransitionTask::StandUp {
+                pending_sit_down: true,
+                ..
+            })
+        ));
+        // Duplicate L2 during recovery must NOT abort standing recovery.
+        engine.sit_down().unwrap();
+        assert!(matches!(
+            engine.transition_task,
+            Some(super::TransitionTask::StandUp {
+                pending_sit_down: true,
+                ..
+            })
+        ));
+
+        drive_to_completion(&mut engine, 200_000, 450);
+        assert_eq!(engine.fsm, FsmState::Grounded);
+        assert!(engine.grounded_hold_pose.is_some());
+    }
+
+    #[test]
+    fn stand_up_interrupts_running_gesture() {
+        let mut engine = standing_engine("flat_w5");
+        engine.play_gesture("sit_greet").unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+
+        for i in 1..=20u64 {
+            engine.tick_200hz(20_000 + i * 5_000);
+        }
+        engine.stand_up().unwrap();
+        assert!(matches!(
+            engine.transition_task,
+            Some(super::TransitionTask::StandUp {
+                pending_sit_down: false,
+                ..
+            })
+        ));
+
+        drive_to_completion(&mut engine, 200_000, 250);
+        assert_eq!(engine.fsm, FsmState::Standing);
+    }
+
+    #[test]
+    fn joystick_interrupts_running_gesture() {
+        // 1. App / gRPC non-zero walk velocity immediately interrupts gesture into Walking.
+        let mut engine = standing_engine("flat_w5");
+        engine.play_gesture("dance").unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        engine
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: 0.4,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        assert_eq!(engine.fsm, FsmState::Walking);
+        assert!(engine.transition_task.is_none());
+
+        // 2. Yunzhuo physical joystick push also immediately interrupts gesture into Walking.
+        let mut engine = standing_engine("flat_w5");
+        engine.play_gesture("dance").unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        let proprio = engine.hal.sample_proprio(25_000);
+        let pad = doso_core::RemotePadState {
+            active: true,
+            ly: 0.6,
+            ..Default::default()
+        };
+        engine.step_with_inputs(proprio, pad, 25_000, true);
+        assert_eq!(engine.fsm, FsmState::Walking);
+        assert!(engine.transition_task.is_none());
+    }
+
+    #[test]
+    fn gesture_skips_tilt_and_hard_disable_lock() {
+        let mut engine = standing_engine("flat_w5");
+        engine.play_gesture("play_bow").unwrap();
+
+        // Inject extreme tilt AND a >3.14 rad joint reading across 8 consecutive 200Hz ticks
+        // (covering both intermediate 200Hz ticks and 50Hz gesture policy ticks).
+        let mut now_us = 20_000u64;
+        for _ in 0..8 {
+            now_us += 5_000;
+            let mut tilted = doso_core::ProprioFrame::default();
+            tilted.imu.online = true;
+            tilted.imu.projected_gravity = [0.98, 0.0, -0.10];
+            for j in &mut tilted.joints {
+                j.online = true;
+                j.vbus_v = 50.0;
+            }
+            tilted.joints[2].q = 3.25;
+            engine.inject_sim_state(tilted);
+            engine.tick_200hz(now_us);
+
+            // Gesture playback must NOT soft-damp on tilt and must NOT hard-disable/latch fault!
+            assert!(engine.safety.motor_output_enabled());
+            assert!(engine.safety.latched_fault().is_none());
+            assert_eq!(engine.fsm, FsmState::Transitioning);
         }
     }
 }

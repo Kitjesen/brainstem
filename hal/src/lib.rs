@@ -9,13 +9,13 @@ pub mod traits;
 pub mod yunzhuo;
 
 pub use bench::*;
-#[cfg(target_os = "linux")]
-pub use remote_input::LinuxRemoteInputReader;
 pub use remote_input::{
     shape_signed_command, GSState, JoystickPadMapper, LinuxJsEvent, YunZhuoControlMode,
     YunZhuoModeSnapshot, YunZhuoModeStateMachine, YunZhuoState, JS_EVENT_AXIS, JS_EVENT_BUTTON,
     JS_EVENT_INIT,
 };
+#[cfg(target_os = "linux")]
+pub use remote_input::{LinuxRemoteInputReader, YunZhuoLiveStatus};
 pub use replay::*;
 #[cfg(target_os = "linux")]
 pub use serial_imu::SerialImuReader;
@@ -32,3 +32,4 @@ pub use socketcan::{
 #[cfg(target_os = "linux")]
 pub use socketcan::{SocketCanHal, SocketCanRawBus};
 pub use traits::*;
+pub use yunzhuo::{YunZhuoStreamDecoder, YunZhuoWireProtocol};

@@ -13,8 +13,9 @@ use doso_hal::{
     build_all_set_zero_frames, build_can_startup_frames, build_leg_set_zero_frames, parse_imu_baud,
     partition_mit_cmd_by_leg, shape_signed_command, BenchNullHal, GSState, HalBackend,
     ImuSerialState, JoystickPadMapper, LinuxJsEvent, MaintenanceFrameBuf, SocketCanCore,
-    YunZhuoControlMode, YunZhuoModeStateMachine, YunZhuoState, JS_EVENT_AXIS, JS_EVENT_BUTTON,
-    JS_EVENT_INIT, MAX_MAINTENANCE_FRAMES_PER_TICK, MOTORS_PER_LEG, RX_MMSG_BATCH,
+    YunZhuoControlMode, YunZhuoModeStateMachine, YunZhuoState, YunZhuoStreamDecoder,
+    YunZhuoWireProtocol, JS_EVENT_AXIS, JS_EVENT_BUTTON, JS_EVENT_INIT,
+    MAX_MAINTENANCE_FRAMES_PER_TICK, MOTORS_PER_LEG, RX_MMSG_BATCH,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -319,7 +320,7 @@ fn yunzhuo_mode_machine_enforces_neutral_gate_and_rejects_quick_sweep() {
 
 #[test]
 fn yunzhuo_arm_instant_exit_ramps_speed_scale_buttons_and_watchdog() {
-    let mut sm = YunZhuoModeStateMachine::new();
+    let mut sm = YunZhuoModeStateMachine::new().with_ch5_mode_gate(true);
 
     // Enter Arm after 300ms centered Middle + 100ms Down
     for step in 0..=6 {
@@ -976,4 +977,137 @@ fn maintenance_frame_buf_holds_worst_case_17_frames_without_heap_alloc() {
     assert!(buf.push(extra));
     assert_eq!(buf.len(), MAX_MAINTENANCE_FRAMES_PER_TICK);
     assert!(!buf.push(extra));
+}
+
+#[test]
+fn yunzhuo_default_mode_does_not_lock_sticks_on_ch5_and_recovers_after_150ms_gap() {
+    let mut sm = YunZhuoModeStateMachine::new();
+    assert!(!sm.ch5_gates_dog_drive());
+
+    // Cold boot with CH5 already Up (never visiting Middle) and H=true:
+    // centered frame immediately arms direction, next stick deflection drives without CH5 lockout!
+    let armed = sm.update(
+        &make_yz_state(GSState::Up, 0.0, 0.0, 0.0, 0.0, true, false, false, 0.0),
+        10_000,
+    );
+    assert!(armed.direction_armed);
+    assert_eq!(armed.mode, YunZhuoControlMode::Neutral);
+
+    for (idx, gs) in [GSState::Up, GSState::Middle, GSState::Down]
+        .into_iter()
+        .enumerate()
+    {
+        let pushed = sm.update(
+            &make_yz_state(gs, 0.25, 0.80, 0.0, 0.0, true, false, false, 0.0),
+            30_000 + (idx as u64) * 20_000,
+        );
+        assert!(
+            (pushed.pad.ly - 0.80).abs() < 1e-2,
+            "CH5={gs:?} must not lock out dog stick ly, got {}",
+            pushed.pad.ly
+        );
+        assert!(
+            (pushed.pad.lx - 0.25).abs() < 1e-2,
+            "CH5={gs:?} must not lock out dog stick lx, got {}",
+            pushed.pad.lx
+        );
+    }
+
+    // After a >150ms watchdog gap, a displaced stick stays blocked until centered once,
+    // then immediately resumes driving without cycling CH5.
+    let gap_t = 300_000;
+    let displaced_after_gap = sm.update(
+        &make_yz_state(GSState::Up, 0.0, 0.70, 0.0, 0.0, true, false, false, 0.0),
+        gap_t,
+    );
+    assert!(!displaced_after_gap.direction_armed);
+    assert_eq!(displaced_after_gap.pad.ly, 0.0);
+
+    let recentered = sm.update(
+        &make_yz_state(GSState::Up, 0.0, 0.0, 0.0, 0.0, true, false, false, 0.0),
+        gap_t + 20_000,
+    );
+    assert!(recentered.direction_armed);
+
+    let resumed = sm.update(
+        &make_yz_state(GSState::Up, 0.0, 0.70, 0.0, 0.0, true, false, false, 0.0),
+        gap_t + 40_000,
+    );
+    assert!(
+        (resumed.pad.ly - 0.70).abs() < 1e-2,
+        "sticks must resume immediately after recentering without CH5 switch, got {}",
+        resumed.pad.ly
+    );
+}
+
+#[test]
+fn yunzhuo_stream_decoder_locks_subs35_without_false_sbus25_on_partial_chunks() {
+    // Craft a 35-byte SUBS frame whose bytes 23..=24 (channels[11]) are [0x06, 0x04]:
+    // previously, feeding bytes 0..28 first caused decode_standard_sbus_frame to false-match
+    // with flags=0x06 (frame_lost!) and reset the YunZhuo link!
+    let mut channels = [SBUS_CENTER; 16];
+    channels[5] = SBUS_HIGH; // H = on
+    channels[11] = 0x0604; // byte 23 = 0x06 (looks like SBUS frame_lost), byte 24 = 0x04 (looks like SBUS end)
+    let mut subs_frame = [0u8; 35];
+    subs_frame[0] = 0x0F;
+    for (i, ch) in channels.iter().enumerate() {
+        let be = ch.to_be_bytes();
+        subs_frame[1 + i * 2] = be[0];
+        subs_frame[2 + i * 2] = be[1];
+    }
+    subs_frame[33] = 0x00; // healthy flags
+    subs_frame[34] = subs_frame[1..34].iter().fold(0u8, |acc, &b| acc ^ b);
+
+    let mut decoder = YunZhuoStreamDecoder::default();
+    let mut decoded = Vec::new();
+    // Feed first 28 bytes (partial 35-byte frame, >= 25 bytes!) -> MUST emit nothing
+    decoder.push_and_decode(&subs_frame[..28], |ch, flags, proto| {
+        decoded.push((ch, flags, proto));
+    });
+    assert!(
+        decoded.is_empty(),
+        "partial 28-byte SUBS chunk must never false-trigger SBUS-25B decoding"
+    );
+    // Feed remaining 7 bytes -> locks Subs35 and decodes healthy frame
+    decoder.push_and_decode(&subs_frame[28..], |ch, flags, proto| {
+        decoded.push((ch, flags, proto));
+    });
+    assert_eq!(decoder.protocol(), Some(YunZhuoWireProtocol::Subs35));
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].1, 0x00);
+    assert_eq!(decoded[0].0[5], SBUS_HIGH);
+    assert_eq!(decoded[0].2, YunZhuoWireProtocol::Subs35);
+
+    // Subsequent partial chunks also stay locked to Subs35
+    decoder.push_and_decode(&subs_frame[..26], |ch, flags, proto| {
+        decoded.push((ch, flags, proto));
+    });
+    assert_eq!(decoded.len(), 1);
+    decoder.push_and_decode(&subs_frame[26..], |ch, flags, proto| {
+        decoded.push((ch, flags, proto));
+    });
+    assert_eq!(decoded.len(), 2);
+
+    // Verify 2 back-to-back standard 25-byte SBUS frames cleanly lock StandardSbus25
+    let mut sbus_frame = [0u8; 25];
+    sbus_frame[0] = 0x0F;
+    sbus_frame[23] = 0x00;
+    sbus_frame[24] = 0x00;
+    let mut sbus_decoder = YunZhuoStreamDecoder::default();
+    let mut sbus_out = Vec::new();
+    sbus_decoder.push_and_decode(&sbus_frame, |ch, flags, proto| {
+        sbus_out.push((ch, flags, proto));
+    });
+    assert!(
+        sbus_out.is_empty(),
+        "single 25B frame waits for second frame confirmation"
+    );
+    sbus_decoder.push_and_decode(&sbus_frame, |ch, flags, proto| {
+        sbus_out.push((ch, flags, proto));
+    });
+    assert_eq!(
+        sbus_decoder.protocol(),
+        Some(YunZhuoWireProtocol::StandardSbus25)
+    );
+    assert_eq!(sbus_out.len(), 2);
 }

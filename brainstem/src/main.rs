@@ -14,7 +14,7 @@ use doso_brainstem::hot_deploy::{
     build_hot_deploy_router_with_config, generate_boot_id, write_boot_id_marker, HotDeployConfig,
     DEFAULT_BOOT_ID_MARKER_PATH,
 };
-use doso_brainstem::preload_packages;
+use doso_brainstem::{preload_gestures, preload_packages};
 use doso_core::{MitCmd16, MitTarget};
 use doso_hal::{BenchNullHal, HalBackend};
 use doso_safety::SafetyConfig;
@@ -40,6 +40,18 @@ struct Args {
     /// Directory containing declarative policy package subdirectories (`policy.yaml` + ONNX + `golden.json`).
     #[arg(long, env = "DOSO_PACKAGES_DIR", default_value = "models/packages")]
     packages_dir: PathBuf,
+
+    /// Optional directory containing `library.json` (and optional `index.json`) for onboard gestures.
+    #[arg(long, env = "DOSO_GESTURES_DIR")]
+    gestures_dir: Option<PathBuf>,
+
+    /// Optional explicit path to gesture `library.json` (legacy Dart `THUNDER_GESTURE_LIBRARY` compat).
+    #[arg(long, env = "THUNDER_GESTURE_LIBRARY")]
+    gesture_library: Option<PathBuf>,
+
+    /// Optional explicit path to gesture `index.json` (legacy Dart `THUNDER_GESTURE_CATALOG` compat).
+    #[arg(long, env = "THUNDER_GESTURE_CATALOG")]
+    gesture_catalog: Option<PathBuf>,
 
     /// Hardware backend (`bench` for safe S100P benchtop, `socketcan` for real RDK S100 robot).
     #[arg(long, env = "DOSO_HAL_BACKEND", default_value = "bench")]
@@ -433,6 +445,12 @@ async fn main() -> Result<()> {
         },
     );
     preload_packages(&mut engine, &args.packages_dir)?;
+    preload_gestures(
+        &mut engine,
+        args.gestures_dir.as_deref(),
+        args.gesture_library.as_deref(),
+        args.gesture_catalog.as_deref(),
+    );
 
     let shared = Arc::new(SharedBrain {
         engine: Mutex::new(engine),

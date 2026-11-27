@@ -215,6 +215,7 @@ pub struct YunZhuoModeStateMachine {
     pub arm_deadzone: f64,
 
     arm_admitted: bool,
+    ch5_gates_dog_drive: bool,
     mode: YunZhuoControlMode,
     mode_before_neutral: Option<YunZhuoControlMode>,
     candidate: Option<GSState>,
@@ -252,6 +253,9 @@ impl YunZhuoModeStateMachine {
             stick_deadzone: YUNZHUO_STICK_CENTER_DEADZONE,
             arm_deadzone: YUNZHUO_DIRECTION_ARM_DEADZONE,
             arm_admitted: true,
+            // Match legacy Dart `real_controller.dart`: CH5 (`G/S`) does not lock out dog
+            // motion unless explicitly enabled for arm-equipped dual-domain robots.
+            ch5_gates_dog_drive: false,
             mode: YunZhuoControlMode::Neutral,
             mode_before_neutral: None,
             candidate: None,
@@ -269,6 +273,19 @@ impl YunZhuoModeStateMachine {
             r1_edge: EnabledSwitchEdge::default(),
             r2_edge: EnabledSwitchEdge::default(),
         }
+    }
+
+    pub fn with_ch5_mode_gate(mut self, enabled: bool) -> Self {
+        self.ch5_gates_dog_drive = enabled;
+        self
+    }
+
+    pub fn set_ch5_mode_gate(&mut self, enabled: bool) {
+        self.ch5_gates_dog_drive = enabled;
+    }
+
+    pub fn ch5_gates_dog_drive(&self) -> bool {
+        self.ch5_gates_dog_drive
     }
 
     pub fn mode(&self) -> YunZhuoControlMode {
@@ -501,9 +518,16 @@ impl YunZhuoModeStateMachine {
         }
 
         let dog_drive_scale = self.scale_at(now_us).clamp(0.0, 1.0);
+        let effective_drive_scale = if self.ch5_gates_dog_drive {
+            dog_drive_scale
+        } else {
+            1.0
+        };
         let speed_scale = state.speed_scale();
 
-        // Deadzone arming (< 0.02) and stick direction gating when H is enabled
+        // Deadzone arming (< 0.02) and stick direction gating when H is enabled.
+        // Matches legacy Dart `real_controller.dart` (`CH5 不再选择 dog/neutral/arm，不影响机器狗控制`):
+        // CH5 does not block dog stick output unless `ch5_gates_dog_drive` is explicitly enabled.
         let (lx_out, ly_out, rx_out, ry_out) = if !state.h {
             self.direction_armed = false;
             (0.0, 0.0, 0.0, 0.0)
@@ -517,12 +541,12 @@ impl YunZhuoModeStateMachine {
             {
                 self.direction_armed = true;
             }
-            if self.direction_armed && dog_drive_scale > 0.0 {
+            if self.direction_armed && effective_drive_scale > 0.0 {
                 (
-                    raw_lx * dog_drive_scale,
-                    raw_ly * dog_drive_scale,
-                    raw_yaw * dog_drive_scale,
-                    state.right_stick[1] * dog_drive_scale,
+                    raw_lx * effective_drive_scale,
+                    raw_ly * effective_drive_scale,
+                    raw_yaw * effective_drive_scale,
+                    state.right_stick[1] * effective_drive_scale,
                 )
             } else {
                 (0.0, 0.0, 0.0, 0.0)
@@ -530,7 +554,8 @@ impl YunZhuoModeStateMachine {
         };
 
         // Edge-triggered button detection (L1 standup, L2 sitdown, R1 damp) when H is enabled
-        let dog_buttons_allowed = state.h && self.mode != YunZhuoControlMode::Arm;
+        let dog_buttons_allowed =
+            state.h && (!self.ch5_gates_dog_drive || self.mode != YunZhuoControlMode::Arm);
         let standup_triggered = self.l1_edge.update(dog_buttons_allowed, state.l1);
         let sitdown_triggered = self.l2_edge.update(dog_buttons_allowed, state.l2);
         let r1_damp_triggered = self.r1_edge.update(dog_buttons_allowed, state.r1);
@@ -712,25 +737,14 @@ mod linux_reader {
     use doso_core::RemotePadState;
 
     use crate::yunzhuo::{
-        decode_standard_sbus_frame, SubsStreamDecoder, STANDARD_SBUS_FRAME_SIZE, SUBS_SYNC,
+        decode_standard_sbus_frame, YunZhuoStreamDecoder, YunZhuoWireProtocol,
+        STANDARD_SBUS_FRAME_SIZE, SUBS_SYNC,
     };
 
     use super::{
-        JoystickPadMapper, LinuxJsEvent, YunZhuoModeStateMachine, YunZhuoState,
+        GSState, JoystickPadMapper, LinuxJsEvent, YunZhuoModeStateMachine, YunZhuoState,
         YUNZHUO_WATCHDOG_TIMEOUT_US,
     };
-
-    struct SharedRemoteSlot {
-        boot: Instant,
-        yunzhuo_machine: YunZhuoModeStateMachine,
-        yunzhuo_pad: RemotePadState,
-        yunzhuo_last_rx: Option<Instant>,
-        pending_l1: bool,
-        pending_l2: bool,
-        pending_r1: bool,
-        pending_r2: bool,
-        js_mapper: JoystickPadMapper,
-    }
 
     const PROBE_SWITCH_TIMEOUT: Duration = Duration::from_millis(450);
 
@@ -760,7 +774,7 @@ mod linux_reader {
         mode: SerialMode,
         locked: bool,
         first_unmatched_rx: Option<Instant>,
-        subs_decoder: SubsStreamDecoder,
+        subs_decoder: YunZhuoStreamDecoder,
         sbus_buf: Vec<u8>,
     }
 
@@ -770,7 +784,7 @@ mod linux_reader {
                 mode: initial_mode,
                 locked: false,
                 first_unmatched_rx: None,
-                subs_decoder: SubsStreamDecoder::default(),
+                subs_decoder: YunZhuoStreamDecoder::default(),
                 sbus_buf: Vec::with_capacity(128),
             }
         }
@@ -779,11 +793,14 @@ mod linux_reader {
             self.mode = mode;
             self.locked = false;
             self.first_unmatched_rx = None;
-            self.subs_decoder = SubsStreamDecoder::default();
+            self.subs_decoder.reset();
             self.sbus_buf.clear();
         }
 
-        fn decode_sbus_from_buf(&mut self, mut on_frame: impl FnMut(&[u16; 16], u8)) -> bool {
+        fn decode_sbus100k_from_buf(
+            &mut self,
+            mut on_frame: impl FnMut(&[u16; 16], u8, YunZhuoWireProtocol),
+        ) -> bool {
             let mut decoded = false;
             while self.sbus_buf.len() >= STANDARD_SBUS_FRAME_SIZE {
                 if self.sbus_buf[0] != SUBS_SYNC {
@@ -794,7 +811,7 @@ mod linux_reader {
                 raw25.copy_from_slice(&self.sbus_buf[..STANDARD_SBUS_FRAME_SIZE]);
                 if let Some((channels, flags)) = decode_standard_sbus_frame(&raw25) {
                     self.sbus_buf.drain(..STANDARD_SBUS_FRAME_SIZE);
-                    on_frame(&channels, flags);
+                    on_frame(&channels, flags, YunZhuoWireProtocol::Sbus100k8E2);
                     decoded = true;
                 } else {
                     self.sbus_buf.remove(0);
@@ -810,25 +827,20 @@ mod linux_reader {
             &mut self,
             chunk: &[u8],
             now: Instant,
-            mut on_frame: impl FnMut(&[u16; 16], u8),
+            mut on_frame: impl FnMut(&[u16; 16], u8, YunZhuoWireProtocol),
         ) -> Option<SerialMode> {
             let mut decoded_any = false;
             match self.mode {
                 SerialMode::Subs115200_8N1 => {
-                    self.subs_decoder.push_and_decode(chunk, |channels, flags| {
-                        decoded_any = true;
-                        on_frame(&channels, flags);
-                    });
-                    if !decoded_any {
-                        self.sbus_buf.extend_from_slice(chunk);
-                        decoded_any = self.decode_sbus_from_buf(&mut on_frame);
-                    } else {
-                        self.sbus_buf.clear();
-                    }
+                    self.subs_decoder
+                        .push_and_decode(chunk, |channels, flags, proto| {
+                            decoded_any = true;
+                            on_frame(&channels, flags, proto);
+                        });
                 }
                 SerialMode::Sbus100000_8E2 => {
                     self.sbus_buf.extend_from_slice(chunk);
-                    decoded_any = self.decode_sbus_from_buf(&mut on_frame);
+                    decoded_any = self.decode_sbus100k_from_buf(&mut on_frame);
                 }
             }
 
@@ -861,6 +873,52 @@ mod linux_reader {
         }
     }
 
+    /// Diagnostic snapshot of the YunZhuo serial link and decoded interlock states.
+    #[derive(Debug, Clone)]
+    pub struct YunZhuoLiveStatus {
+        pub serial_open: bool,
+        pub protocol: Option<YunZhuoWireProtocol>,
+        pub frames_rx: u64,
+        pub healthy: bool,
+        pub h: bool,
+        pub ch5: GSState,
+        pub knob: f64,
+        pub direction_armed: bool,
+        pub last_error: Option<String>,
+    }
+
+    impl Default for YunZhuoLiveStatus {
+        fn default() -> Self {
+            Self {
+                serial_open: false,
+                protocol: None,
+                frames_rx: 0,
+                healthy: false,
+                h: false,
+                ch5: GSState::Middle,
+                knob: 0.0,
+                direction_armed: false,
+                last_error: None,
+            }
+        }
+    }
+
+    struct SharedRemoteSlot {
+        boot: Instant,
+        yunzhuo_machine: YunZhuoModeStateMachine,
+        yunzhuo_pad: RemotePadState,
+        yunzhuo_last_rx: Option<Instant>,
+        pending_l1: bool,
+        pending_l2: bool,
+        pending_r1: bool,
+        pending_r2: bool,
+        js_mapper: JoystickPadMapper,
+        live_status: YunZhuoLiveStatus,
+        receiving_logged: bool,
+        unhealthy_warned: bool,
+        unarmed_warned: bool,
+    }
+
     /// Combined Linux background reader for YunZhuo SBUS/SUBS serial (`DOSO_REMOTE_PORT`, e.g. `/dev/yunzhuo`)
     /// and Linux `/dev/input/js*` joystick with automatic `/dev/input/js0` hotplug discovery.
     pub struct LinuxRemoteInputReader {
@@ -882,6 +940,10 @@ mod linux_reader {
                 pending_r1: false,
                 pending_r2: false,
                 js_mapper: JoystickPadMapper::new(),
+                live_status: YunZhuoLiveStatus::default(),
+                receiving_logged: false,
+                unhealthy_warned: false,
+                unarmed_warned: false,
             }));
             let stop_flag = Arc::new(AtomicBool::new(false));
             let worker_shared = Arc::clone(&shared);
@@ -901,6 +963,13 @@ mod linux_reader {
             }
         }
 
+        pub fn live_status(&self) -> YunZhuoLiveStatus {
+            self.shared
+                .lock()
+                .map(|g| g.live_status.clone())
+                .unwrap_or_default()
+        }
+
         pub fn sample(&self, now_us: u64) -> RemotePadState {
             let mut guard = self.shared.lock().unwrap();
             let now_inst = Instant::now();
@@ -909,15 +978,17 @@ mod linux_reader {
             if let Some(last_rx) = guard.yunzhuo_last_rx {
                 let age_us = now_inst.saturating_duration_since(last_rx).as_micros() as u64;
                 if age_us <= YUNZHUO_WATCHDOG_TIMEOUT_US && guard.yunzhuo_pad.active {
-                    let scale = guard.yunzhuo_machine.scale_at(rel_us).clamp(0.0, 1.0);
                     let mut out = guard.yunzhuo_pad;
-                    if guard.yunzhuo_machine.mode() != super::YunZhuoControlMode::Dog
-                        && scale == 0.0
-                    {
-                        out.lx = 0.0;
-                        out.ly = 0.0;
-                        out.rx = 0.0;
-                        out.ry = 0.0;
+                    if guard.yunzhuo_machine.ch5_gates_dog_drive() {
+                        let scale = guard.yunzhuo_machine.scale_at(rel_us).clamp(0.0, 1.0);
+                        if guard.yunzhuo_machine.mode() != super::YunZhuoControlMode::Dog
+                            && scale == 0.0
+                        {
+                            out.lx = 0.0;
+                            out.ly = 0.0;
+                            out.rx = 0.0;
+                            out.ry = 0.0;
+                        }
                     }
                     out.l1 = std::mem::replace(&mut guard.pending_l1, false);
                     out.l2 = std::mem::replace(&mut guard.pending_l2, false);
@@ -926,6 +997,11 @@ mod linux_reader {
                     out.timestamp_us = now_us.saturating_sub(age_us);
                     return out;
                 }
+                tracing::warn!(
+                    age_ms = age_us / 1000,
+                    timeout_ms = YUNZHUO_WATCHDOG_TIMEOUT_US / 1000,
+                    "YunZhuo input watchdog expired without healthy frame; resetting input"
+                );
                 guard.yunzhuo_machine.reset_for_input_loss();
                 guard.yunzhuo_pad = RemotePadState::default();
                 guard.yunzhuo_last_rx = None;
@@ -933,16 +1009,20 @@ mod linux_reader {
                 guard.pending_l2 = false;
                 guard.pending_r1 = false;
                 guard.pending_r2 = false;
+                guard.receiving_logged = false;
+                guard.unarmed_warned = false;
+                guard.live_status.healthy = false;
+                guard.live_status.direction_armed = false;
             }
 
             guard.js_mapper.sample(now_us)
         }
 
-        fn configure_yunzhuo_serial(fd: i32, mode: SerialMode) -> bool {
+        fn configure_yunzhuo_serial(fd: i32, mode: SerialMode) -> std::io::Result<()> {
             unsafe {
                 let mut tty: libc::termios = std::mem::zeroed();
                 if libc::tcgetattr(fd, &mut tty) != 0 {
-                    return false;
+                    return Err(std::io::Error::last_os_error());
                 }
                 libc::cfmakeraw(&mut tty);
                 tty.c_cflag |= libc::CLOCAL | libc::CREAD | libc::CS8;
@@ -952,7 +1032,7 @@ mod linux_reader {
                         if libc::cfsetispeed(&mut tty, libc::B115200) != 0
                             || libc::cfsetospeed(&mut tty, libc::B115200) != 0
                         {
-                            return false;
+                            return Err(std::io::Error::last_os_error());
                         }
                         tty.c_cflag &= !(libc::CSTOPB | libc::PARENB);
                     }
@@ -965,50 +1045,50 @@ mod linux_reader {
                 tty.c_cc[libc::VMIN] = 1;
                 tty.c_cc[libc::VTIME] = 0;
                 if libc::tcsetattr(fd, libc::TCSANOW, &tty) != 0 {
-                    return false;
+                    return Err(std::io::Error::last_os_error());
                 }
                 if mode == SerialMode::Sbus100000_8E2 {
                     let mut tty2: libc::termios2 = std::mem::zeroed();
                     if libc::ioctl(fd, libc::TCGETS2 as _, &mut tty2) != 0 {
-                        return false;
+                        return Err(std::io::Error::last_os_error());
                     }
                     tty2.c_cflag &= !libc::CBAUD;
                     tty2.c_cflag |= libc::BOTHER;
                     tty2.c_ispeed = 100_000;
                     tty2.c_ospeed = 100_000;
                     if libc::ioctl(fd, libc::TCSETS2 as _, &tty2) != 0 {
-                        return false;
+                        return Err(std::io::Error::last_os_error());
                     }
                 }
                 libc::tcflush(fd, libc::TCIFLUSH);
-                true
+                Ok(())
             }
         }
 
-        fn open_yunzhuo_serial(port_path: &str, mode: SerialMode) -> i32 {
-            let Ok(c_path) = CString::new(port_path) else {
-                return -1;
-            };
+        fn open_yunzhuo_serial(port_path: &str, mode: SerialMode) -> std::io::Result<i32> {
+            let c_path = CString::new(port_path).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "serial path contains NUL")
+            })?;
             unsafe {
                 let fd = libc::open(
                     c_path.as_ptr(),
                     libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK,
                 );
                 if fd < 0 {
-                    return -1;
+                    return Err(std::io::Error::last_os_error());
                 }
-                if !Self::configure_yunzhuo_serial(fd, mode) {
+                if let Err(err) = Self::configure_yunzhuo_serial(fd, mode) {
                     libc::close(fd);
-                    return -1;
+                    return Err(err);
                 }
                 // Assert DTR matching Dart SerialPortController(dtr: true)
                 let dtr_bits: libc::c_int = libc::TIOCM_DTR;
                 let _ = libc::ioctl(fd, libc::TIOCMBIS as _, &dtr_bits);
-                fd
+                Ok(fd)
             }
         }
 
-        fn try_open_joystick(preferred: &str) -> i32 {
+        fn try_open_joystick(preferred: &str) -> (i32, Option<String>) {
             let mut candidates = vec![preferred.to_string()];
             if preferred != "/dev/input/js0" {
                 candidates.push("/dev/input/js0".to_string());
@@ -1036,15 +1116,38 @@ mod linux_reader {
                 if !Path::new(&path).exists() {
                     continue;
                 }
-                let Ok(c_path) = CString::new(path) else {
+                let Ok(c_path) = CString::new(path.as_str()) else {
                     continue;
                 };
                 let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
                 if fd >= 0 {
-                    return fd;
+                    return (fd, Some(path));
                 }
             }
-            -1
+            (-1, None)
+        }
+
+        fn close_serial_and_log(
+            serial_fd: &mut i32,
+            port_label: &str,
+            reason: &str,
+            shared: &Arc<Mutex<SharedRemoteSlot>>,
+        ) {
+            if *serial_fd >= 0 {
+                unsafe { libc::close(*serial_fd) };
+                *serial_fd = -1;
+            }
+            tracing::warn!(
+                port = port_label,
+                reason,
+                "YunZhuo serial port disconnected; waiting to reopen"
+            );
+            if let Ok(mut guard) = shared.lock() {
+                guard.live_status.serial_open = false;
+                guard.live_status.protocol = None;
+                guard.live_status.last_error = Some(reason.to_string());
+                guard.receiving_logged = false;
+            }
         }
 
         fn reader_loop(
@@ -1053,11 +1156,17 @@ mod linux_reader {
             shared: Arc<Mutex<SharedRemoteSlot>>,
             stop: Arc<AtomicBool>,
         ) {
+            tracing::info!(
+                serial_port = serial_port.as_deref().unwrap_or("none"),
+                joystick = %preferred_js_dev,
+                "YunZhuo/joystick remote reader started"
+            );
             let mut serial_fd: i32 = -1;
             let mut js_fd: i32 = -1;
             let mut preferred_mode = SerialMode::Subs115200_8N1;
             let mut probe = SerialProtocolProbe::new(preferred_mode);
             let mut last_hotplug_scan = Instant::now() - Duration::from_secs(1);
+            let mut last_serial_err: Option<String> = None;
 
             let mut serial_buf = [0u8; 512];
             let mut js_buf = [0u8; LinuxJsEvent::SIZE * 32];
@@ -1067,15 +1176,66 @@ mod linux_reader {
                     last_hotplug_scan = Instant::now();
                     if serial_fd < 0 {
                         if let Some(ref port) = serial_port {
-                            if Path::new(port).exists() {
-                                serial_fd = Self::open_yunzhuo_serial(port, preferred_mode);
-                                probe.reset_for_mode(preferred_mode);
+                            if !Path::new(port).exists() {
+                                let msg = format!("{port} not found");
+                                if last_serial_err.as_deref() != Some(msg.as_str()) {
+                                    tracing::warn!(
+                                        port = %port,
+                                        "YunZhuo serial device not found; waiting for udev/hotplug"
+                                    );
+                                    last_serial_err = Some(msg.clone());
+                                    if let Ok(mut guard) = shared.lock() {
+                                        guard.live_status.serial_open = false;
+                                        guard.live_status.last_error = Some(msg);
+                                    }
+                                }
+                            } else {
+                                match Self::open_yunzhuo_serial(port, preferred_mode) {
+                                    Ok(fd) => {
+                                        serial_fd = fd;
+                                        probe.reset_for_mode(preferred_mode);
+                                        last_serial_err = None;
+                                        tracing::info!(
+                                            port = %port,
+                                            mode = preferred_mode.label(),
+                                            "YunZhuo serial port opened (DTR asserted)"
+                                        );
+                                        if let Ok(mut guard) = shared.lock() {
+                                            guard.live_status.serial_open = true;
+                                            guard.live_status.protocol = None;
+                                            guard.live_status.last_error = None;
+                                            guard.receiving_logged = false;
+                                            guard.unhealthy_warned = false;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let msg = format!("open failed: {err}");
+                                        if last_serial_err.as_deref() != Some(msg.as_str()) {
+                                            tracing::warn!(
+                                                port = %port,
+                                                mode = preferred_mode.label(),
+                                                error = %err,
+                                                "Failed to open YunZhuo serial port (check dialout permissions or udev rule)"
+                                            );
+                                            last_serial_err = Some(msg.clone());
+                                            if let Ok(mut guard) = shared.lock() {
+                                                guard.live_status.serial_open = false;
+                                                guard.live_status.last_error = Some(msg);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                     if js_fd < 0 {
-                        js_fd = Self::try_open_joystick(&preferred_js_dev);
+                        let (opened_fd, opened_path) = Self::try_open_joystick(&preferred_js_dev);
+                        js_fd = opened_fd;
                         if js_fd >= 0 {
+                            tracing::info!(
+                                device = opened_path.as_deref().unwrap_or(&preferred_js_dev),
+                                "Linux joystick connected"
+                            );
                             if let Ok(mut guard) = shared.lock() {
                                 let rel_us = guard.boot.elapsed().as_micros() as u64;
                                 guard.js_mapper.mark_connected(rel_us);
@@ -1104,9 +1264,14 @@ mod linux_reader {
                 let _ = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 5) };
 
                 if serial_fd >= 0 {
+                    let port_label = serial_port.as_deref().unwrap_or("/dev/yunzhuo");
                     if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-                        unsafe { libc::close(serial_fd) };
-                        serial_fd = -1;
+                        Self::close_serial_and_log(
+                            &mut serial_fd,
+                            port_label,
+                            "poll hangup/error",
+                            &shared,
+                        );
                     } else if (pfds[0].revents & libc::POLLIN) != 0 {
                         loop {
                             let n = unsafe {
@@ -1119,34 +1284,55 @@ mod linux_reader {
                             if n > 0 {
                                 let chunk = &serial_buf[..n as usize];
                                 let now_inst = Instant::now();
-                                let next_mode = probe.feed(chunk, now_inst, |channels, flags| {
-                                    Self::apply_yunzhuo_channels(&shared, now_inst, channels, flags);
-                                });
+                                let next_mode =
+                                    probe.feed(chunk, now_inst, |channels, flags, proto| {
+                                        Self::apply_yunzhuo_channels(
+                                            &shared, port_label, proto, now_inst, channels, flags,
+                                        );
+                                    });
                                 if probe.locked {
                                     preferred_mode = probe.mode;
                                 }
                                 if let Some(target_mode) = next_mode {
                                     preferred_mode = target_mode;
-                                    if !Self::configure_yunzhuo_serial(serial_fd, target_mode) {
-                                        unsafe { libc::close(serial_fd) };
-                                        serial_fd = -1;
+                                    if let Err(err) =
+                                        Self::configure_yunzhuo_serial(serial_fd, target_mode)
+                                    {
+                                        Self::close_serial_and_log(
+                                            &mut serial_fd,
+                                            port_label,
+                                            &format!(
+                                                "reconfigure {} failed: {err}",
+                                                target_mode.label()
+                                            ),
+                                            &shared,
+                                        );
                                         break;
                                     }
                                 }
                             } else if n == 0 {
-                                unsafe { libc::close(serial_fd) };
-                                serial_fd = -1;
+                                Self::close_serial_and_log(
+                                    &mut serial_fd,
+                                    port_label,
+                                    "serial EOF",
+                                    &shared,
+                                );
                                 break;
                             } else {
-                                let errno = std::io::Error::last_os_error().raw_os_error();
+                                let err = std::io::Error::last_os_error();
+                                let errno = err.raw_os_error();
                                 if errno == Some(libc::EAGAIN)
                                     || errno == Some(libc::EWOULDBLOCK)
                                     || errno == Some(libc::EINTR)
                                 {
                                     break;
                                 }
-                                unsafe { libc::close(serial_fd) };
-                                serial_fd = -1;
+                                Self::close_serial_and_log(
+                                    &mut serial_fd,
+                                    port_label,
+                                    &format!("read error: {err}"),
+                                    &shared,
+                                );
                                 break;
                             }
                         }
@@ -1203,6 +1389,8 @@ mod linux_reader {
 
         fn apply_yunzhuo_channels(
             shared: &Arc<Mutex<SharedRemoteSlot>>,
+            port_label: &str,
+            protocol: YunZhuoWireProtocol,
             now_inst: Instant,
             channels: &[u16; 16],
             flags: u8,
@@ -1212,7 +1400,46 @@ mod linux_reader {
                 let yz = YunZhuoState::from_channels(channels, flags);
                 let snap = guard.yunzhuo_machine.update(&yz, rel_us);
                 guard.yunzhuo_pad = snap.pad;
+                guard.live_status.protocol = Some(protocol);
+                guard.live_status.frames_rx = guard.live_status.frames_rx.saturating_add(1);
+                guard.live_status.healthy = yz.healthy;
+                guard.live_status.h = yz.h;
+                guard.live_status.ch5 = yz.g_s;
+                guard.live_status.knob = yz.knob;
+                guard.live_status.direction_armed = snap.direction_armed;
+
                 if yz.healthy {
+                    if !guard.receiving_logged || guard.unhealthy_warned {
+                        tracing::info!(
+                            port = port_label,
+                            protocol = protocol.as_str(),
+                            h = yz.h,
+                            ch5 = ?yz.g_s,
+                            knob = format_args!("{:.3}", yz.knob),
+                            armed = snap.direction_armed,
+                            "YunZhuo serial link active"
+                        );
+                        guard.receiving_logged = true;
+                        guard.unhealthy_warned = false;
+                    }
+                    if yz.h && !snap.direction_armed {
+                        let stick_moved = yz.left_stick[0].abs() > 0.10
+                            || yz.left_stick[1].abs() > 0.10
+                            || yz.right_stick[0].abs() > 0.10
+                            || yz.knob.abs() >= 0.02;
+                        if stick_moved && !guard.unarmed_warned {
+                            tracing::warn!(
+                                lx = format_args!("{:.3}", yz.left_stick[0]),
+                                ly = format_args!("{:.3}", yz.left_stick[1]),
+                                rx = format_args!("{:.3}", yz.right_stick[0]),
+                                knob = format_args!("{:.3}", yz.knob),
+                                "YunZhuo sticks blocked waiting for neutral center arming (|lx|,|ly|,|knob+0.5*rx| < 0.02)"
+                            );
+                            guard.unarmed_warned = true;
+                        }
+                    } else if snap.direction_armed {
+                        guard.unarmed_warned = false;
+                    }
                     guard.yunzhuo_last_rx = Some(now_inst);
                     if snap.standup_triggered {
                         guard.pending_l1 = true;
@@ -1227,6 +1454,16 @@ mod linux_reader {
                         guard.pending_r2 = true;
                     }
                 } else {
+                    if !guard.unhealthy_warned {
+                        tracing::warn!(
+                            port = port_label,
+                            protocol = protocol.as_str(),
+                            flags = format_args!("0x{:02x}", flags),
+                            "YunZhuo RF link unhealthy (frame_lost/failsafe); input reset"
+                        );
+                        guard.unhealthy_warned = true;
+                    }
+                    guard.unarmed_warned = false;
                     guard.yunzhuo_last_rx = None;
                 }
             }
@@ -1237,6 +1474,7 @@ mod linux_reader {
                 unsafe { libc::close(*js_fd) };
                 *js_fd = -1;
             }
+            tracing::warn!("Linux joystick disconnected");
             if let Ok(mut guard) = shared.lock() {
                 guard.js_mapper.mark_disconnected();
             }
@@ -1277,8 +1515,8 @@ mod linux_reader {
                 let fd = LinuxRemoteInputReader::open_yunzhuo_serial(
                     &slave_path,
                     SerialMode::Subs115200_8N1,
-                );
-                assert!(fd >= 0, "open_yunzhuo_serial failed on PTY {slave_path}");
+                )
+                .expect("open_yunzhuo_serial failed on PTY");
 
                 let mut tty: libc::termios = std::mem::zeroed();
                 assert_eq!(libc::tcgetattr(fd, &mut tty), 0);
@@ -1319,13 +1557,11 @@ mod linux_reader {
                 let fd = LinuxRemoteInputReader::open_yunzhuo_serial(
                     &slave_path,
                     SerialMode::Sbus100000_8E2,
-                );
-                assert!(fd >= 0, "open_yunzhuo_serial(100k 8E2) failed on PTY {slave_path}");
+                )
+                .expect("open_yunzhuo_serial(100k 8E2) failed on PTY");
 
                 let mut tty2: libc::termios2 = std::mem::zeroed();
                 assert_eq!(libc::ioctl(fd, libc::TCGETS2 as _, &mut tty2), 0);
-                // Note: Linux PTY driver clears PARENB/CSTOPB in pty_set_termios(),
-                // so on a PTY we verify BOTHER 100000 baud, CS8, and VMIN/VTIME.
                 assert_eq!(tty2.c_cflag & libc::CSIZE, libc::CS8, "expected CS8");
                 assert_eq!(tty2.c_ispeed, 100_000, "expected c_ispeed=100000");
                 assert_eq!(tty2.c_ospeed, 100_000, "expected c_ospeed=100000");
@@ -1337,7 +1573,10 @@ mod linux_reader {
             }
         }
 
-        fn build_test_sbus25_frame(channels: &[u16; 16], flags: u8) -> [u8; STANDARD_SBUS_FRAME_SIZE] {
+        fn build_test_sbus25_frame(
+            channels: &[u16; 16],
+            flags: u8,
+        ) -> [u8; STANDARD_SBUS_FRAME_SIZE] {
             let mut frame = [0u8; STANDARD_SBUS_FRAME_SIZE];
             frame[0] = SUBS_SYNC;
             for (ch_idx, &val) in channels.iter().enumerate() {
@@ -1366,43 +1605,42 @@ mod linux_reader {
             let garbage = [0x1Fu8, 0xD2, 0xA3, 0x1E, 0x00];
             let mut frames = Vec::new();
 
-            // First unmatched chunk starts the timer but does not switch yet.
             assert_eq!(
-                probe.feed(&garbage, t0, |ch, fl| frames.push((*ch, fl))),
+                probe.feed(&garbage, t0, |ch, fl, p| frames.push((*ch, fl, p))),
                 None
             );
             assert_eq!(probe.mode, SerialMode::Subs115200_8N1);
 
-            // After 450ms of unmatched bytes, probe switches to 100000 8E2 and clears stale buffers.
             let t1 = t0 + PROBE_SWITCH_TIMEOUT;
             assert_eq!(
-                probe.feed(&garbage, t1, |ch, fl| frames.push((*ch, fl))),
+                probe.feed(&garbage, t1, |ch, fl, p| frames.push((*ch, fl, p))),
                 Some(SerialMode::Sbus100000_8E2)
             );
             assert_eq!(probe.mode, SerialMode::Sbus100000_8E2);
             assert!(!probe.locked);
 
-            // Valid 25-byte SBUS frame decodes and locks 100k 8E2.
             let expected = [1024u16; 16];
             let sbus_frame = build_test_sbus25_frame(&expected, 0x00);
             assert_eq!(
-                probe.feed(&sbus_frame, t1 + Duration::from_millis(20), |ch, fl| {
-                    frames.push((*ch, fl))
+                probe.feed(&sbus_frame, t1 + Duration::from_millis(20), |ch, fl, p| {
+                    frames.push((*ch, fl, p))
                 }),
                 None
             );
             assert!(probe.locked);
             assert_eq!(frames.len(), 1);
             assert_eq!(frames[0].0, expected);
+            assert_eq!(frames[0].2, YunZhuoWireProtocol::Sbus100k8E2);
 
-            // If receiver switches back to 115200 SUBS, unmatched bytes for >=450ms toggle back.
             let t2 = t1 + Duration::from_millis(40);
             assert_eq!(
-                probe.feed(&garbage, t2, |ch, fl| frames.push((*ch, fl))),
+                probe.feed(&garbage, t2, |ch, fl, p| frames.push((*ch, fl, p))),
                 None
             );
             assert_eq!(
-                probe.feed(&garbage, t2 + PROBE_SWITCH_TIMEOUT, |ch, fl| frames.push((*ch, fl))),
+                probe.feed(&garbage, t2 + PROBE_SWITCH_TIMEOUT, |ch, fl, p| {
+                    frames.push((*ch, fl, p))
+                }),
                 Some(SerialMode::Subs115200_8N1)
             );
             assert_eq!(probe.mode, SerialMode::Subs115200_8N1);
@@ -1411,4 +1649,4 @@ mod linux_reader {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_reader::LinuxRemoteInputReader;
+pub use linux_reader::{LinuxRemoteInputReader, YunZhuoLiveStatus};

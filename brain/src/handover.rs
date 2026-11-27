@@ -104,6 +104,10 @@ impl BodyHeightController {
         self.handover_progress = self.handover_frames;
     }
 
+    pub fn is_handover_active(&self) -> bool {
+        self.supported && self.handover_progress < self.handover_frames
+    }
+
     /// Advances `current_m` toward `target_m` at `rate_mps * dt_s`.
     pub fn tick_height(&mut self, dt_s: f64) -> f64 {
         if !self.supported {

@@ -1734,10 +1734,18 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
                         );
                         for i in 0..count {
                             let pad = reader.sample(elapsed_us(t0));
+                            let live = reader.live_status();
                             println!(
-                                "[{:02}] serial={port} js={joystick} active={} L=[{:+.2},{:+.2}] R=[{:+.2},{:+.2}] l1={} l2={} r1={} r2={} damp={}",
+                                "[{:02}] serial={port}(open={} proto={} rx={}) active={} h={} ch5={:?} armed={} knob={:+.2} L=[{:+.2},{:+.2}] R=[{:+.2},{:+.2}] l1={} l2={} r1={} r2={} damp={}{}",
                                 i + 1,
+                                live.serial_open,
+                                live.protocol.map(|p| p.as_str()).unwrap_or("-"),
+                                live.frames_rx,
                                 pad.active,
+                                live.h,
+                                live.ch5,
+                                live.direction_armed,
+                                live.knob,
                                 pad.lx,
                                 pad.ly,
                                 pad.rx,
@@ -1746,7 +1754,11 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
                                 pad.l2,
                                 pad.r1,
                                 pad.r2,
-                                pad.damp_btn
+                                pad.damp_btn,
+                                live.last_error
+                                    .as_deref()
+                                    .map(|e| format!(" err=\"{e}\""))
+                                    .unwrap_or_default()
                             );
                             thread::sleep(period);
                         }
