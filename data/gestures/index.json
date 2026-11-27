@@ -180,7 +180,7 @@
       "grounded_trigger_allowed": false,
       "uses_wheels": true,
       "playback": "joint_lerp_keep_wheels",
-      "n_keyframes": 103,
+      "n_keyframes": 91,
       "n_source_frames": 378,
       "max_replay_error_rad": 0.009977,
       "duration_s": 13.66,
