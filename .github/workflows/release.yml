@@ -1,0 +1,106 @@
+name: DOSO Brainstem Release (Universal ARM64)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & publish (e.g. v0.0.4; defaults to current ref)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-arm64:
+    # Universal GLIBC 2.31 build runs on Ubuntu 20.04 (Jetson NX), Ubuntu 22.04 (RDK S100), and 24.04+.
+    # To avoid private-repo hosted-minutes limits, switch `runs-on` to `[self-hosted, linux]`.
+    runs-on: ubuntu-22.04
+    env:
+      CYCLONEDDS_ROOT: off
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v$(tr -d '[:space:]' < VERSION)"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "commit=$(git rev-parse --short HEAD)" >> "${GITHUB_OUTPUT}"
+          echo "Release tag: ${TAG} ($(git rev-parse --short HEAD))"
+
+      - name: Configure optional SSH deploy key for DOSO-SDK
+        shell: bash
+        env:
+          DOSO_SDK_DEPLOY_KEY: ${{ secrets.DOSO_SDK_DEPLOY_KEY }}
+        run: |
+          if [ -n "${DOSO_SDK_DEPLOY_KEY}" ]; then
+            mkdir -p ~/.ssh
+            printf '%s\n' "${DOSO_SDK_DEPLOY_KEY}" > ~/.ssh/doso_sdk_key
+            chmod 600 ~/.ssh/doso_sdk_key
+            ssh-keyscan -t ed25519,rsa github.com >> ~/.ssh/known_hosts 2>/dev/null
+            git config --global core.sshCommand "ssh -i ~/.ssh/doso_sdk_key -o IdentitiesOnly=yes"
+            git config --global url."git@github.com:Kitjesen/DOSO-SDK.git".insteadOf "https://github.com/Kitjesen/DOSO-SDK.git"
+            git config --global url."git@github.com:Kitjesen/DOSO-SDK.git".insteadOf "https://github.com/Kitjesen/DOSO-SDK"
+          fi
+
+      - name: Install Rust toolchain (aarch64-unknown-linux-gnu)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94.0"
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Zig & cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: zig,cargo-zigbuild
+
+      - name: Build universal ARM64 release binaries (GLIBC 2.31+)
+        run: |
+          cargo zigbuild --release --locked \
+            --target aarch64-unknown-linux-gnu.2.31 \
+            -p doso-brainstem -p doso-cli
+
+      - name: Package release archives & SHA256SUMS
+        run: |
+          python3 scripts/package_release.py \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --commit "${{ steps.meta.outputs.commit }}" \
+            --bin-dir target/aarch64-unknown-linux-gnu/release \
+            --out-dir dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+            gh release edit "${RELEASE_TAG}" --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create "${RELEASE_TAG}" dist/*.tar.gz dist/SHA256SUMS.txt \
+              --title "DOSO Brainstem ${RELEASE_TAG}" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi
