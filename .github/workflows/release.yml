@@ -7,9 +7,24 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & publish (e.g. v0.0.4; defaults to current ref)"
+        description: "Release tag to build & publish (e.g. v0.0.6; defaults to current ref)"
         required: false
         type: string
+      channel:
+        description: "DOSO Cloud OTA channel (auto: vX.Y.Z -> stable, -qa/-rc -> qa, -dev -> dev)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - stable
+          - qa
+          - dev
+      sync_ota:
+        description: "Sync ARM64 archive to DOSO private OSS & Cloud OTA"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -104,3 +119,19 @@ jobs:
               --title "DOSO Brainstem ${RELEASE_TAG}" \
               --notes-file dist/RELEASE_NOTES.md
           fi
+
+      - name: Sync ARM64 firmware to DOSO Cloud OTA & Private OSS
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.sync_ota != false }}
+        env:
+          DOSO_OTA_CLOUD_URL: ${{ vars.DOSO_OTA_CLOUD_URL || 'https://api.dosorobotics.com/ota' }}
+          DOSO_OSS_BUCKET: ${{ vars.DOSO_OSS_BUCKET || 'doso-ota-prod-shanghai' }}
+          DOSO_OSS_ENDPOINT: ${{ vars.DOSO_OSS_ENDPOINT || 'oss-cn-shanghai.aliyuncs.com' }}
+          DOSO_OSS_ACCESS_KEY_ID: ${{ secrets.DOSO_OSS_ACCESS_KEY_ID }}
+          DOSO_OSS_ACCESS_KEY_SECRET: ${{ secrets.DOSO_OSS_ACCESS_KEY_SECRET }}
+          DOSO_RELEASE_API_TOKEN: ${{ secrets.DOSO_RELEASE_API_TOKEN }}
+        run: |
+          python3 scripts/publish_cloud_ota.py \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --archive "dist/doso-brainstem-${{ steps.meta.outputs.tag }}-linux-arm64.tar.gz" \
+            --channel "${{ inputs.channel || 'auto' }}" \
+            --overwrite
