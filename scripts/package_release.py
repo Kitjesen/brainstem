@@ -92,6 +92,13 @@ def main() -> int:
         help="Also publish/update the GitHub Release via `gh release create/upload`",
     )
     parser.add_argument("--repo", default="Kitjesen/brainstem", help="GitHub repo for --publish")
+    parser.add_argument(
+        "--sync-ota",
+        action="store_true",
+        help="Also run scripts/publish_cloud_ota.py to upload to private OSS, register Cloud OTA, and start canary rollout",
+    )
+    parser.add_argument("--ota-channel", default="auto", help="Channel for --sync-ota (auto/stable/qa/dev)")
+    parser.add_argument("--auto-rollout", default="canary", choices=("canary", "none"), help="Auto-rollout mode for --sync-ota")
     args = parser.parse_args()
 
     repo_root = (
@@ -280,6 +287,26 @@ sudo systemctl restart doso-brainstem.service
                 ]
             )
         print(f"PUBLISHED_RELEASE=https://github.com/{args.repo}/releases/tag/{tag}")
+
+    if args.sync_ota:
+        sync_script = pathlib.Path(__file__).resolve().parent / "publish_cloud_ota.py"
+        subprocess.check_call(
+            [
+                sys.executable,
+                str(sync_script),
+                "--tag",
+                tag,
+                "--archive",
+                str(bs_tar_path),
+                "--channel",
+                args.ota_channel,
+                "--hw-rev",
+                "arm64-universal",
+                "--auto-rollout",
+                args.auto_rollout,
+                "--overwrite",
+            ]
+        )
     return 0
 
 
