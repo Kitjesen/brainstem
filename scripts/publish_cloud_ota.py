@@ -313,7 +313,8 @@ def main() -> int:
         raise SystemExit(f"Tag {tag!r} does not contain a valid semver version (got {version!r})")
 
     channel = resolve_channel(tag, args.channel)
-    release_id = sanitize_release_id(args.release_id or f"brainstem-{version}-{channel}")
+    # Match tarball manifest.json `release_id` (= tag) so on-robot doso-ota health check passes cleanly.
+    release_id = sanitize_release_id(args.release_id or tag)
     object_key = f"firmware/{channel}/{release_id}/brainstem.tar.gz"
     sha256, size_bytes = sha256_file(args.archive)
 
