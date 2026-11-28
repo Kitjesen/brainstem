@@ -72,12 +72,16 @@ jobs:
           echo "commit=$(git rev-parse --short HEAD)" >> "${GITHUB_OUTPUT}"
           echo "Release tag: ${TAG} ($(git rev-parse --short HEAD))"
 
-      - name: Configure optional SSH deploy key for DOSO-SDK
+      - name: Configure git transport for DOSO-SDK
         shell: bash
         env:
           DOSO_SDK_DEPLOY_KEY: ${{ secrets.DOSO_SDK_DEPLOY_KEY }}
         run: |
-          if [ -n "${DOSO_SDK_DEPLOY_KEY}" ]; then
+          git config --global --unset-all url."git@github.com:Kitjesen/DOSO-SDK.git".insteadOf || true
+          git config --global --unset-all core.sshCommand || true
+          if git ls-remote --exit-code https://github.com/Kitjesen/DOSO-SDK.git HEAD >/dev/null 2>&1; then
+            echo "DOSO-SDK reachable via HTTPS; using direct HTTPS fetch."
+          elif [ -n "${DOSO_SDK_DEPLOY_KEY}" ]; then
             mkdir -p ~/.ssh
             printf '%s\n' "${DOSO_SDK_DEPLOY_KEY}" > ~/.ssh/doso_sdk_key
             chmod 600 ~/.ssh/doso_sdk_key
