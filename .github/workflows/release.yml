@@ -95,7 +95,7 @@ jobs:
           rustc --version
           cargo --version
           zig version
-          cargo zigbuild --version
+          cargo-zigbuild --version
           protoc --version
           gh --version
           python3 --version
