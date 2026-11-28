@@ -20,6 +20,11 @@ on:
           - stable
           - qa
           - dev
+      publish_github_release:
+        description: "Create/update GitHub Release with build archives (false = dry-run compile & package only)"
+        required: false
+        default: true
+        type: boolean
       sync_ota:
         description: "Sync ARM64 archive to DOSO private OSS & Cloud OTA"
         required: false
@@ -40,11 +45,12 @@ permissions:
 jobs:
   release-arm64:
     # Universal GLIBC 2.31 build runs on Ubuntu 20.04 (Jetson NX), Ubuntu 22.04 (RDK S100), and 24.04+.
-    # To avoid private-repo hosted-minutes limits, switch `runs-on` to `[self-hosted, linux]`.
-    runs-on: ubuntu-22.04
+    # Runs on our dedicated Aliyun Shanghai self-hosted builder (zero private-repo GitHub Actions minutes cost).
+    runs-on: [self-hosted, linux, x64, doso-builder]
     env:
       CYCLONEDDS_ROOT: off
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_TARGET_DIR: /home/ghrunner/cargo-target-brainstem
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -81,40 +87,41 @@ jobs:
             git config --global url."git@github.com:Kitjesen/DOSO-SDK.git".insteadOf "https://github.com/Kitjesen/DOSO-SDK"
           fi
 
-      - name: Install Rust toolchain (aarch64-unknown-linux-gnu)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.94.0"
-          targets: aarch64-unknown-linux-gnu
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install protoc
-        uses: arduino/setup-protoc@v3.0.0
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Install Zig & cargo-zigbuild
-        uses: taiki-e/install-action@v2
-        with:
-          tool: zig,cargo-zigbuild
+      - name: Verify pre-installed ARM64 cross-build toolchain
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:/usr/local/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustc --version
+          cargo --version
+          zig version
+          cargo zigbuild --version
+          protoc --version
+          gh --version
+          python3 --version
 
       - name: Build universal ARM64 release binaries (GLIBC 2.31+)
+        shell: bash
         run: |
           cargo zigbuild --release --locked \
             --target aarch64-unknown-linux-gnu.2.31 \
             -p doso-brainstem -p doso-cli
 
       - name: Package release archives & SHA256SUMS
+        shell: bash
         run: |
+          rm -rf dist
           python3 scripts/package_release.py \
             --tag "${{ steps.meta.outputs.tag }}" \
             --commit "${{ steps.meta.outputs.commit }}" \
-            --bin-dir target/aarch64-unknown-linux-gnu/release \
+            --bin-dir "${CARGO_TARGET_DIR}/aarch64-unknown-linux-gnu/release" \
             --out-dir dist
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_github_release != false }}
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
@@ -130,6 +137,7 @@ jobs:
 
       - name: Sync ARM64 firmware to DOSO Cloud OTA & Private OSS
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.sync_ota != false }}
+        shell: bash
         env:
           DOSO_OTA_CLOUD_URL: ${{ vars.DOSO_OTA_CLOUD_URL || 'https://api.dosorobotics.com/ota' }}
           DOSO_OSS_BUCKET: ${{ vars.DOSO_OSS_BUCKET || 'doso-ota-prod-shanghai' }}
