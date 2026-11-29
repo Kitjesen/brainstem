@@ -8,8 +8,7 @@
 | :--- | :--- | :--- | :--- |
 | **平地 (`flat`)** | `packages/flat_w5/` | `obs [1, 53]` → `@0 [1, 16]` | 单帧 clipped 53D（17 行 YAML） |
 | **楼梯 (`stairs`)** | `packages/stairs_cts_v39/` | `history [1, 530]` (TermMajor×10) + `single_obs [1, 53]` → `actions [1, 16]` | 双输入 CTS + `12 rad/s` 腿部限速（20 行 YAML） |
-| **站高调节 (`height`)** | `packages/height_th3f11/` | `observation [1, 58]` → `action [1, 16]` | `0.15–0.44057 m` (`0.12 m/s`, TH3F11 保守下限；底层训练至 `0.10 m`) + 100 帧平滑过渡 |
-| **站高备选 (`single_frame_height_v2`)** | `packages/single_frame_height_v2/` | `obs [1, 58]` → `@0 [1, 16]` | `0.25–0.50 m` (`0.05 m/s`) 保留回滚备选 |
+| **站高调节 (`height`)** | `packages/height_th3f11/` | `observation [1, 58]` → `action [1, 16]` | `0.15–0.44057 m` (`0.12 m/s`, TH3F11 保守下限；底层训练至 `0.10 m`) + `40 帧 (0.8 s)` 平滑交接 |
 | **摔倒恢复 (`recovery`)** | `packages/recovery_v89/` | `history [1, 360]` (`6×60`) → `raw_action [1, 16]` + `features [1, 56]` | 6×60 滑窗 + 相位时钟 + 动态 batch |
 
 ## 2. 15 行极简 `policy.yaml` 示例
@@ -73,8 +72,22 @@ doso-cli --admin-url http://192.168.66.13:5054 push ./models/packages/height_th3
 doso-cli --admin-url http://192.168.66.13:5054 rollback --slot height
 ```
 
-## 6. ONNX SHA256 校验值
+## 6. 体高模式（`height_th3f11`）速度范围、在线切换与坐下规范
+
+- **速度范围设定**：
+  - 策略训练命令范围：`vx ±2.5 m/s`、`vy ±1.0 m/s`、`wz ±1.0 rad/s`；
+  - 实机控制器默认普通档限速（`models/packages/height_th3f11/policy.yaml`）：**`vx_max = 0.5 m/s`、`vy_max = 0.3 m/s`、`yaw_max = 0.5 rad/s`**（兼顾低姿安全与操控跟手）；切换高速档（`SpeedMode::High`）时放开至全局上限。
+- **站立态与行走态统一闭环**：
+  - `height_th3f11` 关闭停机锁轮（`force_zero_wheel_on_stop: false`），在 `Standing` 和 `Walking` 状态下均保持轮足微调平衡；从体高 `Standing` 给速度进入 `Walking` 时不再重置动作历史或叠加二次入场混合。
+- **站立态在线平滑切模（无需趴地/下电）**：
+  - `平地 / 楼梯 → 体高`：站立态直接切换，目标高度锚定标准站高 `0.44057 m`，执行 `40 帧 (0.8 s)` `(pose, kp, kd)` smoothstep 无冲击交接；
+  - `体高 → 平地 / 楼梯`：若当前高度低于 `0.425 m`，先以 `0.15 m/s` 自动平滑回升至 `0.44057 m` 标准站姿，再执行 `40 帧 (0.8 s)` 交接回纯 PD 站立（`Kp=200` 锁轮省电）；
+  - 零速静止的 `Walking` 下发起切模时，先确认轮速与角速度收敛停稳（`300 ms`），再执行上述回升与交接；运动中（速度非零）禁止切模。
+- **体高模式坐下流程（先恢复 `Standing` 再坐下）**：
+  - 在体高模式下（无论当前处于 `Standing` 还是 `Walking`，也不论当前高度高低），执行 `SitDown` **绝不从低姿直接折腿坐下**：
+  - 引擎会先通过体高闭环以 `0.15 m/s` 平滑回升至标准站高 `0.44057 m` → 经 `35 帧 (0.7 s)` 平滑锚定回标准 `Standing` 站姿（W5 `Kp=200`） → 最后再自动衔接到标准 `SitDown`（`150 帧`）平稳落座至 `Grounded`。
+
+## 7. ONNX SHA256 校验值
 
 - `height/height_th3f11_policy.onnx`: `0d8a2d0a83d895063b78010dff394ce8f4b992afa5119ebd77cb7eba9a5873dc`
-- `height/single_frame_height_v2_policy.onnx`: `318bff03d1b765f30553bf5aea85a2b413f58a8a2078eae830a097e6475dffb5`
 - `recovery/policy_estimator_actor.onnx`: `1089a94bfe90749b9f4360cab99ffd4ade18a87956e43cf03dbd22f1c0e73016`

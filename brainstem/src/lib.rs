@@ -13,8 +13,7 @@ use tracing::{info, warn};
 use crate::hot_deploy::{PersistedSlotBindings, SLOT_BINDINGS_FILE};
 
 /// Preloads the 4 canonical Thunder baseline policy packages (`flat_w5`, `stairs_cts_v39`,
-/// `height_th3f11`, `recovery_v89`), any extra packages found in `packages_dir` (including
-/// preserved fallback packages like `single_frame_height_v2` and hot-persisted policies),
+/// `height_th3f11`, `recovery_v89`), any extra hot-persisted packages found in `packages_dir`,
 /// and restores persisted slot bindings (if `.doso_slots.json` is present).
 pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result<()> {
     let slot_defaults = [
@@ -212,7 +211,7 @@ mod tests {
     use doso_safety::SafetyConfig;
 
     #[test]
-    fn preload_packages_binds_height_slot_to_th3f11_and_keeps_v2_fallback() {
+    fn preload_packages_binds_height_slot_to_th3f11_without_legacy_v2() {
         let packages_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -229,12 +228,12 @@ mod tests {
             Some("height_th3f11")
         );
         assert!(
-            engine
+            !engine
                 .policies
                 .locomotion_names()
                 .iter()
                 .any(|n| n == "single_frame_height_v2"),
-            "single_frame_height_v2 fallback must remain loaded"
+            "legacy single_frame_height_v2 must be removed"
         );
 
         engine.switch_profile("height").expect("switch to height");

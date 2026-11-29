@@ -157,15 +157,6 @@ gains:
     assert_eq!(stairs_m.gains.stand_kd[12], 5.0);
     assert_eq!(stairs_m.action_decode.leg_rate_limit_rad_s, Some(12.0));
 
-    let height_m = PolicyManifest::from_yaml_str(
-        &std::fs::read_to_string(root.join("single_frame_height_v2/policy.yaml")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(height_m.gains.stand_kd[12], 1.0);
-    assert_eq!(height_m.command_limits.vx_max, 0.5);
-    assert_eq!(height_m.command_limits.vy_max, 0.3);
-    assert_eq!(height_m.command_limits.yaw_max, 0.3);
-
     let th3f11_m = PolicyManifest::from_yaml_str(
         &std::fs::read_to_string(root.join("height_th3f11/policy.yaml")).unwrap(),
     )
@@ -185,6 +176,7 @@ gains:
     assert_eq!(bh.max_m, 0.44057);
     assert_eq!(bh.default_m, 0.44057);
     assert_eq!(bh.rate_mps, 0.12);
+    assert_eq!(bh.handover_frames, 40);
 }
 
 #[test]

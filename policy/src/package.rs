@@ -297,18 +297,24 @@ impl PolicyRegistry {
         Ok(prev)
     }
 
-    pub fn switch_active(&mut self, name_or_slot: &str) -> Result<String> {
+    pub fn resolve_locomotion(&self, name_or_slot: &str) -> Result<String> {
         let resolved = self
             .slots
             .get(name_or_slot)
             .cloned()
             .unwrap_or_else(|| name_or_slot.to_string());
-        let Some(pkg) = self.packages.get_mut(&resolved) else {
+        let Some(pkg) = self.packages.get(&resolved) else {
             bail!("Unknown profile or slot '{name_or_slot}'");
         };
         if pkg.graph.manifest().kind != PolicyKind::Locomotion {
             bail!("Policy '{resolved}' is not a locomotion profile");
         }
+        Ok(resolved)
+    }
+
+    pub fn switch_active(&mut self, name_or_slot: &str) -> Result<String> {
+        let resolved = self.resolve_locomotion(name_or_slot)?;
+        let pkg = self.packages.get_mut(&resolved).unwrap();
         pkg.reset();
         self.active_locomotion = resolved.clone();
         Ok(resolved)

@@ -17,7 +17,6 @@ fn all_four_real_onnx_models_match_dart_brainstem_goldens_to_1e_5() {
     for pkg_name in [
         "flat_w5",
         "height_th3f11",
-        "single_frame_height_v2",
         "stairs_cts_v39",
         "recovery_v89",
     ] {
@@ -61,7 +60,7 @@ fn all_four_real_onnx_models_match_dart_brainstem_goldens_to_1e_5() {
 
 #[test]
 fn golden_gate_immediately_rejects_corrupted_action_expectations() {
-    let dir = packages_root().join("single_frame_height_v2");
+    let dir = packages_root().join("height_th3f11");
     let yaml = std::fs::read_to_string(dir.join("policy.yaml")).unwrap();
     let bad_golden = r#"
 max_abs_tolerance: 1e-4

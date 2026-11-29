@@ -531,11 +531,11 @@ fn speed_mode_clamps_walk_velocity_and_reclamps_on_downgrade() {
         }
     );
 
-    // Per-policy command_limits on single_frame_height_v2 clamp Normal mode to (0.5, 0.3, 0.3)
+    // Per-policy command_limits on height_th3f11 clamp Normal mode to (0.5, 0.3, 0.5)
     engine.disable_motors(false).unwrap();
     let height_pkg =
-        LoadedPolicyPackage::load_from_dir(packages_root().join("single_frame_height_v2"))
-            .expect("single_frame_height_v2 must load");
+        LoadedPolicyPackage::load_from_dir(packages_root().join("height_th3f11"))
+            .expect("height_th3f11 must load");
     engine
         .register_policy(height_pkg, Some("height"))
         .expect("register height");
@@ -557,7 +557,7 @@ fn speed_mode_clamps_walk_velocity_and_reclamps_on_downgrade() {
         WalkCommand {
             vx: 0.5,
             vy: -0.3,
-            yaw: 0.3,
+            yaw: 0.5,
         }
     );
 }
@@ -856,8 +856,8 @@ fn walk_tick_zero_does_not_trip_profile_bound_and_damp_ramps_from_infer_kp() {
 
     // Also register height policy to verify both non-height (`flat`) and height (`height`) profiles
     let height_pkg =
-        LoadedPolicyPackage::load_from_dir(packages_root().join("single_frame_height_v2"))
-            .expect("single_frame_height_v2 must load");
+        LoadedPolicyPackage::load_from_dir(packages_root().join("height_th3f11"))
+            .expect("height_th3f11 must load");
     engine
         .register_policy(height_pkg, Some("height"))
         .expect("register height");
@@ -2265,5 +2265,131 @@ fn p0_dart_safety_parity_red_estop_r1_l1_settle_soft_trip_and_low_voltage() {
     assert!(
         !after_lv.motor_output_enabled,
         "low-voltage graceful SitDown must disable motors upon reaching Grounded"
+    );
+}
+
+#[test]
+fn online_profile_switch_and_height_rise_before_sit_down() {
+    let mock_state = Arc::new(Mutex::new(SharedMockState::default()));
+    let mut engine = BrainEngine::new(
+        Box::new(ControllableHal::new(true, mock_state.clone())),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    load_baseline_packages(&mut engine);
+    let height_pkg = LoadedPolicyPackage::load_from_dir(packages_root().join("height_th3f11"))
+        .expect("height_th3f11 must load");
+    engine
+        .register_policy(height_pkg, Some("height"))
+        .expect("register height");
+
+    let mut now_us = 10_000u64;
+    let tick50 = |eng: &mut BrainEngine, ts: &mut u64| {
+        for _ in 0..4 {
+            *ts += 5_000;
+            eng.tick_200hz(*ts);
+        }
+    };
+
+    // 1. Stand up in `flat`
+    engine.switch_profile("flat").unwrap();
+    engine.enable_motors().unwrap();
+    tick50(&mut engine, &mut now_us);
+    engine.stand_up().unwrap();
+    for _ in 0..=155 {
+        tick50(&mut engine, &mut now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+
+    // 2. Online Standing switch: flat -> height (no SitDown / no Disable!)
+    engine.switch_profile("height").unwrap();
+    assert_eq!(engine.status_snapshot(now_us).active_profile, "height_th3f11");
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+    assert!(engine.height.is_handover_active());
+    assert!((engine.body_height_status().current_height_m - 0.44057).abs() < 1e-4);
+
+    // Run 45 ticks to complete 0.8s handover and verify TH3F11 keeps wheel micro-balance in Standing
+    for _ in 0..45 {
+        tick50(&mut engine, &mut now_us);
+    }
+    assert!(!engine.height.is_handover_active());
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+
+    // 3. Lower body height to 0.15m, then online-switch height -> flat:
+    //    must smoothly rise back to ~0.44057m FIRST, then blend into flat Standing.
+    engine.set_body_height(0.15).unwrap();
+    for _ in 0..140 {
+        tick50(&mut engine, &mut now_us);
+    }
+    assert!(
+        (engine.body_height_status().current_height_m - 0.15).abs() < 0.01,
+        "must reach 0.15m crouch"
+    );
+
+    engine.switch_profile("flat").unwrap();
+    assert_eq!(
+        engine.status_snapshot(now_us).fsm_state,
+        FsmState::Transitioning,
+        "low-height switch to flat must enter smooth rise + blend transition"
+    );
+    // Mid-rise: still running height_th3f11 while lifting smoothly toward 0.44057m
+    for _ in 0..30 {
+        tick50(&mut engine, &mut now_us);
+    }
+    assert!(
+        engine.body_height_status().current_height_m > 0.20,
+        "height must be rising smoothly before switching out"
+    );
+    // Complete rise (~100 ticks) + settle (8 ticks) + 40-frame blend
+    for _ in 0..160 {
+        tick50(&mut engine, &mut now_us);
+    }
+    let st_flat = engine.status_snapshot(now_us);
+    assert_eq!(st_flat.fsm_state, FsmState::Standing);
+    assert_eq!(
+        st_flat.active_profile,
+        "flat_w5_model89999_kp80_policy_zero_20260929"
+    );
+    assert!(st_flat.motor_output_enabled && !st_flat.critical_motor_fault);
+
+    // 4. Online switch flat -> height, crouch to 0.15m, then call SitDown:
+    //    must rise to standard Standing (~0.44m) first, then recover Standing pose, then SitDown -> Grounded!
+    engine.switch_profile("height").unwrap();
+    for _ in 0..45 {
+        tick50(&mut engine, &mut now_us);
+    }
+    engine.set_body_height(0.15).unwrap();
+    for _ in 0..140 {
+        tick50(&mut engine, &mut now_us);
+    }
+    assert!((engine.body_height_status().current_height_m - 0.15).abs() < 0.01);
+
+    engine.sit_down().unwrap();
+    assert_eq!(
+        engine.status_snapshot(now_us).fsm_state,
+        FsmState::Transitioning
+    );
+    // After 50 ticks (1.0s), must still be rising (not yet Grounded!)
+    for _ in 0..50 {
+        tick50(&mut engine, &mut now_us);
+    }
+    assert_eq!(
+        engine.status_snapshot(now_us).fsm_state,
+        FsmState::Transitioning
+    );
+    assert!(engine.body_height_status().current_height_m > 0.25);
+
+    // Drive through remaining rise (~60 ticks) + stand anchor (35 ticks) + SitDown (150 ticks)
+    for _ in 0..270 {
+        tick50(&mut engine, &mut now_us);
+    }
+    let after_sit = engine.status_snapshot(now_us);
+    assert_eq!(after_sit.fsm_state, FsmState::Grounded);
+    assert!(!after_sit.critical_motor_fault);
+    assert!(
+        (engine.body_height_status().current_height_m - 0.44057).abs() < 0.01,
+        "SitDown from low height must have risen back to 0.44m standard standing height before sitting"
     );
 }

@@ -24,4 +24,4 @@ command_limits:
   vy_max: 0.3
   yaw_max: 0.5
 capabilities:
-  body_height: { default_m: 0.44057, min_m: 0.15, max_m: 0.44057, rate_mps: 0.12, handover_frames: 100 }
+  body_height: { default_m: 0.44057, min_m: 0.15, max_m: 0.44057, rate_mps: 0.12, handover_frames: 40 }

@@ -35,6 +35,14 @@ const LOW_VOLTAGE_THRESHOLD_V: f32 = 42.0;
 const LOW_VOLTAGE_DEBOUNCE_TICKS: usize = 50; // 1.0s continuous @ 50Hz
 const LOW_VOLTAGE_SIT_TIMEOUT_TICKS: usize = 400; // 8.0s @ 50Hz
 
+/// Online smooth profile switching & body-height standing dock parameters (@ 50Hz).
+const PROFILE_SWITCH_BLEND_FRAMES: usize = 40; // 0.8s smoothstep (pose, kp, kd) handover
+const HEIGHT_DOCK_RISE_RATE_MPS: f64 = 0.15; // Smooth rise to standard standing height
+const HEIGHT_DOCK_TOL_M: f64 = 0.015; // Within 1.5 cm of standard height counts as docked
+const HEIGHT_DOCK_SETTLE_TICKS: usize = 8; // 160ms settle at dock height before gain blend
+const HEIGHT_DOCK_MAX_RISE_TICKS: usize = 250; // 5.0s cap for height rise phase
+const HEIGHT_SIT_STAND_BLEND_COUNTS: usize = 35; // 0.7s blend into standard Standing before SitDown
+
 #[derive(Debug, Clone, Copy)]
 struct PendingWalkStandUp {
     button: &'static str,
@@ -133,6 +141,26 @@ enum TransitionTask {
         post_ramp_ticks: usize,
     },
     Gesture(GesturePlayer),
+    ProfileSwitch {
+        target_profile: String,
+        settling_walk: bool,
+        settle_ticks: usize,
+        waited_settle_ticks: usize,
+        rising_to_dock: bool,
+        dock_height_m: f64,
+        rise_ticks: usize,
+        dock_settled_ticks: usize,
+        entry_pose: JointVec16,
+        entry_kp: JointVec16,
+        entry_kd: JointVec16,
+        step: usize,
+        total: usize,
+    },
+    HeightRiseThenSit {
+        dock_height_m: f64,
+        rise_ticks: usize,
+        settled_ticks: usize,
+    },
 }
 
 /// Complete, decoupled deterministic Brainstem control engine!
@@ -278,23 +306,182 @@ impl BrainEngine {
     }
 
     pub fn switch_profile(&mut self, name_or_slot: &str) -> Result<String> {
-        if self.fsm != FsmState::Grounded
-            || self.safety.motor_output_enabled()
-            || self.recovery.selected()
-            || self.external.active
-        {
-            bail!(
-                "Profile switch requires Grounded state, disabled motors, and no active Recovery/External session"
-            );
+        if self.recovery.selected() || self.external.active {
+            bail!("Profile switch refused while Recovery or External control session is active");
         }
-        let active = self.policies.switch_active(name_or_slot)?;
-        self.sync_height_spec();
-        self.height.clear_handover();
-        if let Some(pkg) = self.policies.active() {
-            self.gestures
-                .reanchor_builtins(&pkg.graph.manifest().kinematics.standing_pose);
+        if let Some(reason) = self.safety.latched_fault() {
+            bail!("Profile switch refused: latched safety fault {reason:?}");
         }
-        Ok(active)
+        let resolved = self.policies.resolve_locomotion(name_or_slot)?;
+
+        match self.fsm {
+            FsmState::Grounded => {
+                let active = self.policies.switch_active(&resolved)?;
+                self.sync_height_spec();
+                self.height.anchor_height(self.height.max_m);
+                self.height.clear_handover();
+                if let Some(pkg) = self.policies.active() {
+                    self.gestures
+                        .reanchor_builtins(&pkg.graph.manifest().kinematics.standing_pose);
+                }
+                Ok(active)
+            }
+            FsmState::Standing => {
+                if self.policies.active_name() == resolved {
+                    return Ok(resolved);
+                }
+                let target_has_height = self
+                    .policies
+                    .get(&resolved)
+                    .and_then(|p| p.graph.manifest().capabilities.body_height.as_ref())
+                    .is_some();
+                let (stand_kp, stand_kd) = self.active_stand_gains();
+                let entry_pose = self.last_commanded_pose.discard_wheels();
+                let entry_kp = if self.last_commanded_kp.0[0] > 0.0 {
+                    self.last_commanded_kp
+                } else {
+                    stand_kp
+                };
+                let entry_kd = if self.last_commanded_kd.0[0] > 0.0 {
+                    self.last_commanded_kd
+                } else {
+                    stand_kd
+                };
+
+                // Fast path: non-height Standing (W5 PD) -> body-height policy (0.8s bumpless handover in Standing).
+                if !self.height.supported && target_has_height {
+                    let active = self.policies.switch_active(&resolved)?;
+                    self.sync_height_spec();
+                    self.height.anchor_height(self.height.max_m);
+                    self.height.start_handover(entry_pose, entry_kp, entry_kd);
+                    if let Some(pkg) = self.policies.active() {
+                        self.gestures
+                            .reanchor_builtins(&pkg.graph.manifest().kinematics.standing_pose);
+                    }
+                    tracing::info!(
+                        target = %active,
+                        handover_frames = self.height.supported,
+                        "Online profile switch in Standing -> body-height bumpless handover"
+                    );
+                    return Ok(active);
+                }
+
+                // Height -> non-height (or non-height -> non-height): smoothly rise to dock height if low, then 0.8s blend.
+                let need_rise =
+                    self.height.supported && self.height.current_m < self.height.max_m - HEIGHT_DOCK_TOL_M;
+                let dock_height_m = self.height.max_m;
+                self.walk_cmd = WalkCommand::default();
+                self.pending_walk_stand_up = None;
+                self.fsm = FsmState::Transitioning;
+                if need_rise {
+                    self.height.target_m = dock_height_m;
+                    tracing::info!(
+                        target = %resolved,
+                        from_h = format_args!("{:.3}", self.height.current_m),
+                        dock_h = format_args!("{:.3}", dock_height_m),
+                        "Online profile switch: rising smoothly to standard standing height first"
+                    );
+                    self.transition_task = Some(TransitionTask::ProfileSwitch {
+                        target_profile: resolved.clone(),
+                        settling_walk: false,
+                        settle_ticks: 0,
+                        waited_settle_ticks: 0,
+                        rising_to_dock: true,
+                        dock_height_m,
+                        rise_ticks: 0,
+                        dock_settled_ticks: 0,
+                        entry_pose,
+                        entry_kp,
+                        entry_kd,
+                        step: 0,
+                        total: PROFILE_SWITCH_BLEND_FRAMES,
+                    });
+                } else {
+                    self.policies.switch_active(&resolved)?;
+                    self.sync_height_spec();
+                    self.height.clear_handover();
+                    if let Some(pkg) = self.policies.active() {
+                        self.gestures
+                            .reanchor_builtins(&pkg.graph.manifest().kinematics.standing_pose);
+                    }
+                    tracing::info!(
+                        target = %resolved,
+                        frames = PROFILE_SWITCH_BLEND_FRAMES,
+                        "Online profile switch in Standing -> 0.8s bumpless gain/pose blend"
+                    );
+                    self.transition_task = Some(TransitionTask::ProfileSwitch {
+                        target_profile: resolved.clone(),
+                        settling_walk: false,
+                        settle_ticks: 0,
+                        waited_settle_ticks: 0,
+                        rising_to_dock: false,
+                        dock_height_m,
+                        rise_ticks: 0,
+                        dock_settled_ticks: 0,
+                        entry_pose,
+                        entry_kp,
+                        entry_kd,
+                        step: 0,
+                        total: PROFILE_SWITCH_BLEND_FRAMES,
+                    });
+                }
+                Ok(resolved)
+            }
+            FsmState::Walking => {
+                if !self.walk_cmd.is_zero() {
+                    bail!("Profile switch refused while moving: stop walking first");
+                }
+                if self.policies.active_name() == resolved {
+                    return Ok(resolved);
+                }
+                let need_rise =
+                    self.height.supported && self.height.current_m < self.height.max_m - HEIGHT_DOCK_TOL_M;
+                let dock_height_m = self.height.max_m;
+                if need_rise {
+                    self.height.target_m = dock_height_m;
+                }
+                self.pending_walk_stand_up = None;
+                self.fsm = FsmState::Transitioning;
+                let (infer_kp, infer_kd) = self.active_infer_gains();
+                let entry_pose = self.last_commanded_pose.discard_wheels();
+                let entry_kp = if self.last_commanded_kp.0[0] > 0.0 {
+                    self.last_commanded_kp
+                } else {
+                    infer_kp
+                };
+                let entry_kd = if self.last_commanded_kd.0[0] > 0.0 {
+                    self.last_commanded_kd
+                } else {
+                    infer_kd
+                };
+                tracing::info!(
+                    target = %resolved,
+                    need_rise,
+                    "Online profile switch from zero-command Walking: settling before handover"
+                );
+                self.transition_task = Some(TransitionTask::ProfileSwitch {
+                    target_profile: resolved.clone(),
+                    settling_walk: true,
+                    settle_ticks: 0,
+                    waited_settle_ticks: 0,
+                    rising_to_dock: need_rise,
+                    dock_height_m,
+                    rise_ticks: 0,
+                    dock_settled_ticks: 0,
+                    entry_pose,
+                    entry_kp,
+                    entry_kd,
+                    step: 0,
+                    total: PROFILE_SWITCH_BLEND_FRAMES,
+                });
+                Ok(resolved)
+            }
+            other => {
+                bail!(
+                    "Profile switch requires Grounded, Standing, or stationary Walking state (current={other:?})"
+                );
+            }
+        }
     }
 
     pub fn rollback_slot(&mut self, slot: &str) -> Result<String> {
@@ -411,7 +598,10 @@ impl BrainEngine {
     pub fn status_snapshot(&self, now_us: u64) -> BrainStatusSnapshot {
         let (transition, gesture_name) = match &self.transition_task {
             Some(TransitionTask::StandUp { .. }) => (BodyTransitionKind::StandUp, String::new()),
-            Some(TransitionTask::SitDown { .. }) => (BodyTransitionKind::SitDown, String::new()),
+            Some(TransitionTask::SitDown { .. })
+            | Some(TransitionTask::HeightRiseThenSit { .. }) => {
+                (BodyTransitionKind::SitDown, String::new())
+            }
             Some(TransitionTask::Gesture(g)) => (BodyTransitionKind::Gesture, g.name().to_string()),
             _ => (BodyTransitionKind::None, String::new()),
         };
@@ -636,10 +826,10 @@ impl BrainEngine {
                 Some(TransitionTask::StandUp {
                     pending_sit_down: true,
                     ..
-                })
+                }) | Some(TransitionTask::HeightRiseThenSit { .. })
             )
         {
-            // Already recovering to upright standing before sitting down; ignore duplicate L2.
+            // Already recovering to upright standing before sitting down; ignore duplicate L2/SitDown.
             return Ok(());
         }
         let is_gesture = self.fsm == FsmState::Transitioning
@@ -660,7 +850,31 @@ impl BrainEngine {
             pkg.graph.manifest().kinematics.clone()
         };
         let start = self.latest_proprio.positions().discard_wheels();
-        if self.fsm == FsmState::Walking || is_gesture {
+        if self.height.supported && (self.fsm == FsmState::Standing || self.fsm == FsmState::Walking)
+        {
+            // Body-height mode ALWAYS restores standard Standing (0.44m W5 upright pose) first,
+            // then chains into SitDown — preventing direct fold-down from low crouch poses.
+            self.walk_cmd = WalkCommand::default();
+            self.pending_walk_stand_up = None;
+            let dock_h = self.height.max_m;
+            if self.height.current_m < dock_h - HEIGHT_DOCK_TOL_M {
+                self.height.target_m = dock_h;
+                self.fsm = FsmState::Transitioning;
+                tracing::info!(
+                    from_h = format_args!("{:.3}", self.height.current_m),
+                    dock_h = format_args!("{:.3}", dock_h),
+                    "SitDown from body-height crouch: rising smoothly to standard Standing first"
+                );
+                self.transition_task = Some(TransitionTask::HeightRiseThenSit {
+                    dock_height_m: dock_h,
+                    rise_ticks: 0,
+                    settled_ticks: 0,
+                });
+            } else {
+                let standing_target = JointVec16(kinematics.standing_pose).discard_wheels();
+                self.begin_stand_up_from(start, standing_target, HEIGHT_SIT_STAND_BLEND_COUNTS, true);
+            }
+        } else if self.fsm == FsmState::Walking || is_gesture {
             // Recover smoothly back to upright standing before sitting down.
             let standing_target = JointVec16(kinematics.standing_pose).discard_wheels();
             self.begin_stand_up_from(start, standing_target, kinematics.stand_up_counts, true);
@@ -1029,12 +1243,20 @@ impl BrainEngine {
         let is_gesture = self.fsm == FsmState::Transitioning
             && matches!(self.transition_task, Some(TransitionTask::Gesture(_)));
         if (self.fsm == FsmState::Standing || is_gesture) && !cmd.is_zero() {
+            let seamless_height = self.fsm == FsmState::Standing && self.height.supported;
             self.transition_task = None;
-            if let Some(pkg) = self.policies.active_mut() {
-                pkg.reset();
+            if !seamless_height {
+                if let Some(pkg) = self.policies.active_mut() {
+                    pkg.reset();
+                }
+                self.walk_entry_pose = self.last_commanded_pose.discard_wheels();
+                self.walk_entry_frame = 0;
+            } else {
+                // Body-height policy is already running continuously in Standing: keep raw action
+                // history intact and skip redundant 25-frame walk-entry re-blend.
+                self.walk_entry_pose = self.last_commanded_pose;
+                self.walk_entry_frame = 25;
             }
-            self.walk_entry_pose = self.last_commanded_pose.discard_wheels();
-            self.walk_entry_frame = 0;
             self.force_wheel_stop = false;
             self.fsm = FsmState::Walking;
         } else if self.fsm == FsmState::Walking && cmd.is_zero() {
@@ -1407,7 +1629,20 @@ impl BrainEngine {
 
         // 3. 50Hz Built-in FSM transitions & Locomotion
         self.tick_low_voltage_protection(&proprio);
-        let bh_cmd = self.height.tick_height(0.02);
+        let rising_fast = matches!(
+            self.transition_task,
+            Some(TransitionTask::HeightRiseThenSit { .. })
+                | Some(TransitionTask::ProfileSwitch {
+                    rising_to_dock: true,
+                    ..
+                })
+        );
+        let bh_cmd = if rising_fast {
+            self.height
+                .tick_height_with_rate(0.02, HEIGHT_DOCK_RISE_RATE_MPS)
+        } else {
+            self.height.tick_height(0.02)
+        };
         let (stand_kp, stand_kd) = self.active_stand_gains();
         let (infer_kp, infer_kd) = self.active_infer_gains();
 
@@ -1513,6 +1748,7 @@ impl BrainEngine {
                                         self.fsm = FsmState::Standing;
                                         tracing::info!("StandUp completed; FSM entered Standing");
                                         if self.height.supported {
+                                            self.height.anchor_height(self.height.max_m);
                                             self.height.start_handover(pose, stand_kp, stand_kd);
                                         }
                                     }
@@ -1690,6 +1926,292 @@ impl BrainEngine {
                                 Vec::new(),
                             );
                         }
+                        TransitionTask::ProfileSwitch {
+                            target_profile,
+                            settling_walk,
+                            settle_ticks,
+                            waited_settle_ticks,
+                            rising_to_dock,
+                            dock_height_m,
+                            rise_ticks,
+                            dock_settled_ticks,
+                            entry_pose,
+                            entry_kp,
+                            entry_kd,
+                            step,
+                            total,
+                        } => {
+                            if *settling_walk || *rising_to_dock {
+                                // Run the currently active policy at zero velocity while settling / rising smoothly.
+                                let mut step_out: Option<(
+                                    JointVec16,
+                                    ([f64; NUM_JOINTS], [f64; NUM_JOINTS]),
+                                )> = None;
+                                if let Some(pkg) = self.policies.active_mut() {
+                                    let manifest = pkg.graph.manifest();
+                                    let bounds = (
+                                        manifest.action_decode.lower_limits,
+                                        manifest.action_decode.upper_limits,
+                                    );
+                                    let ctx = PolicyEvalContext::from_proprio(
+                                        &proprio,
+                                        WalkCommand::default(),
+                                        bh_cmd,
+                                        false,
+                                    );
+                                    if let Ok(out) = pkg.step(&ctx) {
+                                        step_out = Some((out.target_action, bounds));
+                                    }
+                                }
+                                if let Some((raw_target, bounds)) = step_out {
+                                    let (pose, kp, kd) = self.height.apply_handover(
+                                        raw_target, infer_kp, infer_kd,
+                                    );
+                                    self.last_commanded_pose = pose;
+                                    let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
+                                    if self
+                                        .dispatch_mit_checked(
+                                            &proprio,
+                                            now_us,
+                                            true,
+                                            Some((&bounds.0, &bounds.1)),
+                                            &cmd,
+                                        )
+                                        .is_ok()
+                                    {
+                                        if *settling_walk {
+                                            *waited_settle_ticks += 1;
+                                            if Self::is_walk_settle_stationary(&proprio) {
+                                                *settle_ticks += 1;
+                                            } else {
+                                                *settle_ticks = 0;
+                                            }
+                                            if *settle_ticks >= STAND_UP_SETTLE_REQUIRED_TICKS
+                                                || *waited_settle_ticks >= STAND_UP_SETTLE_TIMEOUT_TICKS
+                                            {
+                                                *settling_walk = false;
+                                            }
+                                        }
+                                        if !*settling_walk && *rising_to_dock {
+                                            *rise_ticks += 1;
+                                            if (self.height.current_m - *dock_height_m).abs()
+                                                <= 0.005
+                                            {
+                                                *dock_settled_ticks += 1;
+                                            } else {
+                                                *dock_settled_ticks = 0;
+                                            }
+                                            if *dock_settled_ticks >= HEIGHT_DOCK_SETTLE_TICKS
+                                                || *rise_ticks >= HEIGHT_DOCK_MAX_RISE_TICKS
+                                            {
+                                                *rising_to_dock = false;
+                                            }
+                                        }
+                                        if !*settling_walk && !*rising_to_dock {
+                                            let next_entry_pose = pose.discard_wheels();
+                                            let next_target = target_profile.clone();
+                                            if self.policies.switch_active(&next_target).is_ok() {
+                                                self.sync_height_spec();
+                                                if let Some(pkg) = self.policies.active() {
+                                                    self.gestures.reanchor_builtins(
+                                                        &pkg.graph
+                                                            .manifest()
+                                                            .kinematics
+                                                            .standing_pose,
+                                                    );
+                                                }
+                                                if self.height.supported {
+                                                    self.height.anchor_height(self.height.max_m);
+                                                    self.height.start_handover(
+                                                        next_entry_pose,
+                                                        kp,
+                                                        kd,
+                                                    );
+                                                    self.fsm = FsmState::Standing;
+                                                    tracing::info!(
+                                                        profile = %next_target,
+                                                        "Online profile switch docked -> body-height handover in Standing"
+                                                    );
+                                                } else {
+                                                    *entry_pose = next_entry_pose;
+                                                    *entry_kp = kp;
+                                                    *entry_kd = kd;
+                                                    *step = 0;
+                                                    self.transition_task = Some(task);
+                                                }
+                                            } else {
+                                                self.fsm = FsmState::Standing;
+                                            }
+                                        } else {
+                                            self.transition_task = Some(task);
+                                        }
+                                    }
+                                    self.record_history(
+                                        now_us,
+                                        &proprio,
+                                        prev_action,
+                                        pose,
+                                        kp,
+                                        kd,
+                                        Vec::new(),
+                                    );
+                                } else {
+                                    self.enter_damp();
+                                    self.record_history(
+                                        now_us,
+                                        &proprio,
+                                        prev_action,
+                                        self.last_commanded_pose,
+                                        JointVec16::zero(),
+                                        stand_kd,
+                                        Vec::new(),
+                                    );
+                                }
+                            } else {
+                                // Phase 2: smoothstep `(entry_pose, entry_kp, entry_kd)` -> target standing `(pose, stand_kp, stand_kd)`.
+                                let target_stand_pose = self
+                                    .policies
+                                    .active()
+                                    .map(|p| {
+                                        JointVec16(p.graph.manifest().kinematics.standing_pose)
+                                            .discard_wheels()
+                                    })
+                                    .unwrap_or(*entry_pose);
+                                let linear = if *total == 0 {
+                                    1.0
+                                } else {
+                                    (*step as f64 / *total as f64).clamp(0.0, 1.0)
+                                };
+                                let smooth = linear * linear * (3.0 - 2.0 * linear);
+                                let pose = JointVec16::lerp(entry_pose, &target_stand_pose, smooth)
+                                    .discard_wheels();
+                                let kp = JointVec16::lerp(entry_kp, &stand_kp, smooth);
+                                let kd = JointVec16::lerp(entry_kd, &stand_kd, smooth);
+                                self.last_commanded_pose = pose;
+                                let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
+                                if self
+                                    .dispatch_mit_checked(&proprio, now_us, true, None, &cmd)
+                                    .is_ok()
+                                {
+                                    if *step >= *total {
+                                        self.fsm = FsmState::Standing;
+                                        tracing::info!(
+                                            profile = %target_profile,
+                                            "Online profile switch completed; FSM entered Standing"
+                                        );
+                                    } else {
+                                        *step += 1;
+                                        self.transition_task = Some(task);
+                                    }
+                                }
+                                self.record_history(
+                                    now_us,
+                                    &proprio,
+                                    prev_action,
+                                    pose,
+                                    kp,
+                                    kd,
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                        TransitionTask::HeightRiseThenSit {
+                            dock_height_m,
+                            rise_ticks,
+                            settled_ticks,
+                        } => {
+                            let mut step_out: Option<(
+                                JointVec16,
+                                ([f64; NUM_JOINTS], [f64; NUM_JOINTS]),
+                            )> = None;
+                            if let Some(pkg) = self.policies.active_mut() {
+                                let manifest = pkg.graph.manifest();
+                                let bounds = (
+                                    manifest.action_decode.lower_limits,
+                                    manifest.action_decode.upper_limits,
+                                );
+                                let ctx = PolicyEvalContext::from_proprio(
+                                    &proprio,
+                                    WalkCommand::default(),
+                                    bh_cmd,
+                                    false,
+                                );
+                                if let Ok(out) = pkg.step(&ctx) {
+                                    step_out = Some((out.target_action, bounds));
+                                }
+                            }
+                            if let Some((raw_target, bounds)) = step_out {
+                                let (pose, kp, kd) =
+                                    self.height.apply_handover(raw_target, infer_kp, infer_kd);
+                                self.last_commanded_pose = pose;
+                                let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
+                                if self
+                                    .dispatch_mit_checked(
+                                        &proprio,
+                                        now_us,
+                                        true,
+                                        Some((&bounds.0, &bounds.1)),
+                                        &cmd,
+                                    )
+                                    .is_ok()
+                                {
+                                    *rise_ticks += 1;
+                                    if (self.height.current_m - *dock_height_m).abs() <= 0.005 {
+                                        *settled_ticks += 1;
+                                    } else {
+                                        *settled_ticks = 0;
+                                    }
+                                    if *settled_ticks >= HEIGHT_DOCK_SETTLE_TICKS
+                                        || *rise_ticks >= HEIGHT_DOCK_MAX_RISE_TICKS
+                                    {
+                                        if let Some(kinematics) = self
+                                            .policies
+                                            .active()
+                                            .map(|p| p.graph.manifest().kinematics.clone())
+                                        {
+                                            let standing_target =
+                                                JointVec16(kinematics.standing_pose)
+                                                    .discard_wheels();
+                                            let start = proprio.positions().discard_wheels();
+                                            tracing::info!(
+                                                dock_h = format_args!("{:.3}", self.height.current_m),
+                                                "Body-height rise reached Standing height; anchoring Standing then SitDown"
+                                            );
+                                            self.begin_stand_up_from(
+                                                start,
+                                                standing_target,
+                                                HEIGHT_SIT_STAND_BLEND_COUNTS,
+                                                true,
+                                            );
+                                        } else {
+                                            self.fsm = FsmState::Standing;
+                                        }
+                                    } else {
+                                        self.transition_task = Some(task);
+                                    }
+                                }
+                                self.record_history(
+                                    now_us,
+                                    &proprio,
+                                    prev_action,
+                                    pose,
+                                    kp,
+                                    kd,
+                                    Vec::new(),
+                                );
+                            } else {
+                                self.enter_damp();
+                                self.record_history(
+                                    now_us,
+                                    &proprio,
+                                    prev_action,
+                                    self.last_commanded_pose,
+                                    JointVec16::zero(),
+                                    stand_kd,
+                                    Vec::new(),
+                                );
+                            }
+                        }
                     }
                 } else {
                     self.record_history(
@@ -1706,24 +2228,38 @@ impl BrainEngine {
             FsmState::Standing => {
                 // Keep policy history warm while holding standing pose (or running height policy if active!)
                 if self.height.supported {
-                    let mut height_step: Option<JointVec16> = None;
+                    let mut height_step: Option<(
+                        JointVec16,
+                        ([f64; NUM_JOINTS], [f64; NUM_JOINTS]),
+                    )> = None;
                     if let Some(pkg) = self.policies.active_mut() {
+                        let manifest = pkg.graph.manifest();
+                        let bounds = (
+                            manifest.action_decode.lower_limits,
+                            manifest.action_decode.upper_limits,
+                        );
                         let ctx = PolicyEvalContext::from_proprio(
                             &proprio,
                             WalkCommand::default(),
                             bh_cmd,
-                            true,
+                            false,
                         );
                         if let Ok(out) = pkg.step(&ctx) {
-                            height_step = Some(out.target_action.discard_wheels());
+                            height_step = Some((out.target_action, bounds));
                         }
                     }
-                    if let Some(raw_target) = height_step {
+                    if let Some((raw_target, bounds)) = height_step {
                         let (pose, kp, kd) =
                             self.height.apply_handover(raw_target, infer_kp, infer_kd);
                         self.last_commanded_pose = pose;
                         let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
-                        let _ = self.dispatch_mit_checked(&proprio, now_us, true, None, &cmd);
+                        let _ = self.dispatch_mit_checked(
+                            &proprio,
+                            now_us,
+                            true,
+                            Some((&bounds.0, &bounds.1)),
+                            &cmd,
+                        );
                         self.record_history(
                             now_us,
                             &proprio,
@@ -2219,7 +2755,7 @@ mod gesture_tests {
 
     #[test]
     fn height_mode_starts_handover_after_gesture() {
-        let mut engine = standing_engine("single_frame_height_v2");
+        let mut engine = standing_engine("height_th3f11");
         assert!(engine.height.supported);
         engine.height.clear_handover();
         assert!(!engine.height.is_handover_active());

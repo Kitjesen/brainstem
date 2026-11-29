@@ -93,6 +93,15 @@ impl BodyHeightController {
         Ok(())
     }
 
+    pub fn anchor_height(&mut self, height_m: f64) {
+        if !self.supported || !height_m.is_finite() {
+            return;
+        }
+        let clamped = height_m.clamp(self.min_m, self.max_m);
+        self.current_m = clamped;
+        self.target_m = clamped;
+    }
+
     pub fn start_handover(&mut self, pose: JointVec16, kp: JointVec16, kd: JointVec16) {
         self.entry_pose = pose;
         self.entry_kp = kp;
@@ -110,10 +119,15 @@ impl BodyHeightController {
 
     /// Advances `current_m` toward `target_m` at `rate_mps * dt_s`.
     pub fn tick_height(&mut self, dt_s: f64) -> f64 {
+        self.tick_height_with_rate(dt_s, self.rate_mps)
+    }
+
+    /// Advances `current_m` toward `target_m` using an explicit ramp rate (`rate_mps * dt_s`).
+    pub fn tick_height_with_rate(&mut self, dt_s: f64, rate_mps: f64) -> f64 {
         if !self.supported {
             return 0.0;
         }
-        let max_step = self.rate_mps * dt_s;
+        let max_step = rate_mps.max(0.0) * dt_s;
         let diff = self.target_m - self.current_m;
         self.current_m += diff.clamp(-max_step, max_step);
         self.current_m
