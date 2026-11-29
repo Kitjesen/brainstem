@@ -224,7 +224,7 @@ def main() -> int:
 |---|---|---|
 | `{bs_tar_name}` | `bin/doso-brainstem`, `bin/doso-cli`, `data/gestures/{{index,library}}.json`, `manifest.json`, `release.json`, `SHA256SUMS` | `{bs_tar_sha}` |
 | `{gestures_tar_name}` | 35 onboard gestures (`data/gestures/{{index,library}}.json`, LF) | `{gestures_tar_sha}` |
-| `{models_tar_name}` | 4 RL policy packages (`flat_w5`, `stairs_cts_v39`, `height_th3f11` [`0.15~0.44m`, `vx 0.5 / vy 0.3 / yaw 0.5`], `recovery_v89`) | `{models_tar_sha}` |
+| `{models_tar_name}` | 4 RL policy packages (`flat_w5`, `stairs_cts_v39`, `height_th3f11` [`0.15~0.44m`, `vx 1.5 / vy 0.6 / yaw 1.0`], `recovery_v89`) | `{models_tar_sha}` |
 | `SHA256SUMS.txt` | Top-level archive checksums | — |
 
 ### Embedded Binary Checksums

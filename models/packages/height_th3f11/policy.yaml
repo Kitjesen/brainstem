@@ -20,8 +20,8 @@ gains:
   kp: { hip: 100.0, thigh: 100.0, calf: 100.0 }
   kd: { hip: 5.0, thigh: 5.0, calf: 5.0, wheel: 1.0 }
 command_limits:
-  vx_max: 0.5
-  vy_max: 0.3
-  yaw_max: 0.5
+  vx_max: 1.5
+  vy_max: 0.6
+  yaw_max: 1.0
 capabilities:
   body_height: { default_m: 0.44057, min_m: 0.15, max_m: 0.44057, rate_mps: 0.12, handover_frames: 40 }

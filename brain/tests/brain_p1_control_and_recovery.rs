@@ -531,7 +531,7 @@ fn speed_mode_clamps_walk_velocity_and_reclamps_on_downgrade() {
         }
     );
 
-    // Per-policy command_limits on height_th3f11 clamp Normal mode to (0.5, 0.3, 0.5)
+    // Per-policy command_limits on height_th3f11 clamp Normal mode to (1.5, 0.6, 1.0)
     engine.disable_motors(false).unwrap();
     let height_pkg =
         LoadedPolicyPackage::load_from_dir(packages_root().join("height_th3f11"))
@@ -547,17 +547,17 @@ fn speed_mode_clamps_walk_velocity_and_reclamps_on_downgrade() {
     }
     engine
         .set_walk_velocity(WalkCommand {
-            vx: 1.0,
+            vx: 2.0,
             vy: -1.0,
-            yaw: 1.0,
+            yaw: 1.5,
         })
         .unwrap();
     assert_eq!(
         engine.walk_command(),
         WalkCommand {
-            vx: 0.5,
-            vy: -0.3,
-            yaw: 0.5,
+            vx: 1.5,
+            vy: -0.6,
+            yaw: 1.0,
         }
     );
 }
