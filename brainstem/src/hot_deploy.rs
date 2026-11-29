@@ -38,6 +38,10 @@ pub struct HotDeployConfig {
     pub release_id: String,
     /// Optional PKCS#8 Ed25519 PEM signing key path (`DOSO_HEALTH_SIGNING_KEY`) for signed `/health`.
     pub health_signing_key_path: Option<PathBuf>,
+    /// Active native Zenoh listen endpoint(s) reported in `GET /health` when Zenoh is enabled.
+    pub zenoh_listen: Option<String>,
+    /// Active Zenoh keyspace prefix reported in `GET /health` when Zenoh is enabled.
+    pub zenoh_prefix: Option<String>,
 }
 
 impl Default for HotDeployConfig {
@@ -49,6 +53,8 @@ impl Default for HotDeployConfig {
             version: "v0.0.1".to_string(),
             release_id: "v0.0.1".to_string(),
             health_signing_key_path: None,
+            zenoh_listen: None,
+            zenoh_prefix: None,
         }
     }
 }
@@ -107,6 +113,10 @@ struct HealthCorePayload {
     online_mask: u16,
     imu_fresh: bool,
     vbus_min_v: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zenoh_listen: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zenoh_prefix: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -428,6 +438,8 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
             online_mask,
             imu_fresh,
             vbus_min_v,
+            zenoh_listen: state.cfg.zenoh_listen.clone(),
+            zenoh_prefix: state.cfg.zenoh_prefix.clone(),
         }
     };
     let ok = core.ok;

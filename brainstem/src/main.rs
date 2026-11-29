@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -5,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use brainstem_dds_bridge::{
-    spawn_base_gateway_on_listener, AskMeVoiceConfig, BaseGatewayConfig, BaseGatewayService,
+    spawn_base_gateway_on_listener, spawn_zenoh_base_gateway, AskMeVoiceConfig, BaseGatewayConfig,
+    BaseGatewayService,
 };
 use clap::Parser;
 use doso_brain::BrainEngine;
@@ -14,6 +16,7 @@ use doso_brainstem::hot_deploy::{
     build_hot_deploy_router_with_config, generate_boot_id, write_boot_id_marker, HotDeployConfig,
     DEFAULT_BOOT_ID_MARKER_PATH,
 };
+use doso_brainstem::zenoh_telemetry::spawn_zenoh_telemetry_broadcaster;
 use doso_brainstem::{preload_gestures, preload_packages};
 use doso_core::{MitCmd16, MitTarget};
 use doso_hal::{BenchNullHal, HalBackend};
@@ -24,6 +27,7 @@ use doso_sdk::internal::motion_board::rpc::{
     robot_recovery_server::RobotRecoveryServer,
 };
 use doso_shm_ipc::{DosoProprioPayload, ExternalCmdReader, ProprioRingWriter};
+use doso_zenoh::ZenohServerConfig;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -85,7 +89,15 @@ struct Args {
     )]
     local_status_listen: String,
 
-    /// Unified public `doso.v1` Base Gateway listen address.
+    /// Primary native pure-Rust Zenoh listen endpoint(s) (comma-separated, e.g. `tcp/0.0.0.0:7447`, or `off`).
+    #[arg(long, env = "DOSO_ZENOH_LISTEN", default_value = "tcp/0.0.0.0:7447")]
+    zenoh_listen: String,
+
+    /// Canonical Zenoh keyspace prefix (default `doso/default`).
+    #[arg(long, env = "DOSO_ZENOH_PREFIX", default_value = "doso/default")]
+    zenoh_prefix: String,
+
+    /// Unified public `doso.v1` legacy gRPC Base Gateway listen address (`""` or `"off"` to disable).
     #[arg(
         long,
         env = "BRAINSTEM_BASE_GATEWAY_LISTEN",
@@ -601,8 +613,7 @@ async fn main() -> Result<()> {
         current_exe.as_deref(),
     );
 
-    // 3. Start unified customer-facing `doso.v1` BaseGateway (:5052) in the SAME single process!
-    let gw_listener = TcpListener::bind(&args.gateway_listen).await?;
+    // 3. Build shared unified customer-facing `doso.v1` BaseGatewayService in the SAME process!
     let askme_cfg = args.askme_endpoint.as_ref().map(|ep| AskMeVoiceConfig {
         endpoint: ep.clone(),
         operator_id: "supervisor-1".into(),
@@ -622,14 +633,77 @@ async fn main() -> Result<()> {
         askme_voice: askme_cfg,
         ..BaseGatewayConfig::default()
     };
-    let (gw_shutdown_tx, gw_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let (gw_addr, gw_handle) = spawn_base_gateway_on_listener(
-        BaseGatewayService::new(gw_cfg),
-        gw_listener,
-        gw_shutdown_rx,
-    )
-    .await?;
-    info!(addr = %gw_addr, version = %resolved_version, "Unified doso.v1 Base Gateway listening (single-process Rust)");
+    let gw_service = BaseGatewayService::new(gw_cfg);
+
+    // 3a. Mount primary native pure-Rust Zenoh server (:7447) + direct 200Hz Express/SHM telemetry!
+    let (
+        zenoh_active_listen,
+        zenoh_active_prefix,
+        zenoh_shutdown_tx,
+        zenoh_handle,
+        zenoh_tel_tx,
+        zenoh_tel_handle,
+    ) = if let Some(raw_listen) = optional_listen_addr(&args.zenoh_listen) {
+        let listen: Vec<String> = raw_listen
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let zenoh_cfg = ZenohServerConfig {
+            listen: listen.clone(),
+            prefix: args.zenoh_prefix.clone(),
+            scouting_multicast: true,
+            shm_enabled: args.shm_enabled,
+            api_key: None,
+        };
+        let mut broadcast_topics = HashSet::new();
+        broadcast_topics.insert("obs/imu");
+        broadcast_topics.insert("obs/joints");
+        let (z_tx, z_rx) = tokio::sync::oneshot::channel::<()>();
+        let zh =
+            spawn_zenoh_base_gateway(gw_service.clone(), zenoh_cfg, broadcast_topics, z_rx).await?;
+        let (zt_tx, zt_rx) = tokio::sync::oneshot::channel::<()>();
+        let zt_handle = spawn_zenoh_telemetry_broadcaster(
+            shared.clone(),
+            &zh.session,
+            &zh.prefix,
+            Duration::from_millis(5),
+            zt_rx,
+        )
+        .await?;
+        let active_prefix = zh.prefix.clone();
+        info!(
+            listen = ?listen,
+            prefix = %active_prefix,
+            version = %resolved_version,
+            "Primary doso.v1 native Zenoh Gateway listening with 200Hz Express/SHM telemetry"
+        );
+        (
+            Some(listen.join(",")),
+            Some(active_prefix),
+            Some(z_tx),
+            Some(zh),
+            Some(zt_tx),
+            Some(zt_handle),
+        )
+    } else {
+        (None, None, None, None, None, None)
+    };
+
+    // 3b. Optional legacy HTTP/2 gRPC BaseGateway (:5052) for smooth migration
+    let (gw_shutdown_tx, gw_handle) = if let Some(addr_str) =
+        optional_listen_addr(&args.gateway_listen)
+    {
+        let gw_listener = TcpListener::bind(addr_str).await?;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let (gw_addr, handle) = spawn_base_gateway_on_listener(gw_service, gw_listener, rx).await?;
+        info!(addr = %gw_addr, version = %resolved_version, "Unified doso.v1 legacy gRPC Base Gateway listening (compat)");
+        (Some(tx), Some(handle))
+    } else {
+        info!("Legacy :5052 gRPC Base Gateway disabled (--gateway-listen off)");
+        (None, None)
+    };
 
     // 4. Start <10s Zero-Restart Policy Hot-Deploy & `/health` HTTP API (:5054)
     let admin_listener = TcpListener::bind(&args.admin_listen).await?;
@@ -641,6 +715,8 @@ async fn main() -> Result<()> {
         version: resolved_version,
         release_id: resolved_release_id,
         health_signing_key_path: args.health_signing_key.clone(),
+        zenoh_listen: zenoh_active_listen,
+        zenoh_prefix: zenoh_active_prefix,
     };
     let router = build_hot_deploy_router_with_config(shared.clone(), hot_cfg);
     let (admin_shutdown_tx, admin_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -735,13 +811,29 @@ async fn main() -> Result<()> {
         wd.stop().await;
     }
 
-    let _ = gw_shutdown_tx.send(());
+    if let Some(tx) = zenoh_tel_tx {
+        let _ = tx.send(());
+    }
+    if let Some(tx) = zenoh_shutdown_tx {
+        let _ = tx.send(());
+    }
+    if let Some(tx) = gw_shutdown_tx {
+        let _ = tx.send(());
+    }
     let _ = admin_shutdown_tx.send(());
     if let Some(tx) = local_status_tx {
         let _ = tx.send(());
     }
     let _ = bs_shutdown_tx.send(());
-    let _ = tokio::time::timeout(Duration::from_secs(3), gw_handle).await;
+    if let Some(handle) = zenoh_tel_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+    if let Some(zh) = zenoh_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(3), zh.task).await;
+    }
+    if let Some(handle) = gw_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    }
     let _ = tokio::time::timeout(Duration::from_secs(2), admin_handle).await;
     if let Some(handle) = local_status_handle {
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;

@@ -5,12 +5,15 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
-use brainstem_dds_bridge::{spawn_base_gateway_on_listener, BaseGatewayConfig, BaseGatewayService};
+use brainstem_dds_bridge::{
+    spawn_base_gateway_on_listener, spawn_zenoh_base_gateway, BaseGatewayConfig, BaseGatewayService,
+};
 use doso_brain::BrainEngine;
 use doso_brainstem::brainstem_grpc::{BrainstemGrpcServer, LocalStatusGrpcServer, SharedBrain};
 use doso_brainstem::hot_deploy::{
     build_hot_deploy_router, build_hot_deploy_router_with_config, HotDeployConfig,
 };
+use doso_brainstem::zenoh_telemetry::spawn_zenoh_telemetry_broadcaster;
 use doso_brainstem::{preload_gestures, preload_packages};
 use doso_hal::BenchNullHal;
 use doso_safety::SafetyConfig;
@@ -458,6 +461,7 @@ async fn hot_deploy_persists_across_restart_health_gate_and_bearer_auth() {
         version: "v1.0.0-rust".to_string(),
         release_id: "v1.0.0-rust-rel".to_string(),
         health_signing_key_path: None,
+        ..HotDeployConfig::default()
     };
 
     let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -733,6 +737,7 @@ async fn health_safety_fields_and_ed25519_signature_verification() {
         version: "v0.0.1".to_string(),
         release_id: "v0.0.1".to_string(),
         health_signing_key_path: Some(pem_path),
+        ..HotDeployConfig::default()
     };
 
     let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -902,4 +907,219 @@ async fn grpc_lists_35_gestures_after_profile_switch() {
         .find(|g| g.name == "dance")
         .unwrap();
     assert_eq!(dance.duration_ms, 30140);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_process_rust_brainstem_native_zenoh_e2e_with_200hz_broadcast() {
+    use prost::Message as _;
+
+    let mut engine = BrainEngine::new(
+        Box::new(BenchNullHal::new(false)),
+        SafetyConfig {
+            allow_motor_enable: false,
+            ..SafetyConfig::default()
+        },
+    );
+    let pkgs = packages_root();
+    preload_packages(&mut engine, &pkgs).expect("all 4 Thunder baseline packages must preload");
+    preload_gestures(&mut engine, None, None, None);
+
+    let shared = Arc::new(SharedBrain {
+        engine: Mutex::new(engine),
+        boot_instant: Instant::now(),
+    });
+
+    // 1. Start 200Hz RT tick thread
+    let stop = Arc::new(AtomicBool::new(false));
+    let rt_stop = stop.clone();
+    let rt_shared = shared.clone();
+    let rt_join = std::thread::spawn(move || {
+        while !rt_stop.load(Ordering::Relaxed) {
+            {
+                let mut g = rt_shared.engine.lock().unwrap();
+                g.tick_200hz(rt_shared.now_us());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    // 2. Start internal brainstem RPC on loopback
+    let bs_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bs_addr = bs_listener.local_addr().unwrap();
+    let bs_svc = Arc::new(BrainstemGrpcServer {
+        shared: shared.clone(),
+    });
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(RobotControlServer::from_arc(bs_svc.clone()))
+            .add_service(RobotExternalControlServer::from_arc(bs_svc.clone()))
+            .add_service(RobotRecoveryServer::from_arc(bs_svc))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(bs_listener))
+            .await;
+    });
+
+    // 3. Mount native pure-Rust Zenoh Gateway + direct 200Hz Express/SHM telemetry broadcaster!
+    let zenoh_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let zenoh_listen = format!("tcp/127.0.0.1:{zenoh_port}");
+    let gw_cfg = BaseGatewayConfig {
+        brainstem_endpoint: format!("http://127.0.0.1:{}", bs_addr.port()),
+        listen_addr: "off".into(),
+        robot_id: Some("THUNDER-ZENOH-E2E".into()),
+        robot_model: "thunder".into(),
+        firmware_version: "v0.0.8-zenoh".into(),
+        shm_enabled: false,
+        ..BaseGatewayConfig::default()
+    };
+    let mut broadcast_topics = std::collections::HashSet::new();
+    broadcast_topics.insert("obs/imu");
+    broadcast_topics.insert("obs/joints");
+    let (z_tx, z_rx) = tokio::sync::oneshot::channel::<()>();
+    let zh = spawn_zenoh_base_gateway(
+        BaseGatewayService::new(gw_cfg),
+        doso_zenoh::ZenohServerConfig {
+            listen: vec![zenoh_listen.clone()],
+            prefix: "doso/thunder_e2e".into(),
+            scouting_multicast: false,
+            shm_enabled: true,
+            api_key: None,
+        },
+        broadcast_topics,
+        z_rx,
+    )
+    .await
+    .unwrap();
+    let (zt_tx, zt_rx) = tokio::sync::oneshot::channel::<()>();
+    let zt_handle = spawn_zenoh_telemetry_broadcaster(
+        shared.clone(),
+        &zh.session,
+        &zh.prefix,
+        Duration::from_millis(5),
+        zt_rx,
+    )
+    .await
+    .unwrap();
+
+    // 4. Mount :5054 `/health` reporting `zenoh_listen` & `zenoh_prefix`
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let router = build_hot_deploy_router_with_config(
+        shared.clone(),
+        HotDeployConfig {
+            zenoh_listen: Some(zenoh_listen.clone()),
+            zenoh_prefix: Some("doso/thunder_e2e".into()),
+            ..HotDeployConfig::default()
+        },
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(admin_listener, router).await;
+    });
+    let (code, health_body) = admin_http("GET", admin_addr, "/health", None).await;
+    assert_eq!(code, 200);
+    assert!(health_body.contains(&zenoh_listen));
+    assert!(health_body.contains("doso/thunder_e2e"));
+
+    // 5. Connect DOSO-SDK RobotClient directly over pure-Rust Zenoh!
+    let robot = RobotClient::connect(format!("zenoh://127.0.0.1:{zenoh_port}/thunder_e2e"))
+        .await
+        .unwrap();
+    assert!(robot.is_zenoh());
+    assert_eq!(robot.zenoh_prefix(), Some("doso/thunder_e2e"));
+    assert_eq!(
+        robot.system().info().robot_id.as_deref(),
+        Some("THUNDER-ZENOH-E2E")
+    );
+    assert_eq!(robot.system().ping().await.unwrap().status, "ok");
+
+    // 6. Profile switch -> height_th3f11, body height, speed mode, gestures over Zenoh
+    robot.motion().switch_profile("height", None).await.unwrap();
+    assert_eq!(
+        robot.motion().profile().await.unwrap().current,
+        "height_th3f11"
+    );
+    let bh = robot.motion().set_body_height(0.32, None).await.unwrap();
+    assert!(bh.supported);
+    assert!((bh.target_height_m - 0.32).abs() < 1e-6);
+    assert_eq!(
+        robot
+            .motion()
+            .set_speed_mode(doso_sdk::SpeedMode::High, None)
+            .await
+            .unwrap(),
+        doso_sdk::SpeedMode::High
+    );
+    assert_eq!(
+        robot.motion().speed_mode().await.unwrap(),
+        doso_sdk::SpeedMode::High
+    );
+    assert!(!robot
+        .motion()
+        .list_gestures()
+        .await
+        .unwrap()
+        .gestures
+        .is_empty());
+
+    // 7. Live 200Hz direct broadcast IMU & 16-DOF Joints over Zenoh + raw Protobuf verification
+    let mut imu_stream = robot.observations().watch_imu().await.unwrap();
+    let mut joints_stream = robot.observations().watch_joints().await.unwrap();
+    let raw_sub = robot
+        .zenoh_session()
+        .unwrap()
+        .declare_subscriber("doso/thunder_e2e/obs/imu")
+        .await
+        .unwrap();
+
+    let imu_sample = tokio::time::timeout(Duration::from_secs(2), imu_stream.message())
+        .await
+        .expect("Zenoh 200Hz watch_imu timed out")
+        .unwrap()
+        .unwrap();
+    assert!(imu_sample.orientation_world_to_body.is_some());
+
+    let joint_sample = tokio::time::timeout(Duration::from_secs(2), joints_stream.message())
+        .await
+        .expect("Zenoh 200Hz watch_joints timed out")
+        .unwrap()
+        .unwrap();
+    assert_eq!(joint_sample.joints.len(), 16);
+
+    let raw_msg = tokio::time::timeout(Duration::from_secs(2), raw_sub.recv_async())
+        .await
+        .expect("raw Zenoh obs/imu subscriber timed out")
+        .unwrap();
+    raw_sub.undeclare().await.unwrap();
+    let decoded = doso_sdk::rpc::ImuSample::decode(raw_msg.payload().to_bytes().as_ref())
+        .expect("doso/thunder_e2e/obs/imu must carry pure unframed Protobuf ImuSample");
+    assert!(decoded.orientation_world_to_body.is_some());
+    drop(imu_stream);
+    drop(joints_stream);
+
+    // 8. Live Teleop bidi stream over Zenoh
+    let mut teleop = robot.motion().claim_control(None).await.unwrap();
+    let ack = teleop
+        .send_velocity(
+            doso_sdk::TeleopVelocity {
+                vx_m_s: 0.5,
+                vy_m_s: 0.0,
+                yaw_rad_s: 0.1,
+                deadman: true,
+                manual_mode: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(ack.accepted);
+    assert!(teleop.release_control(None).await.unwrap().accepted);
+
+    drop(robot);
+    let _ = zt_tx.send(());
+    let _ = z_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), zt_handle).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), zh.task).await;
+    stop.store(true, Ordering::SeqCst);
+    rt_join.join().unwrap();
 }

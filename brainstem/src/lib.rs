@@ -2,6 +2,7 @@ pub mod brainstem_grpc;
 pub mod fatal_cleanup;
 pub mod hot_deploy;
 pub mod watchdog;
+pub mod zenoh_telemetry;
 
 use std::path::{Path, PathBuf};
 
@@ -217,10 +218,8 @@ mod tests {
             .unwrap()
             .join("models")
             .join("packages");
-        let mut engine = BrainEngine::new(
-            Box::new(BenchNullHal::new(false)),
-            SafetyConfig::default(),
-        );
+        let mut engine =
+            BrainEngine::new(Box::new(BenchNullHal::new(false)), SafetyConfig::default());
         preload_packages(&mut engine, &packages_dir).expect("preload_packages must succeed");
 
         assert_eq!(
