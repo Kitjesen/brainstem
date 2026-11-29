@@ -113,16 +113,16 @@ struct HealthCorePayload {
     online_mask: u16,
     imu_fresh: bool,
     vbus_min_v: f32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    zenoh_listen: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    zenoh_prefix: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct HealthResponse {
     #[serde(flatten)]
     core: HealthCorePayload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zenoh_listen: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zenoh_prefix: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     algorithm: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -438,8 +438,6 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
             online_mask,
             imu_fresh,
             vbus_min_v,
-            zenoh_listen: state.cfg.zenoh_listen.clone(),
-            zenoh_prefix: state.cfg.zenoh_prefix.clone(),
         }
     };
     let ok = core.ok;
@@ -458,6 +456,8 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
 
     let resp = HealthResponse {
         core,
+        zenoh_listen: state.cfg.zenoh_listen.clone(),
+        zenoh_prefix: state.cfg.zenoh_prefix.clone(),
         algorithm,
         signature,
     };

@@ -310,7 +310,7 @@ dependencies = [
 [[package]]
 name = "brainstem-dds-bridge"
 version = "0.3.0"
-source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=b71d1332e1a59bbe9929c8952903f8850c835a63#b71d1332e1a59bbe9929c8952903f8850c835a63"
+source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=b7ec9099e54cd16c95c83d02fa686b40e4747be3#b7ec9099e54cd16c95c83d02fa686b40e4747be3"
 dependencies = [
  "anyhow",
  "cc",
@@ -820,7 +820,7 @@ dependencies = [
 [[package]]
 name = "doso-sdk"
 version = "0.3.0"
-source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=b71d1332e1a59bbe9929c8952903f8850c835a63#b71d1332e1a59bbe9929c8952903f8850c835a63"
+source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=b7ec9099e54cd16c95c83d02fa686b40e4747be3#b7ec9099e54cd16c95c83d02fa686b40e4747be3"
 dependencies = [
  "doso-zenoh",
  "getrandom 0.3.4",
@@ -837,7 +837,7 @@ dependencies = [
 [[package]]
 name = "doso-shm-ipc"
 version = "0.3.0"
-source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=b71d1332e1a59bbe9929c8952903f8850c835a63#b71d1332e1a59bbe9929c8952903f8850c835a63"
+source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=b7ec9099e54cd16c95c83d02fa686b40e4747be3#b7ec9099e54cd16c95c83d02fa686b40e4747be3"
 dependencies = [
  "anyhow",
 ]
@@ -845,11 +845,10 @@ dependencies = [
 [[package]]
 name = "doso-zenoh"
 version = "0.3.0"
-source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=b71d1332e1a59bbe9929c8952903f8850c835a63#b71d1332e1a59bbe9929c8952903f8850c835a63"
+source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=b7ec9099e54cd16c95c83d02fa686b40e4747be3#b7ec9099e54cd16c95c83d02fa686b40e4747be3"
 dependencies = [
  "anyhow",
  "bytes",
- "futures-core",
  "getrandom 0.3.4",
  "http",
  "http-body",
@@ -3954,17 +3953,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
-name = "uuid"
-version = "1.29.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
-dependencies = [
- "getrandom 0.4.3",
- "js-sys",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "validated_struct"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4572,7 +4560,6 @@ dependencies = [
  "zenoh-link-tcp",
  "zenoh-link-tls",
  "zenoh-link-udp",
- "zenoh-link-unixsock_stream",
  "zenoh-link-ws",
  "zenoh-protocol",
  "zenoh-result",
@@ -4718,25 +4705,6 @@ dependencies = [
  "zenoh-result",
  "zenoh-sync",
  "zenoh-util",
-]
-
-[[package]]
-name = "zenoh-link-unixsock_stream"
-version = "1.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e19670e873d5a6865b6a2e957947367b5617bd37af69eae1c1044b0c890aa119"
-dependencies = [
- "async-trait",
- "nix",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
- "zenoh-core",
- "zenoh-link-commons",
- "zenoh-protocol",
- "zenoh-result",
- "zenoh-runtime",
 ]
 
 [[package]]

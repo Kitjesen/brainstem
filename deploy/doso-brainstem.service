@@ -19,7 +19,9 @@ Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=10s
 KillSignal=SIGTERM
-CPUAffinity=4 5
+# Keep process affinity open across all cores so `doso-brainstem` pins ONLY `doso-rt-loop`
+# (SCHED_FIFO 80) to `DOSO_RT_CPUS` (default Core 4,5 alongside CAN IRQs) while isolating
+# Tokio, Zenoh, gRPC, and HTTP worker threads onto auxiliary cores (Core 0-3).
 Nice=-20
 LimitMEMLOCK=infinity
 LimitRTPRIO=95

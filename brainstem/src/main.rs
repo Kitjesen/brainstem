@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +17,7 @@ use doso_brainstem::hot_deploy::{
     build_hot_deploy_router_with_config, generate_boot_id, write_boot_id_marker, HotDeployConfig,
     DEFAULT_BOOT_ID_MARKER_PATH,
 };
-use doso_brainstem::zenoh_telemetry::spawn_zenoh_telemetry_broadcaster;
+use doso_brainstem::zenoh_telemetry::{proprio_triple_buffer, spawn_zenoh_telemetry_broadcaster};
 use doso_brainstem::{preload_gestures, preload_packages};
 use doso_core::{MitCmd16, MitTarget};
 use doso_hal::{BenchNullHal, HalBackend};
@@ -96,6 +97,22 @@ struct Args {
     /// Canonical Zenoh keyspace prefix (default `doso/default`).
     #[arg(long, env = "DOSO_ZENOH_PREFIX", default_value = "doso/default")]
     zenoh_prefix: String,
+
+    /// Enable Zenoh LAN/Wi-Fi multicast scouting (`false` by default to prevent cross-robot peer auto-meshing).
+    #[arg(long, env = "DOSO_ZENOH_SCOUTING", default_value_t = false)]
+    zenoh_scouting: bool,
+
+    /// Enable Zenoh shared-memory transport optimization (`false` by default; Board-A local IPC uses `doso-shm-ipc`).
+    #[arg(long, env = "DOSO_ZENOH_SHM", default_value_t = false)]
+    zenoh_shm: bool,
+
+    /// Optional shared `x-api-key` guarding public Zenoh (`:7447`) and legacy gRPC (`:5052`) gateways.
+    #[arg(long, env = "DOSO_API_KEY")]
+    api_key: Option<String>,
+
+    /// Comma-separated Linux CPU core IDs reserved for `doso-rt-loop` (e.g. `4,5`, or `off` to disable pinning).
+    #[arg(long, env = "DOSO_RT_CPUS", default_value = "4,5")]
+    rt_cpus: String,
 
     /// Unified public `doso.v1` legacy gRPC Base Gateway listen address (`""` or `"off"` to disable).
     #[arg(
@@ -254,9 +271,11 @@ fn create_hal(
 
 #[cfg(target_os = "linux")]
 fn lock_process_memory_best_effort() {
-    let rc = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) };
+    // Lock currently mapped pages (binary, ONNX weights, engine state, initialized Zenoh/Tokio stacks)
+    // without MCL_FUTURE so dynamic runtime allocations/buffers never stall or hit ENOMEM on live RT loops.
+    let rc = unsafe { libc::mlockall(libc::MCL_CURRENT) };
     if rc == 0 {
-        info!("mlockall(MCL_CURRENT | MCL_FUTURE) active");
+        info!("mlockall(MCL_CURRENT) active");
     } else {
         warn!(
             error = %std::io::Error::last_os_error(),
@@ -267,6 +286,99 @@ fn lock_process_memory_best_effort() {
 
 #[cfg(not(target_os = "linux"))]
 fn lock_process_memory_best_effort() {}
+
+#[cfg(target_os = "linux")]
+fn prepare_linux_cpu_isolation(requested_rt_cpus: &[usize]) -> Vec<usize> {
+    if requested_rt_cpus.is_empty() {
+        return Vec::new();
+    }
+    let mut orig_set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut orig_set)
+    };
+    if rc != 0 {
+        warn!(
+            error = %std::io::Error::last_os_error(),
+            "sched_getaffinity unavailable; skipping RT CPU isolation"
+        );
+        return Vec::new();
+    }
+    let max_cpus = libc::CPU_SETSIZE as usize;
+    let active_rt: Vec<usize> = requested_rt_cpus
+        .iter()
+        .copied()
+        .filter(|&cpu| cpu < max_cpus && unsafe { libc::CPU_ISSET(cpu, &orig_set) })
+        .collect();
+    if active_rt.is_empty() {
+        info!(
+            requested = ?requested_rt_cpus,
+            "Requested RT CPU cores not present in available affinity mask; skipping RT CPU isolation"
+        );
+        return Vec::new();
+    }
+
+    // Keep Tokio, Zenoh, gRPC, and HTTP worker threads off the shielded CAN+RT cores whenever
+    // auxiliary cores exist in the process affinity mask.
+    let mut aux_set = orig_set;
+    for &cpu in &active_rt {
+        unsafe { libc::CPU_CLR(cpu, &mut aux_set) };
+    }
+    if unsafe { libc::CPU_COUNT(&aux_set) } > 0 {
+        let rc =
+            unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &aux_set) };
+        if rc == 0 {
+            info!(
+                rt_cpus = ?active_rt,
+                "Non-RT async runtime threads isolated off shielded RT CPU cores"
+            );
+        } else {
+            warn!(
+                error = %std::io::Error::last_os_error(),
+                rt_cpus = ?active_rt,
+                "Failed isolating non-RT threads off RT CPU cores; continuing with inherited affinity"
+            );
+        }
+    }
+    active_rt
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prepare_linux_cpu_isolation(_requested_rt_cpus: &[usize]) -> Vec<usize> {
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn pin_rt_thread_cpus_best_effort(rt_cpus: &[usize]) {
+    if rt_cpus.is_empty() {
+        return;
+    }
+    let max_cpus = libc::CPU_SETSIZE as usize;
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::CPU_ZERO(&mut set) };
+    let mut added = 0usize;
+    for &cpu in rt_cpus {
+        if cpu < max_cpus {
+            unsafe { libc::CPU_SET(cpu, &mut set) };
+            added += 1;
+        }
+    }
+    if added == 0 {
+        return;
+    }
+    let rc = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) };
+    if rc == 0 {
+        info!(cpus = ?rt_cpus, "doso-rt-loop pinned to dedicated RT CPU cores");
+    } else {
+        warn!(
+            error = %std::io::Error::last_os_error(),
+            cpus = ?rt_cpus,
+            "Failed pinning doso-rt-loop to RT CPU cores; continuing with inherited affinity"
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_rt_thread_cpus_best_effort(_rt_cpus: &[usize]) {}
 
 #[cfg(target_os = "linux")]
 fn elevate_rt_thread_best_effort() {
@@ -372,6 +484,69 @@ fn optional_listen_addr(raw: &str) -> Option<&str> {
     }
 }
 
+fn parse_zenoh_listen_endpoints(raw: &str) -> Result<Option<Vec<String>>> {
+    let Some(active) = optional_listen_addr(raw) else {
+        return Ok(None);
+    };
+    let endpoints: Vec<String> = active
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if endpoints.is_empty() {
+        anyhow::bail!(
+            "--zenoh-listen / DOSO_ZENOH_LISTEN has no valid endpoints (got {:?}); use 'off' to disable",
+            raw
+        );
+    }
+    Ok(Some(endpoints))
+}
+
+fn parse_rt_cpus(raw: &str) -> Result<Vec<usize>> {
+    let Some(active) = optional_listen_addr(raw) else {
+        return Ok(Vec::new());
+    };
+    let mut cpus = Vec::new();
+    for part in active.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let cpu: usize = tok.parse().map_err(|e| {
+            anyhow::anyhow!(
+                "--rt-cpus / DOSO_RT_CPUS contains invalid CPU index {:?}: {e}",
+                tok
+            )
+        })?;
+        if !cpus.contains(&cpu) {
+            cpus.push(cpu);
+        }
+    }
+    if cpus.is_empty() {
+        anyhow::bail!(
+            "--rt-cpus / DOSO_RT_CPUS has no valid CPU indices (got {:?}); use 'off' to disable",
+            raw
+        );
+    }
+    Ok(cpus)
+}
+
+fn brainstem_connect_endpoint(local_addr: SocketAddr) -> String {
+    match local_addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => format!("http://127.0.0.1:{}", local_addr.port()),
+        IpAddr::V4(ip) => format!("http://{ip}:{}", local_addr.port()),
+        IpAddr::V6(ip) if ip.is_unspecified() => format!("http://[::1]:{}", local_addr.port()),
+        IpAddr::V6(ip) => format!("http://[{ip}]:{}", local_addr.port()),
+    }
+}
+
+fn normalize_optional_secret(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn read_manifest_version_near_exe(exe_path: &Path) -> Option<(String, Option<String>)> {
     let manifest_path = exe_path.parent()?.parent()?.join("manifest.json");
     let raw = std::fs::read_to_string(manifest_path).ok()?;
@@ -421,8 +596,21 @@ fn resolve_runtime_version(
     (version, release_id)
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+async fn drain_or_abort<T>(
+    handle: Option<tokio::task::JoinHandle<T>>,
+    budget: Duration,
+    label: &str,
+) {
+    let Some(mut handle) = handle else {
+        return;
+    };
+    if tokio::time::timeout(budget, &mut handle).await.is_err() {
+        warn!(task = label, "Shutdown drain timed out; aborting task");
+        handle.abort();
+    }
+}
+
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -431,11 +619,22 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    let requested_rt_cpus = parse_rt_cpus(&args.rt_cpus)?;
+    // Isolate non-RT Tokio/Zenoh/gRPC/HTTP worker threads off the shielded CAN+RT cores BEFORE
+    // constructing the Tokio multi-thread runtime, while keeping `active_rt_cpus` for `doso-rt-loop`.
+    let active_rt_cpus = prepare_linux_cpu_isolation(&requested_rt_cpus);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run(args, active_rt_cpus))
+}
+
+async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
     let watchdog_cfg = doso_brainstem::watchdog::parse_watchdog_env_from_os()?;
     let boot_id = generate_boot_id();
-
-    // Lock current and future memory pages in RAM on Linux RT boards before launching loops.
-    lock_process_memory_best_effort();
+    let zenoh_endpoints = parse_zenoh_listen_endpoints(&args.zenoh_listen)?;
+    let api_key = normalize_optional_secret(args.api_key.as_deref());
 
     let (can_ifaces, can_source) =
         resolve_can_ifaces(args.can_ifaces.as_deref(), args.hardware_config.as_deref())?;
@@ -469,93 +668,9 @@ async fn main() -> Result<()> {
         boot_instant: Instant::now(),
     });
     doso_brainstem::fatal_cleanup::install_panic_motor_kill_hook(shared.clone());
+    let (mut proprio_writer, proprio_reader) = proprio_triple_buffer();
 
-    // 1. Spawn dedicated 200Hz/50Hz deterministic RT control thread + lock-free SHM publisher
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let rt_stop = stop_flag.clone();
-    let rt_shared = shared.clone();
-    let shm_enabled = args.shm_enabled;
-    let shm_proprio_name = args.shm_proprio_name.clone();
-    let shm_cmd_name = args.shm_cmd_name.clone();
-
-    let rt_handle = std::thread::Builder::new()
-        .name("doso-rt-loop".into())
-        .spawn(move || {
-            let mut shm_writer = if shm_enabled {
-                match ProprioRingWriter::open(&shm_proprio_name) {
-                    Ok(w) => {
-                        info!(shm = %shm_proprio_name, "POSIX/Win32 SHM proprioception publisher active (200Hz)");
-                        Some(w)
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "SHM writer unavailable; falling back to gRPC telemetry");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            let mut shm_cmd_reader: Option<ExternalCmdReader> = None;
-            let mut last_shm_cmd_seq = 0u64;
-
-            run_rt_loop_paced(&rt_stop, || {
-                let now_us = rt_shared.now_us();
-                let mut guard = rt_shared
-                    .engine
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if shm_enabled && guard.external.active {
-                    if shm_cmd_reader.is_none() {
-                        shm_cmd_reader = ExternalCmdReader::open(&shm_cmd_name).ok();
-                    }
-                    if let Some(reader) = &shm_cmd_reader {
-                        if let Some((seq, cmd_payload)) = reader.read_latest(last_shm_cmd_seq) {
-                            last_shm_cmd_seq = seq;
-                            let targets = std::array::from_fn(|i| MitTarget {
-                                q: cmd_payload.q[i],
-                                dq: cmd_payload.dq[i],
-                                kp: cmd_payload.kp[i],
-                                kd: cmd_payload.kd[i],
-                                tau: cmd_payload.tau[i],
-                            });
-                            let _ = guard.external_submit_frame(
-                                cmd_payload.sequence,
-                                MitCmd16(targets),
-                                now_us,
-                            );
-                        }
-                    }
-                }
-                guard.tick_200hz(now_us);
-
-                if let Some(writer) = &mut shm_writer {
-                    let p = guard.latest_proprio();
-                    let st = guard.status_snapshot(now_us);
-                    let payload = DosoProprioPayload {
-                        sequence: p.sequence,
-                        monotonic_us: p.monotonic_us,
-                        imu_quat_wxyz: p.imu.quat_wxyz,
-                        imu_gyro_rad_s: p.imu.gyro_rad_s,
-                        imu_accel_m_s2: p.imu.accel_m_s2,
-                        joint_q: std::array::from_fn(|i| p.joints[i].q),
-                        joint_dq: std::array::from_fn(|i| p.joints[i].dq),
-                        joint_tau: std::array::from_fn(|i| p.joints[i].tau),
-                        joint_temp_c: std::array::from_fn(|i| p.joints[i].temp_c),
-                        joint_status: std::array::from_fn(|i| p.joints[i].status_code as u16),
-                        joint_online_mask: p.online_mask(),
-                        imu_fresh: u8::from(p.imu.online),
-                        cms_state: st.fsm_state.to_public_body_kind() as u8,
-                        control_owner: st.source_owner as u8,
-                        motor_output_enabled: u8::from(st.motor_output_enabled),
-                        critical_motor_fault: u8::from(st.critical_motor_fault),
-                        _reserved: [0; 9],
-                    };
-                    let _ = writer.publish(&payload);
-                }
-            });
-        })?;
-
-    // 2. Start internal / legacy `brainstem.api.v1` gRPC server (:13145)
+    // 1. Start internal / legacy `brainstem.api.v1` gRPC server (:13145)
     let bs_listener = TcpListener::bind(&args.brainstem_listen).await?;
     let bs_local_addr = bs_listener.local_addr()?;
     let bs_svc = Arc::new(BrainstemGrpcServer {
@@ -578,7 +693,7 @@ async fn main() -> Result<()> {
     });
     info!(addr = %bs_local_addr, "Rust Brainstem internal/compat gRPC listening");
 
-    // 2b. Optional read-only local status gRPC listener (:13146) for `doso-cloud-link`
+    // 1b. Optional read-only local status gRPC listener (:13146) for `doso-cloud-link`
     let (local_status_tx, local_status_handle) = if let Some(addr_str) =
         optional_listen_addr(&args.local_status_listen)
     {
@@ -613,7 +728,7 @@ async fn main() -> Result<()> {
         current_exe.as_deref(),
     );
 
-    // 3. Build shared unified customer-facing `doso.v1` BaseGatewayService in the SAME process!
+    // 2. Build shared unified customer-facing `doso.v1` BaseGatewayService in the SAME process!
     let askme_cfg = args.askme_endpoint.as_ref().map(|ep| AskMeVoiceConfig {
         endpoint: ep.clone(),
         operator_id: "supervisor-1".into(),
@@ -622,11 +737,12 @@ async fn main() -> Result<()> {
         timeout: Duration::from_secs(10),
     });
     let gw_cfg = BaseGatewayConfig {
-        brainstem_endpoint: format!("http://127.0.0.1:{}", bs_local_addr.port()),
+        brainstem_endpoint: brainstem_connect_endpoint(bs_local_addr),
         listen_addr: args.gateway_listen.clone(),
         robot_id: Some(args.device_id.clone()),
         robot_model: "thunder".into(),
         firmware_version: resolved_version.clone(),
+        api_key: api_key.clone(),
         shm_enabled: args.shm_enabled,
         shm_proprio_name: args.shm_proprio_name.clone(),
         shm_cmd_name: args.shm_cmd_name.clone(),
@@ -635,7 +751,7 @@ async fn main() -> Result<()> {
     };
     let gw_service = BaseGatewayService::new(gw_cfg);
 
-    // 3a. Mount primary native pure-Rust Zenoh server (:7447) + direct 200Hz Express/SHM telemetry!
+    // 2a. Mount primary native pure-Rust Zenoh server (:7447) + lock-free 200Hz Express telemetry!
     let (
         zenoh_active_listen,
         zenoh_active_prefix,
@@ -643,19 +759,14 @@ async fn main() -> Result<()> {
         zenoh_handle,
         zenoh_tel_tx,
         zenoh_tel_handle,
-    ) = if let Some(raw_listen) = optional_listen_addr(&args.zenoh_listen) {
-        let listen: Vec<String> = raw_listen
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
+    ) = if let Some(listen) = zenoh_endpoints {
         let zenoh_cfg = ZenohServerConfig {
             listen: listen.clone(),
             prefix: args.zenoh_prefix.clone(),
-            scouting_multicast: true,
-            shm_enabled: args.shm_enabled,
-            api_key: None,
+            scouting_multicast: args.zenoh_scouting,
+            shm_enabled: args.zenoh_shm,
+            api_key,
+            ..ZenohServerConfig::default()
         };
         let mut broadcast_topics = HashSet::new();
         broadcast_topics.insert("obs/imu");
@@ -665,7 +776,7 @@ async fn main() -> Result<()> {
             spawn_zenoh_base_gateway(gw_service.clone(), zenoh_cfg, broadcast_topics, z_rx).await?;
         let (zt_tx, zt_rx) = tokio::sync::oneshot::channel::<()>();
         let zt_handle = spawn_zenoh_telemetry_broadcaster(
-            shared.clone(),
+            proprio_reader,
             &zh.session,
             &zh.prefix,
             Duration::from_millis(5),
@@ -676,8 +787,10 @@ async fn main() -> Result<()> {
         info!(
             listen = ?listen,
             prefix = %active_prefix,
+            scouting = args.zenoh_scouting,
+            zenoh_shm = args.zenoh_shm,
             version = %resolved_version,
-            "Primary doso.v1 native Zenoh Gateway listening with 200Hz Express/SHM telemetry"
+            "Primary doso.v1 native Zenoh Gateway listening with lock-free 200Hz Express telemetry"
         );
         (
             Some(listen.join(",")),
@@ -688,10 +801,11 @@ async fn main() -> Result<()> {
             Some(zt_handle),
         )
     } else {
+        drop(proprio_reader);
         (None, None, None, None, None, None)
     };
 
-    // 3b. Optional legacy HTTP/2 gRPC BaseGateway (:5052) for smooth migration
+    // 2b. Optional legacy HTTP/2 gRPC BaseGateway (:5052) for smooth migration
     let (gw_shutdown_tx, gw_handle) = if let Some(addr_str) =
         optional_listen_addr(&args.gateway_listen)
     {
@@ -705,7 +819,7 @@ async fn main() -> Result<()> {
         (None, None)
     };
 
-    // 4. Start <10s Zero-Restart Policy Hot-Deploy & `/health` HTTP API (:5054)
+    // 3. Start <10s Zero-Restart Policy Hot-Deploy & `/health` HTTP API (:5054)
     let admin_listener = TcpListener::bind(&args.admin_listen).await?;
     let admin_addr = admin_listener.local_addr()?;
     let hot_cfg = HotDeployConfig {
@@ -733,6 +847,101 @@ async fn main() -> Result<()> {
         "Policy Hot-Deploy & Health HTTP API ready (/health, /v1/policies/{{push,rollback}})"
     );
 
+    // 4. Spawn dedicated 200Hz/50Hz deterministic RT control thread AFTER Zenoh & async servers
+    // are initialized, then pin ONLY `doso-rt-loop` to the shielded RT cores and lock resident
+    // pages via `mlockall(MCL_CURRENT)` (without `MCL_FUTURE`).
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let rt_stop = stop_flag.clone();
+    let rt_shared = shared.clone();
+    let shm_enabled = args.shm_enabled;
+    let shm_proprio_name = args.shm_proprio_name.clone();
+    let shm_cmd_name = args.shm_cmd_name.clone();
+    let (rt_ready_tx, rt_ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let rt_handle = std::thread::Builder::new()
+        .name("doso-rt-loop".into())
+        .spawn(move || {
+            let mut shm_writer = if shm_enabled {
+                match ProprioRingWriter::open(&shm_proprio_name) {
+                    Ok(w) => {
+                        info!(shm = %shm_proprio_name, "POSIX/Win32 SHM proprioception publisher active (200Hz)");
+                        Some(w)
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "SHM writer unavailable; falling back to gRPC telemetry");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let mut shm_cmd_reader: Option<ExternalCmdReader> = None;
+            let mut last_shm_cmd_seq = 0u64;
+
+            pin_rt_thread_cpus_best_effort(&active_rt_cpus);
+            lock_process_memory_best_effort();
+            let _ = rt_ready_tx.send(());
+
+            run_rt_loop_paced(&rt_stop, || {
+                let now_us = rt_shared.now_us();
+                let mut guard = rt_shared
+                    .engine
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if shm_enabled && guard.external.active {
+                    if shm_cmd_reader.is_none() {
+                        shm_cmd_reader = ExternalCmdReader::open(&shm_cmd_name).ok();
+                    }
+                    if let Some(reader) = &shm_cmd_reader {
+                        if let Some((seq, cmd_payload)) = reader.read_latest(last_shm_cmd_seq) {
+                            last_shm_cmd_seq = seq;
+                            let targets = std::array::from_fn(|i| MitTarget {
+                                q: cmd_payload.q[i],
+                                dq: cmd_payload.dq[i],
+                                kp: cmd_payload.kp[i],
+                                kd: cmd_payload.kd[i],
+                                tau: cmd_payload.tau[i],
+                            });
+                            let _ = guard.external_submit_frame(
+                                cmd_payload.sequence,
+                                MitCmd16(targets),
+                                now_us,
+                            );
+                        }
+                    }
+                }
+                guard.tick_200hz(now_us);
+
+                let p = *guard.latest_proprio();
+                proprio_writer.publish(&p);
+
+                if let Some(writer) = &mut shm_writer {
+                    let st = guard.status_snapshot(now_us);
+                    let payload = DosoProprioPayload {
+                        sequence: p.sequence,
+                        monotonic_us: p.monotonic_us,
+                        imu_quat_wxyz: p.imu.quat_wxyz,
+                        imu_gyro_rad_s: p.imu.gyro_rad_s,
+                        imu_accel_m_s2: p.imu.accel_m_s2,
+                        joint_q: std::array::from_fn(|i| p.joints[i].q),
+                        joint_dq: std::array::from_fn(|i| p.joints[i].dq),
+                        joint_tau: std::array::from_fn(|i| p.joints[i].tau),
+                        joint_temp_c: std::array::from_fn(|i| p.joints[i].temp_c),
+                        joint_status: std::array::from_fn(|i| p.joints[i].status_code as u16),
+                        joint_online_mask: p.online_mask(),
+                        imu_fresh: u8::from(p.imu.online),
+                        cms_state: st.fsm_state.to_public_body_kind() as u8,
+                        control_owner: st.source_owner as u8,
+                        motor_output_enabled: u8::from(st.motor_output_enabled),
+                        critical_motor_fault: u8::from(st.critical_motor_fault),
+                        _reserved: [0; 9],
+                    };
+                    let _ = writer.publish(&payload);
+                }
+            });
+        })?;
+    let _ = rt_ready_rx.await;
+
     // Best-effort boot_id marker for OTA health gate when `/run/doso` is present & writable.
     write_boot_id_marker(Path::new(DEFAULT_BOOT_ID_MARKER_PATH), &boot_id);
 
@@ -752,9 +961,34 @@ async fn main() -> Result<()> {
     let signal_name = doso_brainstem::fatal_cleanup::wait_for_shutdown_signal().await;
     info!(signal = signal_name, "Shutting down doso-brainstem...");
 
-    // Match legacy Dart `thunder.dart:1634-1675`:
-    // If motors are energized and robot is not yet Grounded, run graceful SitDown via the live
-    // RT loop (up to 8s) and wait for verified motor disable before stopping the RT thread.
+    // Deterministic shutdown order (total worst-case <= 9.7s < systemd TimeoutStopSec=10s):
+    // 1) Immediately stop external ingress (:7447 Zenoh + :5052 gRPC + 200Hz telemetry) BEFORE
+    //    SitDown so no remote client can inject StandUp/Walk/EnableMotors during SitDown, while
+    //    keeping internal :13145 alive until gateways finish draining.
+    if let Some(tx) = zenoh_tel_tx {
+        let _ = tx.send(());
+    }
+    if let Some(tx) = zenoh_shutdown_tx {
+        let _ = tx.send(());
+    }
+    if let Some(tx) = gw_shutdown_tx {
+        let _ = tx.send(());
+    }
+    let (zenoh_session, zenoh_task) = match zenoh_handle {
+        Some(zh) => (Some(zh.session), Some(zh.task)),
+        None => (None, None),
+    };
+    let external_drain_budget = Duration::from_millis(350);
+    tokio::join!(
+        drain_or_abort(zenoh_tel_handle, external_drain_budget, "zenoh-telemetry"),
+        drain_or_abort(zenoh_task, external_drain_budget, "zenoh-gateway"),
+        drain_or_abort(gw_handle, external_drain_budget, "legacy-grpc-gateway"),
+    );
+    if let Some(session) = zenoh_session {
+        let _ = tokio::time::timeout(Duration::from_millis(250), session.close()).await;
+    }
+
+    // 2) Graceful SitDown (up to 8s) + verified motor disable (up to 300ms) via the live RT loop.
     let needs_graceful_sit = shared
         .engine
         .lock()
@@ -794,8 +1028,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Deterministic shutdown order:
-    // 1) stop RT loop -> 2) passive damping + disable_motors(false) -> 3) watchdog.stop() -> 4) shut down servers
+    // 3) Stop RT loop -> passive damping + disable_motors(false)
     stop_flag.store(true, Ordering::SeqCst);
     if let Err(err) = rt_handle.join() {
         warn!("RT loop thread joined after panic: {err:?}");
@@ -807,38 +1040,33 @@ async fn main() -> Result<()> {
         warn!("Timed out acquiring BrainEngine lock during shutdown motor disable");
     }
 
-    if let Some(mut wd) = watchdog.take() {
-        wd.stop().await;
-    }
-
-    if let Some(tx) = zenoh_tel_tx {
-        let _ = tx.send(());
-    }
-    if let Some(tx) = zenoh_shutdown_tx {
-        let _ = tx.send(());
-    }
-    if let Some(tx) = gw_shutdown_tx {
-        let _ = tx.send(());
-    }
+    // 4) Stop internal RPC servers (:13145, :13146), admin HTTP (:5054), and systemd watchdog
+    //    concurrently within a tight 800ms budget.
     let _ = admin_shutdown_tx.send(());
     if let Some(tx) = local_status_tx {
         let _ = tx.send(());
     }
     let _ = bs_shutdown_tx.send(());
-    if let Some(handle) = zenoh_tel_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-    }
-    if let Some(zh) = zenoh_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(3), zh.task).await;
-    }
-    if let Some(handle) = gw_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
-    }
-    let _ = tokio::time::timeout(Duration::from_secs(2), admin_handle).await;
-    if let Some(handle) = local_status_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-    }
-    let _ = tokio::time::timeout(Duration::from_secs(2), bs_handle).await;
+    let internal_drain_budget = Duration::from_millis(800);
+    let watchdog_stop = async {
+        if let Some(mut wd) = watchdog.take() {
+            let _ = tokio::time::timeout(internal_drain_budget, wd.stop()).await;
+        }
+    };
+    tokio::join!(
+        watchdog_stop,
+        drain_or_abort(Some(admin_handle), internal_drain_budget, "admin-http"),
+        drain_or_abort(
+            local_status_handle,
+            internal_drain_budget,
+            "local-status-grpc"
+        ),
+        drain_or_abort(
+            Some(bs_handle),
+            internal_drain_budget,
+            "internal-brainstem-grpc"
+        ),
+    );
     Ok(())
 }
 
@@ -907,5 +1135,81 @@ mod tests {
             resolve_can_ifaces(Some("can3,can2,can1,can0"), Some(&hw_yaml)).unwrap();
         assert_eq!(from_override, ["can3", "can2", "can1", "can0"]);
         assert!(src2.contains("DOSO_CAN_IFACES"));
+    }
+
+    #[test]
+    fn zenoh_cli_defaults_and_api_key_override() {
+        let defaults = Args::try_parse_from(["doso-brainstem"]).unwrap();
+        assert!(!defaults.zenoh_scouting);
+        assert!(!defaults.zenoh_shm);
+        assert!(defaults.shm_enabled);
+        assert_eq!(defaults.api_key, None);
+        assert_eq!(defaults.rt_cpus, "4,5");
+
+        let custom = Args::try_parse_from([
+            "doso-brainstem",
+            "--zenoh-scouting",
+            "--zenoh-shm",
+            "--api-key",
+            "secret-k",
+            "--rt-cpus",
+            "2,3",
+        ])
+        .unwrap();
+        assert!(custom.zenoh_scouting);
+        assert!(custom.zenoh_shm);
+        assert_eq!(custom.api_key.as_deref(), Some("secret-k"));
+        assert_eq!(custom.rt_cpus, "2,3");
+        assert_eq!(normalize_optional_secret(Some("  ")), None);
+        assert_eq!(
+            normalize_optional_secret(Some(" secret-k ")).as_deref(),
+            Some("secret-k")
+        );
+    }
+
+    #[test]
+    fn parse_zenoh_listen_endpoints_and_rt_cpus_validate_inputs() {
+        assert_eq!(parse_zenoh_listen_endpoints("off").unwrap(), None);
+        assert_eq!(parse_zenoh_listen_endpoints("NONE").unwrap(), None);
+        assert_eq!(parse_zenoh_listen_endpoints("  ").unwrap(), None);
+        assert!(parse_zenoh_listen_endpoints(",").is_err());
+        assert!(parse_zenoh_listen_endpoints(" , , ").is_err());
+        assert_eq!(
+            parse_zenoh_listen_endpoints("tcp/0.0.0.0:7447, tcp/127.0.0.1:7448").unwrap(),
+            Some(vec![
+                "tcp/0.0.0.0:7447".to_string(),
+                "tcp/127.0.0.1:7448".to_string(),
+            ])
+        );
+
+        assert_eq!(parse_rt_cpus("4,5").unwrap(), vec![4, 5]);
+        assert_eq!(parse_rt_cpus("4, 5, 4").unwrap(), vec![4, 5]);
+        assert_eq!(parse_rt_cpus("off").unwrap(), Vec::<usize>::new());
+        assert!(parse_rt_cpus(",").is_err());
+        assert!(parse_rt_cpus("4,abc").is_err());
+    }
+
+    #[test]
+    fn brainstem_connect_endpoint_handles_unspecified_and_explicit_ips() {
+        assert_eq!(
+            brainstem_connect_endpoint("0.0.0.0:13145".parse().unwrap()),
+            "http://127.0.0.1:13145"
+        );
+        assert_eq!(
+            brainstem_connect_endpoint("127.0.0.1:13145".parse().unwrap()),
+            "http://127.0.0.1:13145"
+        );
+        assert_eq!(
+            brainstem_connect_endpoint("192.168.66.190:13145".parse().unwrap()),
+            "http://192.168.66.190:13145"
+        );
+        assert_eq!(
+            brainstem_connect_endpoint("[::]:13145".parse().unwrap()),
+            "http://[::1]:13145"
+        );
+        assert_eq!(
+            brainstem_connect_endpoint("[::1]:13145".parse().unwrap()),
+            "http://[::1]:13145"
+        );
     }
 }

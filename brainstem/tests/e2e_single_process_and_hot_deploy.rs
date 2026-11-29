@@ -13,7 +13,7 @@ use doso_brainstem::brainstem_grpc::{BrainstemGrpcServer, LocalStatusGrpcServer,
 use doso_brainstem::hot_deploy::{
     build_hot_deploy_router, build_hot_deploy_router_with_config, HotDeployConfig,
 };
-use doso_brainstem::zenoh_telemetry::spawn_zenoh_telemetry_broadcaster;
+use doso_brainstem::zenoh_telemetry::{proprio_triple_buffer, spawn_zenoh_telemetry_broadcaster};
 use doso_brainstem::{preload_gestures, preload_packages};
 use doso_hal::BenchNullHal;
 use doso_safety::SafetyConfig;
@@ -929,7 +929,8 @@ async fn single_process_rust_brainstem_native_zenoh_e2e_with_200hz_broadcast() {
         boot_instant: Instant::now(),
     });
 
-    // 1. Start 200Hz RT tick thread
+    // 1. Start 200Hz RT tick thread publishing to wait-free triple buffer (zero engine Mutex in broadcaster)
+    let (mut proprio_writer, proprio_reader) = proprio_triple_buffer();
     let stop = Arc::new(AtomicBool::new(false));
     let rt_stop = stop.clone();
     let rt_shared = shared.clone();
@@ -938,6 +939,7 @@ async fn single_process_rust_brainstem_native_zenoh_e2e_with_200hz_broadcast() {
             {
                 let mut g = rt_shared.engine.lock().unwrap();
                 g.tick_200hz(rt_shared.now_us());
+                proprio_writer.publish(g.latest_proprio());
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -958,7 +960,7 @@ async fn single_process_rust_brainstem_native_zenoh_e2e_with_200hz_broadcast() {
             .await;
     });
 
-    // 3. Mount native pure-Rust Zenoh Gateway + direct 200Hz Express/SHM telemetry broadcaster!
+    // 3. Mount native pure-Rust Zenoh Gateway + lock-free 200Hz Express telemetry broadcaster!
     let zenoh_port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
@@ -983,8 +985,9 @@ async fn single_process_rust_brainstem_native_zenoh_e2e_with_200hz_broadcast() {
             listen: vec![zenoh_listen.clone()],
             prefix: "doso/thunder_e2e".into(),
             scouting_multicast: false,
-            shm_enabled: true,
+            shm_enabled: false,
             api_key: None,
+            ..doso_zenoh::ZenohServerConfig::default()
         },
         broadcast_topics,
         z_rx,
@@ -993,7 +996,7 @@ async fn single_process_rust_brainstem_native_zenoh_e2e_with_200hz_broadcast() {
     .unwrap();
     let (zt_tx, zt_rx) = tokio::sync::oneshot::channel::<()>();
     let zt_handle = spawn_zenoh_telemetry_broadcaster(
-        shared.clone(),
+        proprio_reader,
         &zh.session,
         &zh.prefix,
         Duration::from_millis(5),
@@ -1120,6 +1123,100 @@ async fn single_process_rust_brainstem_native_zenoh_e2e_with_200hz_broadcast() {
     let _ = z_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(2), zt_handle).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), zh.task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), zh.session.close()).await;
     stop.store(true, Ordering::SeqCst);
     rt_join.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_ed25519_signature_remains_compatible_when_zenoh_active() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+
+    let tmp_dir = tempfile::tempdir().expect("temp dir");
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("generate ed25519 key");
+    let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse keypair");
+    let pub_key_bytes = keypair.public_key().as_ref().to_vec();
+
+    let pem_path = tmp_dir.path().join("health_key_zenoh.pem");
+    let pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        B64.encode(pkcs8.as_ref())
+    );
+    std::fs::write(&pem_path, pem).unwrap();
+
+    let mut engine = BrainEngine::new(
+        Box::new(BenchNullHal::new(true)),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    preload_packages(&mut engine, &packages_root()).expect("preload baseline packages");
+
+    let shared = Arc::new(SharedBrain {
+        engine: Mutex::new(engine),
+        boot_instant: Instant::now(),
+    });
+    {
+        let now = shared.now_us();
+        let mut guard = shared.engine.lock().unwrap();
+        guard.tick_200hz(now);
+    }
+
+    let cfg = HotDeployConfig {
+        packages_dir: None,
+        admin_token: None,
+        boot_id: "boot-signed-health-zenoh".to_string(),
+        version: "v0.0.8".to_string(),
+        release_id: "v0.0.8".to_string(),
+        health_signing_key_path: Some(pem_path),
+        zenoh_listen: Some("tcp/0.0.0.0:7447".to_string()),
+        zenoh_prefix: Some("doso/thunder_signed".to_string()),
+    };
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let router = build_hot_deploy_router_with_config(shared, cfg);
+    tokio::spawn(async move {
+        let _ = axum::serve(admin_listener, router).await;
+    });
+
+    let (code, body) = admin_http("GET", admin_addr, "/health", None).await;
+    assert_eq!(code, 200, "GET /health failed: {body}");
+    let val: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(val["ok"], true);
+    assert_eq!(val["zenoh_listen"], "tcp/0.0.0.0:7447");
+    assert_eq!(val["zenoh_prefix"], "doso/thunder_signed");
+    assert_eq!(val["algorithm"], "ed25519");
+
+    let sig_b64 = val["signature"]
+        .as_str()
+        .expect("signature must be present");
+    let sig_bytes = B64URL.decode(sig_b64.as_bytes()).expect("base64url sig");
+
+    // Existing deployed 14-field OTA verifiers reconstruct the exact canonical payload without
+    // Zenoh metadata fields; verify Ed25519 signature remains 100% backward-compatible.
+    let canonical_payload = format!(
+        "{{\"ok\":{},\"boot_id\":{},\"version\":{},\"release_id\":{},\"brainstem_ready\":{},\"strategy_ready\":{},\"can_read_only\":{},\"active_profile\":{},\"uptime_s\":{},\"motor_output_enabled\":{},\"cms_state\":{},\"online_mask\":{},\"imu_fresh\":{},\"vbus_min_v\":{}}}",
+        val["ok"],
+        val["boot_id"],
+        val["version"],
+        val["release_id"],
+        val["brainstem_ready"],
+        val["strategy_ready"],
+        val["can_read_only"],
+        val["active_profile"],
+        val["uptime_s"],
+        val["motor_output_enabled"],
+        val["cms_state"],
+        val["online_mask"],
+        val["imu_fresh"],
+        val["vbus_min_v"],
+    );
+    UnparsedPublicKey::new(&ED25519, &pub_key_bytes)
+        .verify(canonical_payload.as_bytes(), &sig_bytes)
+        .expect("14-field OTA Ed25519 signature must still verify when Zenoh fields are present");
 }

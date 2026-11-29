@@ -111,6 +111,36 @@ jobs:
             --target aarch64-unknown-linux-gnu.2.31 \
             -p doso-brainstem -p doso-cli
 
+      - name: Verify ARM64 ELF & GLIBC <= 2.31 symbol compatibility
+        shell: bash
+        run: |
+          python3 - \
+            "${CARGO_TARGET_DIR}/aarch64-unknown-linux-gnu/release/doso-brainstem" \
+            "${CARGO_TARGET_DIR}/aarch64-unknown-linux-gnu/release/doso-cli" <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          MAX_GLIBC = (2, 31, 0)
+          for bin_path in sys.argv[1:]:
+              hdr = subprocess.check_output(["readelf", "-h", bin_path], text=True)
+              if "AArch64" not in hdr:
+                  raise SystemExit(f"ERROR: {bin_path} is not an AArch64 ELF binary")
+              ver_out = subprocess.check_output(["readelf", "-V", bin_path], text=True)
+              versions = set()
+              for m in re.finditer(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", ver_out):
+                  versions.add((int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)))
+              too_new = sorted(v for v in versions if v > MAX_GLIBC)
+              max_seen = max(versions) if versions else (0, 0, 0)
+              ver_label = f"{max_seen[0]}.{max_seen[1]}" + (f".{max_seen[2]}" if max_seen[2] else "")
+              print(f"{bin_path}: AArch64 ELF OK, max required GLIBC_{ver_label}")
+              if too_new:
+                  bad = ", ".join(
+                      f"GLIBC_{a}.{b}" + (f".{c}" if c else "") for a, b, c in too_new
+                  )
+                  raise SystemExit(f"ERROR: {bin_path} requires symbols newer than GLIBC 2.31: {bad}")
+          PY
+
       - name: Package release archives & SHA256SUMS
         shell: bash
         run: |
