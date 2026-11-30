@@ -1290,10 +1290,16 @@ mod linux_hal {
             for item in frames {
                 self.send_raw(item.leg, item.frame);
             }
+            if let Some(ref reader) = self.remote_reader {
+                reader.set_motors_enabled(true);
+            }
             Ok(())
         }
 
         fn disable_motors(&mut self, clear_errors: bool) -> Result<()> {
+            if let Some(ref reader) = self.remote_reader {
+                reader.set_motors_enabled(false);
+            }
             let frames = self.core.disable_motors(clear_errors)?;
             for item in frames {
                 self.send_raw(item.leg, item.frame);
