@@ -1357,12 +1357,19 @@ impl BrainEngine {
                         "YunZhuo connected with H already high; toggle H low then high to enable motors"
                     );
                 } else if self.prev_yunzhuo_h == Some(false) && self.yunzhuo_h_saw_low {
-                    tracing::info!(
-                        "YunZhuo H rising edge -> preempting arbiter and enabling motors"
-                    );
-                    self.arbiter.preempt_yunzhuo(now_us);
-                    if let Err(err) = self.enable_motors() {
-                        tracing::warn!(error = %err, "YunZhuo H enable_motors refused");
+                    if self.safety.motor_output_enabled() {
+                        tracing::info!(
+                            fsm = ?self.fsm,
+                            "YunZhuo H rising edge (motors already enabled; staying in current state)"
+                        );
+                    } else {
+                        tracing::info!(
+                            "YunZhuo H rising edge -> preempting arbiter and enabling motors"
+                        );
+                        self.arbiter.preempt_yunzhuo(now_us);
+                        if let Err(err) = self.enable_motors() {
+                            tracing::warn!(error = %err, "YunZhuo H enable_motors refused");
+                        }
                     }
                 }
                 self.prev_yunzhuo_h = Some(h);

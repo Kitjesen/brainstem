@@ -2393,3 +2393,98 @@ fn online_profile_switch_and_height_rise_before_sit_down() {
         "SitDown from low height must have risen back to 0.44m standard standing height before sitting"
     );
 }
+
+#[test]
+fn app_enable_coexists_with_yunzhuo_sticks_and_h_transitions() {
+    let mock_state = Arc::new(Mutex::new(SharedMockState::default()));
+    let mut engine = BrainEngine::new(
+        Box::new(ControllableHal::new(true, mock_state.clone())),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    load_baseline_packages(&mut engine);
+
+    let mut now_us = 10_000u64;
+    let tick4 = |eng: &mut BrainEngine, t: &mut u64| {
+        for _ in 0..4 {
+            *t += 5_000;
+            eng.tick_200hz(*t);
+        }
+    };
+
+    // 1. YunZhuo transmitter is online with H=false; App enables and stands up via gRPC.
+    mock_state.lock().unwrap().pad = RemotePadState {
+        active: true,
+        h_enabled: Some(false),
+        ..RemotePadState::default()
+    };
+    tick4(&mut engine, &mut now_us);
+
+    engine.enable_motors().unwrap();
+    engine.stand_up().unwrap();
+    for _ in 0..=155 {
+        tick4(&mut engine, &mut now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+    assert!(engine.status_snapshot(now_us).motor_output_enabled);
+
+    // 2. App acquires gRPC lease and drives, then YunZhuo stick pushes while H=false:
+    //    YunZhuo immediately preempts gRPC and walks smoothly.
+    engine.arbiter.acquire_grpc("app-op", now_us).unwrap();
+    engine
+        .set_walk_velocity(WalkCommand {
+            vx: 0.3,
+            vy: 0.0,
+            yaw: 0.0,
+        })
+        .unwrap();
+    tick4(&mut engine, &mut now_us);
+    assert_eq!(
+        engine.status_snapshot(now_us).source_owner,
+        ControlOwner::Grpc
+    );
+
+    mock_state.lock().unwrap().pad.ly = 0.7;
+    tick4(&mut engine, &mut now_us);
+    assert_eq!(
+        engine.status_snapshot(now_us).source_owner,
+        ControlOwner::Yunzhuo
+    );
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+    assert!(engine.walk_command().vx > 0.5);
+
+    // 3. YunZhuo releases stick -> stops cleanly and hands arbiter back to None after 350ms,
+    //    so App can immediately re-acquire without touching H.
+    mock_state.lock().unwrap().pad.ly = 0.0;
+    for _ in 0..25 {
+        tick4(&mut engine, &mut now_us);
+    }
+    assert_eq!(
+        engine.status_snapshot(now_us).source_owner,
+        ControlOwner::None
+    );
+    engine.arbiter.acquire_grpc("app-op", now_us).unwrap();
+    assert_eq!(
+        engine.status_snapshot(now_us).source_owner,
+        ControlOwner::Grpc
+    );
+
+    // 4. Flipping H low -> high while already enabled & Walking/Standing is a clean no-op
+    //    (must NOT fail or disturb Standing/Walking or revoke App's lease).
+    mock_state.lock().unwrap().pad.h_enabled = Some(true);
+    tick4(&mut engine, &mut now_us);
+    assert!(engine.status_snapshot(now_us).motor_output_enabled);
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
+    assert_eq!(
+        engine.status_snapshot(now_us).source_owner,
+        ControlOwner::Grpc
+    );
+
+    // 5. Flipping H high -> low still unconditionally disables motors as the hardware safety kill.
+    mock_state.lock().unwrap().pad.h_enabled = Some(false);
+    tick4(&mut engine, &mut now_us);
+    assert!(!engine.status_snapshot(now_us).motor_output_enabled);
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Grounded);
+}

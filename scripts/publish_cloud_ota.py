@@ -27,6 +27,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from typing import Any
 import urllib.error
@@ -289,6 +290,7 @@ def main() -> int:
         help="Automatically supersede old rollouts of the same channel and create a canary rollout (prod stays manual promote)",
     )
     parser.add_argument("--overwrite", action="store_true", help="Overwrite OSS object if key already exists")
+    parser.add_argument("--changelog", default="", help="Optional release changelog (defaults to git tag annotation)")
     parser.add_argument("--dry-run", action="store_true", help="Validate and print plan without uploading or registering")
     parser.add_argument(
         "--require-secrets",
@@ -355,6 +357,19 @@ def main() -> int:
         release_id = sanitize_release_id(f"{release_id}-s{sequence}")
         object_key = f"firmware/{channel}/{release_id}/brainstem.tar.gz"
 
+    changelog = (args.changelog or os.environ.get("DOSO_RELEASE_CHANGELOG") or "").strip()
+    if not changelog:
+        try:
+            tag_msg = subprocess.check_output(
+                ["git", "tag", "-l", "--format=%(contents:subject)", tag],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+            if tag_msg:
+                changelog = tag_msg[:500]
+        except Exception:
+            changelog = ""
+
     template: dict[str, Any] = {
         "manifest": {
             "manifestVersion": 1,
@@ -381,6 +396,8 @@ def main() -> int:
         },
         "objectKey": object_key,
     }
+    if changelog:
+        template["changelog"] = changelog
 
     if args.dry_run:
         print(json.dumps({"dryRun": True, "bucket": bucket, "objectKey": object_key, "releaseId": release_id, "sequence": sequence, "sizeBytes": size_bytes, "sha256": sha256}, indent=2))

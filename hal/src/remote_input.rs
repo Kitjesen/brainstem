@@ -304,6 +304,15 @@ impl YunZhuoModeStateMachine {
         self.arm_admitted = admitted;
     }
 
+    /// Disarms stick direction output and clears edge baselines (e.g. when motors are disabled).
+    pub fn disarm_directions(&mut self) {
+        self.direction_armed = false;
+        self.l1_edge.reset();
+        self.l2_edge.reset();
+        self.r1_edge.reset();
+        self.r2_edge.reset();
+    }
+
     /// Resets all mode/ramp/button history to safe `Neutral` on input loss or watchdog expiry.
     pub fn reset_for_input_loss(&mut self) {
         self.mode = YunZhuoControlMode::Neutral;
@@ -383,6 +392,18 @@ impl YunZhuoModeStateMachine {
     }
 
     pub fn update(&mut self, state: &YunZhuoState, now_us: u64) -> YunZhuoModeSnapshot {
+        self.update_with_enable(state, now_us, false)
+    }
+
+    /// Evaluates one YunZhuo frame while optionally allowing sticks and L1/L2/R1 buttons when
+    /// motors were enabled externally (e.g. via App gRPC `EnableMotors` while physical `H` is low).
+    /// Neutral center arming (`direction_armed < 0.02`) and button edge baselines still apply.
+    pub fn update_with_enable(
+        &mut self,
+        state: &YunZhuoState,
+        now_us: u64,
+        externally_enabled: bool,
+    ) -> YunZhuoModeSnapshot {
         if let Some(prev_us) = self.last_update_us {
             if now_us < prev_us || now_us.saturating_sub(prev_us) > self.watchdog_timeout_us {
                 self.reset_for_input_loss();
@@ -525,10 +546,13 @@ impl YunZhuoModeStateMachine {
         };
         let speed_scale = state.speed_scale();
 
-        // Deadzone arming (< 0.02) and stick direction gating when H is enabled.
+        // Deadzone arming (< 0.02) and stick direction gating when either hardware H is high
+        // OR motors are already enabled externally (e.g. via App gRPC), so YunZhuo physical sticks
+        // coexist seamlessly with App enable/stand while preserving center-stick arming safety.
         // Matches legacy Dart `real_controller.dart` (`CH5 不再选择 dog/neutral/arm，不影响机器狗控制`):
         // CH5 does not block dog stick output unless `ch5_gates_dog_drive` is explicitly enabled.
-        let (lx_out, ly_out, rx_out, ry_out) = if !state.h {
+        let control_enabled = state.h || externally_enabled;
+        let (lx_out, ly_out, rx_out, ry_out) = if !control_enabled {
             self.direction_armed = false;
             (0.0, 0.0, 0.0, 0.0)
         } else {
@@ -553,12 +577,12 @@ impl YunZhuoModeStateMachine {
             }
         };
 
-        // Edge-triggered button detection (L1 standup, L2 sitdown, R1 standup) when H is enabled.
+        // Edge-triggered button detection (L1 standup, L2 sitdown, R1 standup) when control is active.
         // Matches legacy Dart `thunder/lib/src/real_control_dog.dart`:
         // - R1 requests safe StandUp (never Damp/motor cut)
         // - Red button (CH13) is the sole hardware E-stop (`damp_btn` / `damp_triggered`)
         let dog_buttons_allowed =
-            state.h && (!self.ch5_gates_dog_drive || self.mode != YunZhuoControlMode::Arm);
+            control_enabled && (!self.ch5_gates_dog_drive || self.mode != YunZhuoControlMode::Arm);
         let standup_triggered = self.l1_edge.update(dog_buttons_allowed, state.l1);
         let sitdown_triggered = self.l2_edge.update(dog_buttons_allowed, state.l2);
         let r1_triggered = self.r1_edge.update(dog_buttons_allowed, state.r1);
@@ -911,6 +935,7 @@ mod linux_reader {
         yunzhuo_machine: YunZhuoModeStateMachine,
         yunzhuo_pad: RemotePadState,
         yunzhuo_last_rx: Option<Instant>,
+        externally_enabled: bool,
         pending_l1: bool,
         pending_l2: bool,
         pending_r1: bool,
@@ -938,6 +963,7 @@ mod linux_reader {
                 yunzhuo_machine: YunZhuoModeStateMachine::new(),
                 yunzhuo_pad: RemotePadState::default(),
                 yunzhuo_last_rx: None,
+                externally_enabled: false,
                 pending_l1: false,
                 pending_l2: false,
                 pending_r1: false,
@@ -971,6 +997,30 @@ mod linux_reader {
                 .lock()
                 .map(|g| g.live_status.clone())
                 .unwrap_or_default()
+        }
+
+        /// Mirrors current HAL motor-enable state into the YunZhuo reader so sticks and L1/L2/R1
+        /// work seamlessly when motors are enabled via App gRPC while physical `H` remains low.
+        pub fn set_motors_enabled(&self, enabled: bool) {
+            if let Ok(mut guard) = self.shared.lock() {
+                if guard.externally_enabled == enabled {
+                    return;
+                }
+                guard.externally_enabled = enabled;
+                if !enabled && !guard.live_status.h {
+                    guard.yunzhuo_machine.disarm_directions();
+                    guard.yunzhuo_pad.lx = 0.0;
+                    guard.yunzhuo_pad.ly = 0.0;
+                    guard.yunzhuo_pad.rx = 0.0;
+                    guard.yunzhuo_pad.ry = 0.0;
+                    guard.pending_l1 = false;
+                    guard.pending_l2 = false;
+                    guard.pending_r1 = false;
+                    guard.pending_r2 = false;
+                    guard.unarmed_warned = false;
+                    guard.live_status.direction_armed = false;
+                }
+            }
         }
 
         pub fn sample(&self, now_us: u64) -> RemotePadState {
@@ -1406,7 +1456,11 @@ mod linux_reader {
                 guard.live_status.healthy = yz.healthy;
 
                 if yz.healthy {
-                    let snap = guard.yunzhuo_machine.update(&yz, rel_us);
+                    let externally_enabled = guard.externally_enabled;
+                    let control_enabled = yz.h || externally_enabled;
+                    let snap = guard
+                        .yunzhuo_machine
+                        .update_with_enable(&yz, rel_us, externally_enabled);
                     guard.yunzhuo_pad = snap.pad;
                     guard.live_status.h = yz.h;
                     guard.live_status.ch5 = yz.g_s;
@@ -1425,7 +1479,7 @@ mod linux_reader {
                         guard.receiving_logged = true;
                         guard.unhealthy_warned = false;
                     }
-                    if yz.h && !snap.direction_armed {
+                    if control_enabled && !snap.direction_armed {
                         let stick_moved = yz.left_stick[0].abs() > 0.10
                             || yz.left_stick[1].abs() > 0.10
                             || yz.right_stick[0].abs() > 0.10
@@ -1660,6 +1714,7 @@ mod linux_reader {
                 yunzhuo_machine: YunZhuoModeStateMachine::default(),
                 yunzhuo_pad: RemotePadState::default(),
                 yunzhuo_last_rx: None,
+                externally_enabled: false,
                 pending_l1: false,
                 pending_l2: false,
                 pending_r1: false,
@@ -1668,10 +1723,10 @@ mod linux_reader {
                 unhealthy_warned: false,
                 unarmed_warned: false,
                 live_status: YunZhuoLiveStatus::default(),
-                js_mapper: LinuxJoystickMapper::new(None),
+                js_mapper: JoystickPadMapper::new(),
             }));
             let mut ch = [1002u16; 16];
-            ch[15] = SBUS_HIGH; // H = on
+            ch[5] = crate::yunzhuo::SBUS_HIGH; // H = on
 
             // Healthy frame activates YunZhuo link
             LinuxRemoteInputReader::apply_yunzhuo_channels(

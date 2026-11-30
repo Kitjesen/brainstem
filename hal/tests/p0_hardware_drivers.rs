@@ -1118,3 +1118,59 @@ fn yunzhuo_stream_decoder_locks_subs35_without_false_sbus25_on_partial_chunks() 
     );
     assert_eq!(sbus_out.len(), 2);
 }
+
+#[test]
+fn yunzhuo_mode_machine_allows_sticks_and_buttons_when_externally_enabled_with_h_low() {
+    let mut sm = YunZhuoModeStateMachine::new();
+
+    // 1. With H=false and externally_enabled=false, sticks and L1 remain gated off.
+    let mut yz = make_yz_state(
+        GSState::Middle,
+        0.0,
+        0.5,
+        0.0,
+        0.0,
+        false,
+        false,
+        false,
+        0.0,
+    );
+    yz.l1 = true;
+    let disabled = sm.update_with_enable(&yz, 10_000, false);
+    assert!(!disabled.direction_armed);
+    assert_eq!(disabled.pad.ly, 0.0);
+    assert!(!disabled.standup_triggered);
+    assert_eq!(disabled.pad.h_enabled, Some(false));
+
+    // 2. App enables motors externally while H stays low and stick is still off-center (0.5):
+    //    direction_armed MUST remain false until stick centers, and pre-held L1 must NOT edge-fire!
+    let app_on_uncentered = sm.update_with_enable(&yz, 30_000, true);
+    assert!(!app_on_uncentered.direction_armed);
+    assert_eq!(app_on_uncentered.pad.ly, 0.0);
+    assert!(!app_on_uncentered.standup_triggered);
+    assert_eq!(app_on_uncentered.pad.h_enabled, Some(false));
+
+    // 3. Center the stick (< 0.02): direction_armed latches true.
+    yz.left_stick[1] = 0.0;
+    let centered = sm.update_with_enable(&yz, 50_000, true);
+    assert!(centered.direction_armed);
+    assert_eq!(centered.pad.ly, 0.0);
+    assert!(!centered.standup_triggered);
+
+    // 4. Push stick and toggle L1/L2 while H is still low: outputs immediately!
+    yz.left_stick[1] = 0.6;
+    yz.l1 = false;
+    yz.l2 = true;
+    let active = sm.update_with_enable(&yz, 70_000, true);
+    assert!(active.direction_armed);
+    assert!((active.pad.ly - 0.6).abs() < 1e-6);
+    assert!(active.standup_triggered);
+    assert!(active.sitdown_triggered);
+    assert_eq!(active.pad.h_enabled, Some(false));
+
+    // 5. External enable drops while H is low: sticks disarm and zero immediately.
+    let relocked = sm.update_with_enable(&yz, 90_000, false);
+    assert!(!relocked.direction_armed);
+    assert_eq!(relocked.pad.ly, 0.0);
+    assert!(!relocked.standup_triggered);
+}
