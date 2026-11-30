@@ -9,16 +9,16 @@ description = "Unified single-process Rust Brainstem runtime (:7447 native Zenoh
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
-brainstem-dds-bridge = { git = "https://github.com/Kitjesen/DOSO-SDK.git", rev = "b7ec9099e54cd16c95c83d02fa686b40e4747be3" }
+brainstem-dds-bridge = { git = "https://github.com/Kitjesen/DOSO-SDK.git", rev = "6977f26bb48d89604b8ce97eca59e83153a64466" }
 clap = { version = "4", features = ["derive", "env"] }
 doso-brain = { path = "../brain" }
 doso-core = { path = "../core" }
 doso-hal = { path = "../hal" }
 doso-policy = { path = "../policy" }
 doso-safety = { path = "../safety" }
-doso-sdk = { git = "https://github.com/Kitjesen/DOSO-SDK.git", rev = "b7ec9099e54cd16c95c83d02fa686b40e4747be3" }
-doso-shm-ipc = { git = "https://github.com/Kitjesen/DOSO-SDK.git", rev = "b7ec9099e54cd16c95c83d02fa686b40e4747be3" }
-doso-zenoh = { git = "https://github.com/Kitjesen/DOSO-SDK.git", rev = "b7ec9099e54cd16c95c83d02fa686b40e4747be3" }
+doso-sdk = { git = "https://github.com/Kitjesen/DOSO-SDK.git", rev = "6977f26bb48d89604b8ce97eca59e83153a64466" }
+doso-shm-ipc = { git = "https://github.com/Kitjesen/DOSO-SDK.git", rev = "6977f26bb48d89604b8ce97eca59e83153a64466" }
+doso-zenoh = { git = "https://github.com/Kitjesen/DOSO-SDK.git", rev = "6977f26bb48d89604b8ce97eca59e83153a64466" }
 libc = "0.2"
 prost = "0.14"
 prost-types = "0.14"

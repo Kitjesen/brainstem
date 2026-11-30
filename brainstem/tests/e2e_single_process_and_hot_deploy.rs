@@ -945,29 +945,28 @@ async fn single_process_rust_brainstem_native_zenoh_e2e_with_200hz_broadcast() {
         }
     });
 
-    // 2. Start internal brainstem RPC on loopback
-    let bs_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let bs_addr = bs_listener.local_addr().unwrap();
+    // 2. Build in-process brainstem.api.v1 routes (ZERO `:13145` loopback TCP socket!)
     let bs_svc = Arc::new(BrainstemGrpcServer {
         shared: shared.clone(),
     });
-    tokio::spawn(async move {
-        let _ = tonic::transport::Server::builder()
+    let bs_routes = {
+        let mut builder = tonic::service::Routes::builder();
+        builder
             .add_service(RobotControlServer::from_arc(bs_svc.clone()))
             .add_service(RobotExternalControlServer::from_arc(bs_svc.clone()))
-            .add_service(RobotRecoveryServer::from_arc(bs_svc))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(bs_listener))
-            .await;
-    });
+            .add_service(RobotRecoveryServer::from_arc(bs_svc));
+        builder.routes().prepare()
+    };
 
-    // 3. Mount native pure-Rust Zenoh Gateway + lock-free 200Hz Express telemetry broadcaster!
+    // 3. Mount native pure-Rust Zenoh Gateway (in-process dispatch) + lock-free 200Hz Express telemetry!
     let zenoh_port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
     let zenoh_listen = format!("tcp/127.0.0.1:{zenoh_port}");
+    // Intentionally unreachable brainstem_endpoint proves ZERO loopback TCP hop occurs.
     let gw_cfg = BaseGatewayConfig {
-        brainstem_endpoint: format!("http://127.0.0.1:{}", bs_addr.port()),
+        brainstem_endpoint: "http://127.0.0.1:1".into(),
         listen_addr: "off".into(),
         robot_id: Some("THUNDER-ZENOH-E2E".into()),
         robot_model: "thunder".into(),
@@ -980,7 +979,7 @@ async fn single_process_rust_brainstem_native_zenoh_e2e_with_200hz_broadcast() {
     broadcast_topics.insert("obs/joints");
     let (z_tx, z_rx) = tokio::sync::oneshot::channel::<()>();
     let zh = spawn_zenoh_base_gateway(
-        BaseGatewayService::new(gw_cfg),
+        BaseGatewayService::with_in_process_brainstem(gw_cfg, bs_routes),
         doso_zenoh::ZenohServerConfig {
             listen: vec![zenoh_listen.clone()],
             prefix: "doso/thunder_e2e".into(),

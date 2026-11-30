@@ -309,8 +309,8 @@ dependencies = [
 
 [[package]]
 name = "brainstem-dds-bridge"
-version = "0.3.0"
-source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=b7ec9099e54cd16c95c83d02fa686b40e4747be3#b7ec9099e54cd16c95c83d02fa686b40e4747be3"
+version = "0.3.1"
+source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=6977f26bb48d89604b8ce97eca59e83153a64466#6977f26bb48d89604b8ce97eca59e83153a64466"
 dependencies = [
  "anyhow",
  "cc",
@@ -819,8 +819,8 @@ dependencies = [
 
 [[package]]
 name = "doso-sdk"
-version = "0.3.0"
-source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=b7ec9099e54cd16c95c83d02fa686b40e4747be3#b7ec9099e54cd16c95c83d02fa686b40e4747be3"
+version = "0.3.1"
+source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=6977f26bb48d89604b8ce97eca59e83153a64466#6977f26bb48d89604b8ce97eca59e83153a64466"
 dependencies = [
  "doso-zenoh",
  "getrandom 0.3.4",
@@ -836,16 +836,16 @@ dependencies = [
 
 [[package]]
 name = "doso-shm-ipc"
-version = "0.3.0"
-source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=b7ec9099e54cd16c95c83d02fa686b40e4747be3#b7ec9099e54cd16c95c83d02fa686b40e4747be3"
+version = "0.3.1"
+source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=6977f26bb48d89604b8ce97eca59e83153a64466#6977f26bb48d89604b8ce97eca59e83153a64466"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "doso-zenoh"
-version = "0.3.0"
-source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=b7ec9099e54cd16c95c83d02fa686b40e4747be3#b7ec9099e54cd16c95c83d02fa686b40e4747be3"
+version = "0.3.1"
+source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=6977f26bb48d89604b8ce97eca59e83153a64466#6977f26bb48d89604b8ce97eca59e83153a64466"
 dependencies = [
  "anyhow",
  "bytes",

@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -78,8 +77,9 @@ struct Args {
     #[arg(long, env = "THUNDER_ALLOW_MOTOR_ENABLE", default_value_t = false)]
     allow_motor_enable: bool,
 
-    /// Internal / legacy `brainstem.api.v1` gRPC listen address (`127.0.0.1:13145` or `0.0.0.0:13145`).
-    #[arg(long, env = "DOSO_BRAINSTEM_LISTEN", default_value = "127.0.0.1:13145")]
+    /// Optional legacy `brainstem.api.v1` compat gRPC listen address (`""` or `"off"` to disable;
+    /// in-process Zenoh/:5052 gateways dispatch directly without loopback `:13145`).
+    #[arg(long, env = "DOSO_BRAINSTEM_LISTEN", default_value = "off")]
     brainstem_listen: String,
 
     /// Optional read-only `RobotControl/GetControlStatus` gRPC listener for `doso-cloud-link` (`""` or `"off"` to disable).
@@ -532,15 +532,6 @@ fn parse_rt_cpus(raw: &str) -> Result<Vec<usize>> {
     Ok(cpus)
 }
 
-fn brainstem_connect_endpoint(local_addr: SocketAddr) -> String {
-    match local_addr.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => format!("http://127.0.0.1:{}", local_addr.port()),
-        IpAddr::V4(ip) => format!("http://{ip}:{}", local_addr.port()),
-        IpAddr::V6(ip) if ip.is_unspecified() => format!("http://[::1]:{}", local_addr.port()),
-        IpAddr::V6(ip) => format!("http://[{ip}]:{}", local_addr.port()),
-    }
-}
-
 fn normalize_optional_secret(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
@@ -670,28 +661,46 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
     doso_brainstem::fatal_cleanup::install_panic_motor_kill_hook(shared.clone());
     let (mut proprio_writer, proprio_reader) = proprio_triple_buffer();
 
-    // 1. Start internal / legacy `brainstem.api.v1` gRPC server (:13145)
-    let bs_listener = TcpListener::bind(&args.brainstem_listen).await?;
-    let bs_local_addr = bs_listener.local_addr()?;
+    // 1. Build in-process `brainstem.api.v1` routes (shared directly by BaseGatewayService with
+    //    zero `127.0.0.1:13145` loopback TCP hop) + optional legacy `:13145` compat listener.
     let bs_svc = Arc::new(BrainstemGrpcServer {
         shared: shared.clone(),
     });
-    let (bs_shutdown_tx, bs_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let bs_handle = tokio::spawn(async move {
-        let _ = tonic::transport::Server::builder()
-            .tcp_nodelay(true)
+    let bs_routes = {
+        let mut builder = tonic::service::Routes::builder();
+        builder
             .add_service(RobotControlServer::from_arc(bs_svc.clone()))
             .add_service(RobotExternalControlServer::from_arc(bs_svc.clone()))
-            .add_service(RobotRecoveryServer::from_arc(bs_svc))
-            .serve_with_incoming_shutdown(
-                tokio_stream::wrappers::TcpListenerStream::new(bs_listener),
-                async move {
-                    let _ = bs_shutdown_rx.await;
-                },
-            )
-            .await;
-    });
-    info!(addr = %bs_local_addr, "Rust Brainstem internal/compat gRPC listening");
+            .add_service(RobotRecoveryServer::from_arc(bs_svc));
+        builder.routes().prepare()
+    };
+    let (bs_shutdown_tx, bs_handle) = if let Some(addr_str) =
+        optional_listen_addr(&args.brainstem_listen)
+    {
+        let bs_listener = TcpListener::bind(addr_str).await?;
+        let bs_local_addr = bs_listener.local_addr()?;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let tcp_routes = bs_routes.clone();
+        let handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .tcp_nodelay(true)
+                .add_routes(tcp_routes)
+                .serve_with_incoming_shutdown(
+                    tokio_stream::wrappers::TcpListenerStream::new(bs_listener),
+                    async move {
+                        let _ = rx.await;
+                    },
+                )
+                .await;
+        });
+        info!(addr = %bs_local_addr, "Optional legacy brainstem.api.v1 compat gRPC listening");
+        (Some(tx), Some(handle))
+    } else {
+        info!(
+                "Legacy :13145 brainstem.api.v1 TCP listener disabled (direct in-process dispatch active)"
+            );
+        (None, None)
+    };
 
     // 1b. Optional read-only local status gRPC listener (:13146) for `doso-cloud-link`
     let (local_status_tx, local_status_handle) = if let Some(addr_str) =
@@ -737,7 +746,7 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         timeout: Duration::from_secs(10),
     });
     let gw_cfg = BaseGatewayConfig {
-        brainstem_endpoint: brainstem_connect_endpoint(bs_local_addr),
+        brainstem_endpoint: "in-process://brainstem".into(),
         listen_addr: args.gateway_listen.clone(),
         robot_id: Some(args.device_id.clone()),
         robot_model: "thunder".into(),
@@ -749,7 +758,7 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         askme_voice: askme_cfg,
         ..BaseGatewayConfig::default()
     };
-    let gw_service = BaseGatewayService::new(gw_cfg);
+    let gw_service = BaseGatewayService::with_in_process_brainstem(gw_cfg, bs_routes);
 
     // 2a. Mount primary native pure-Rust Zenoh server (:7447) + lock-free 200Hz Express telemetry!
     let (
@@ -962,9 +971,9 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
     info!(signal = signal_name, "Shutting down doso-brainstem...");
 
     // Deterministic shutdown order (total worst-case <= 9.7s < systemd TimeoutStopSec=10s):
-    // 1) Immediately stop external ingress (:7447 Zenoh + :5052 gRPC + 200Hz telemetry) BEFORE
-    //    SitDown so no remote client can inject StandUp/Walk/EnableMotors during SitDown, while
-    //    keeping internal :13145 alive until gateways finish draining.
+    // 1) Immediately stop all control ingress (:7447 Zenoh + :5052 gRPC + optional :13145 compat
+    //    + 200Hz telemetry) BEFORE SitDown so no remote client can inject StandUp/Walk/EnableMotors
+    //    during SitDown. BaseGatewayService calls Brainstem in-process with zero `:13145` hop.
     if let Some(tx) = zenoh_tel_tx {
         let _ = tx.send(());
     }
@@ -972,6 +981,9 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         let _ = tx.send(());
     }
     if let Some(tx) = gw_shutdown_tx {
+        let _ = tx.send(());
+    }
+    if let Some(tx) = bs_shutdown_tx {
         let _ = tx.send(());
     }
     let (zenoh_session, zenoh_task) = match zenoh_handle {
@@ -983,6 +995,11 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         drain_or_abort(zenoh_tel_handle, external_drain_budget, "zenoh-telemetry"),
         drain_or_abort(zenoh_task, external_drain_budget, "zenoh-gateway"),
         drain_or_abort(gw_handle, external_drain_budget, "legacy-grpc-gateway"),
+        drain_or_abort(
+            bs_handle,
+            external_drain_budget,
+            "optional-brainstem-compat-grpc"
+        ),
     );
     if let Some(session) = zenoh_session {
         let _ = tokio::time::timeout(Duration::from_millis(250), session.close()).await;
@@ -1040,13 +1057,12 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         warn!("Timed out acquiring BrainEngine lock during shutdown motor disable");
     }
 
-    // 4) Stop internal RPC servers (:13145, :13146), admin HTTP (:5054), and systemd watchdog
+    // 4) Stop read-only local status server (:13146), admin HTTP (:5054), and systemd watchdog
     //    concurrently within a tight 800ms budget.
     let _ = admin_shutdown_tx.send(());
     if let Some(tx) = local_status_tx {
         let _ = tx.send(());
     }
-    let _ = bs_shutdown_tx.send(());
     let internal_drain_budget = Duration::from_millis(800);
     let watchdog_stop = async {
         if let Some(mut wd) = watchdog.take() {
@@ -1060,11 +1076,6 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
             local_status_handle,
             internal_drain_budget,
             "local-status-grpc"
-        ),
-        drain_or_abort(
-            Some(bs_handle),
-            internal_drain_budget,
-            "internal-brainstem-grpc"
         ),
     );
     Ok(())
@@ -1143,6 +1154,8 @@ mod tests {
         assert!(!defaults.zenoh_scouting);
         assert!(!defaults.zenoh_shm);
         assert!(defaults.shm_enabled);
+        assert_eq!(defaults.brainstem_listen, "off");
+        assert_eq!(optional_listen_addr(&defaults.brainstem_listen), None);
         assert_eq!(defaults.api_key, None);
         assert_eq!(defaults.rt_cpus, "4,5");
 
@@ -1150,6 +1163,8 @@ mod tests {
             "doso-brainstem",
             "--zenoh-scouting",
             "--zenoh-shm",
+            "--brainstem-listen",
+            "127.0.0.1:13145",
             "--api-key",
             "secret-k",
             "--rt-cpus",
@@ -1158,6 +1173,10 @@ mod tests {
         .unwrap();
         assert!(custom.zenoh_scouting);
         assert!(custom.zenoh_shm);
+        assert_eq!(
+            optional_listen_addr(&custom.brainstem_listen),
+            Some("127.0.0.1:13145")
+        );
         assert_eq!(custom.api_key.as_deref(), Some("secret-k"));
         assert_eq!(custom.rt_cpus, "2,3");
         assert_eq!(normalize_optional_secret(Some("  ")), None);
@@ -1187,29 +1206,5 @@ mod tests {
         assert_eq!(parse_rt_cpus("off").unwrap(), Vec::<usize>::new());
         assert!(parse_rt_cpus(",").is_err());
         assert!(parse_rt_cpus("4,abc").is_err());
-    }
-
-    #[test]
-    fn brainstem_connect_endpoint_handles_unspecified_and_explicit_ips() {
-        assert_eq!(
-            brainstem_connect_endpoint("0.0.0.0:13145".parse().unwrap()),
-            "http://127.0.0.1:13145"
-        );
-        assert_eq!(
-            brainstem_connect_endpoint("127.0.0.1:13145".parse().unwrap()),
-            "http://127.0.0.1:13145"
-        );
-        assert_eq!(
-            brainstem_connect_endpoint("192.168.66.190:13145".parse().unwrap()),
-            "http://192.168.66.190:13145"
-        );
-        assert_eq!(
-            brainstem_connect_endpoint("[::]:13145".parse().unwrap()),
-            "http://[::1]:13145"
-        );
-        assert_eq!(
-            brainstem_connect_endpoint("[::1]:13145".parse().unwrap()),
-            "http://[::1]:13145"
-        );
     }
 }
