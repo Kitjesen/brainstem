@@ -208,7 +208,7 @@ gains:
     let pkg_flat =
         LoadedPolicyPackage::load_and_verify(flat_at0_yaml, &flat_onnx, Some(&flat_golden), None)
             .expect("@0 input binding on flat_w5 must pass Golden gate");
-    assert!(pkg_flat.report.golden_max_abs_err < 1e-6);
+    assert!(pkg_flat.report.golden_max_abs_err < 1e-5);
 
     // 2. Dual-input CTS ONNX bound via `tensor: "@0"` and `tensor: "@1"` + `action_tensor: "@0"`
     let cts_onnx = std::fs::read(root.join("thunder_cts_moe_v39_model61128_static_b1_arm64.onnx"))

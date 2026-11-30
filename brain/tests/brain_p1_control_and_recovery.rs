@@ -533,9 +533,8 @@ fn speed_mode_clamps_walk_velocity_and_reclamps_on_downgrade() {
 
     // Per-policy command_limits on height_th3f11 clamp Normal mode to (1.5, 0.6, 1.0)
     engine.disable_motors(false).unwrap();
-    let height_pkg =
-        LoadedPolicyPackage::load_from_dir(packages_root().join("height_th3f11"))
-            .expect("height_th3f11 must load");
+    let height_pkg = LoadedPolicyPackage::load_from_dir(packages_root().join("height_th3f11"))
+        .expect("height_th3f11 must load");
     engine
         .register_policy(height_pkg, Some("height"))
         .expect("register height");
@@ -855,9 +854,8 @@ fn walk_tick_zero_does_not_trip_profile_bound_and_damp_ramps_from_infer_kp() {
     load_baseline_packages(&mut engine);
 
     // Also register height policy to verify both non-height (`flat`) and height (`height`) profiles
-    let height_pkg =
-        LoadedPolicyPackage::load_from_dir(packages_root().join("height_th3f11"))
-            .expect("height_th3f11 must load");
+    let height_pkg = LoadedPolicyPackage::load_from_dir(packages_root().join("height_th3f11"))
+        .expect("height_th3f11 must load");
     engine
         .register_policy(height_pkg, Some("height"))
         .expect("register height");
@@ -2305,7 +2303,10 @@ fn online_profile_switch_and_height_rise_before_sit_down() {
 
     // 2. Online Standing switch: flat -> height (no SitDown / no Disable!)
     engine.switch_profile("height").unwrap();
-    assert_eq!(engine.status_snapshot(now_us).active_profile, "height_th3f11");
+    assert_eq!(
+        engine.status_snapshot(now_us).active_profile,
+        "height_th3f11"
+    );
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
     assert!(engine.height.is_handover_active());
     assert!((engine.body_height_status().current_height_m - 0.44057).abs() < 1e-4);
@@ -2487,4 +2488,109 @@ fn app_enable_coexists_with_yunzhuo_sticks_and_h_transitions() {
     tick4(&mut engine, &mut now_us);
     assert!(!engine.status_snapshot(now_us).motor_output_enabled);
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Grounded);
+}
+
+#[test]
+fn remote_stick_delegation_preserves_grpc_and_hardware_safety() {
+    let mock_state = Arc::new(Mutex::new(SharedMockState::default()));
+    let mut engine = BrainEngine::new(
+        Box::new(ControllableHal::new(true, mock_state.clone())),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    load_baseline_packages(&mut engine);
+
+    let mut now_us = 10_000u64;
+    let tick4 = |eng: &mut BrainEngine, t: &mut u64| {
+        for _ in 0..4 {
+            *t += 5_000;
+            eng.tick_200hz(*t);
+        }
+    };
+
+    mock_state.lock().unwrap().pad = RemotePadState {
+        active: true,
+        h_enabled: Some(true),
+        ..RemotePadState::default()
+    };
+    tick4(&mut engine, &mut now_us);
+    engine.enable_motors().unwrap();
+    engine.stand_up().unwrap();
+    for _ in 0..=155 {
+        tick4(&mut engine, &mut now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+
+    // 1. Preempt with YunZhuo first, then enable delegation -> immediately releases YunZhuo.
+    mock_state.lock().unwrap().pad.ly = 0.6;
+    tick4(&mut engine, &mut now_us);
+    assert_eq!(
+        engine.status_snapshot(now_us).source_owner,
+        ControlOwner::Yunzhuo
+    );
+    let snap = engine.set_remote_stick_delegation(true, 1000, now_us);
+    assert!(snap.delegated);
+    assert_eq!(
+        engine.status_snapshot(now_us).source_owner,
+        ControlOwner::None
+    );
+
+    // 2. gRPC acquires control and sends safe velocity; YunZhuo sticks stay delegated
+    //    (must NOT preempt gRPC or overwrite walk_cmd, while reporting shaped intent).
+    engine
+        .arbiter
+        .acquire_grpc("lingtu-driver", now_us)
+        .unwrap();
+    engine
+        .set_walk_velocity(WalkCommand {
+            vx: 0.25,
+            vy: 0.0,
+            yaw: 0.1,
+        })
+        .unwrap();
+    mock_state.lock().unwrap().pad.ly = 0.8;
+    mock_state.lock().unwrap().pad.rx = -0.5;
+    tick4(&mut engine, &mut now_us);
+    assert_eq!(
+        engine.status_snapshot(now_us).source_owner,
+        ControlOwner::Grpc
+    );
+    assert!((engine.walk_command().vx - 0.25).abs() < 1e-6);
+    assert!((engine.walk_command().yaw - 0.1).abs() < 1e-6);
+    let remote = engine.remote_stick_snapshot(now_us);
+    assert!(remote.active && remote.stick_active && remote.delegated);
+    assert!(
+        remote.vx_mps > 0.5,
+        "expected positive shaped vx, got {}",
+        remote.vx_mps
+    );
+    assert!(
+        remote.yaw_rps > 0.2,
+        "expected positive shaped yaw, got {}",
+        remote.yaw_rps
+    );
+
+    // 3. Delegation TTL expiry reverts YunZhuo sticks back to direct manual control.
+    mock_state.lock().unwrap().pad.ly = 0.0;
+    mock_state.lock().unwrap().pad.rx = 0.0;
+    now_us += 1_200_000;
+    tick4(&mut engine, &mut now_us);
+    assert!(!engine.remote_stick_delegated(now_us));
+    assert!(engine.walk_command().vx.abs() < 1e-6);
+
+    mock_state.lock().unwrap().pad.ly = 0.7;
+    tick4(&mut engine, &mut now_us);
+    assert_eq!(
+        engine.status_snapshot(now_us).source_owner,
+        ControlOwner::Yunzhuo
+    );
+    assert!(engine.walk_command().vx > 0.5);
+
+    // 4. Re-enable delegation, verify Red E-stop still unconditionally kills motors.
+    engine.set_remote_stick_delegation(true, 1000, now_us);
+    mock_state.lock().unwrap().pad.damp_btn = true;
+    tick4(&mut engine, &mut now_us);
+    assert!(!engine.status_snapshot(now_us).motor_output_enabled);
 }

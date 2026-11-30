@@ -17,6 +17,9 @@ use crate::gestures::{GestureCatalog, GestureClip, GesturePlayer, GesturePose};
 use crate::handover::{blend_walk_entry, BodyHeightController};
 use crate::recovery::{RecoveryRuntime, RecoverySnapshot};
 
+type JointBounds = ([f64; NUM_JOINTS], [f64; NUM_JOINTS]);
+type PolicyStepTarget = (JointVec16, JointBounds);
+
 const DAMP_RAMP_COUNTS: usize = 5;
 const DAMP_SETTLE_COUNTS: usize = 50;
 const DAMP_MAX_POST_RAMP_TICKS: usize = 250;
@@ -90,6 +93,24 @@ pub struct ExternalSessionState {
     pub last_sequence: u64,
     pub expires_us: u64,
     pub latest_cmd: Option<MitCmd16>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RemoteStickSnapshot {
+    pub active: bool,
+    pub stick_active: bool,
+    pub delegated: bool,
+    pub remaining_ms: u64,
+    pub h_enabled: Option<bool>,
+    pub damp_btn: bool,
+    pub lx: f64,
+    pub ly: f64,
+    pub rx: f64,
+    pub ry: f64,
+    pub vx_mps: f64,
+    pub vy_mps: f64,
+    pub yaw_rps: f64,
+    pub sample_us: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +222,9 @@ pub struct BrainEngine {
     prev_pad_red: bool,
     prev_yunzhuo_h: Option<bool>,
     yunzhuo_h_saw_low: bool,
+    remote_stick_delegated_until_us: u64,
+    remote_stick_delegated_was_active: bool,
+    latest_remote_snapshot: RemoteStickSnapshot,
     pending_walk_stand_up: Option<PendingWalkStandUp>,
     low_voltage_ticks: usize,
     low_voltage_shutdown_ticks: Option<usize>,
@@ -247,6 +271,9 @@ impl BrainEngine {
             prev_pad_red: false,
             prev_yunzhuo_h: None,
             yunzhuo_h_saw_low: false,
+            remote_stick_delegated_until_us: 0,
+            remote_stick_delegated_was_active: false,
+            latest_remote_snapshot: RemoteStickSnapshot::default(),
             pending_walk_stand_up: None,
             low_voltage_ticks: 0,
             low_voltage_shutdown_ticks: None,
@@ -367,8 +394,8 @@ impl BrainEngine {
                 }
 
                 // Height -> non-height (or non-height -> non-height): smoothly rise to dock height if low, then 0.8s blend.
-                let need_rise =
-                    self.height.supported && self.height.current_m < self.height.max_m - HEIGHT_DOCK_TOL_M;
+                let need_rise = self.height.supported
+                    && self.height.current_m < self.height.max_m - HEIGHT_DOCK_TOL_M;
                 let dock_height_m = self.height.max_m;
                 self.walk_cmd = WalkCommand::default();
                 self.pending_walk_stand_up = None;
@@ -434,8 +461,8 @@ impl BrainEngine {
                 if self.policies.active_name() == resolved {
                     return Ok(resolved);
                 }
-                let need_rise =
-                    self.height.supported && self.height.current_m < self.height.max_m - HEIGHT_DOCK_TOL_M;
+                let need_rise = self.height.supported
+                    && self.height.current_m < self.height.max_m - HEIGHT_DOCK_TOL_M;
                 let dock_height_m = self.height.max_m;
                 if need_rise {
                     self.height.target_m = dock_height_m;
@@ -850,7 +877,8 @@ impl BrainEngine {
             pkg.graph.manifest().kinematics.clone()
         };
         let start = self.latest_proprio.positions().discard_wheels();
-        if self.height.supported && (self.fsm == FsmState::Standing || self.fsm == FsmState::Walking)
+        if self.height.supported
+            && (self.fsm == FsmState::Standing || self.fsm == FsmState::Walking)
         {
             // Body-height mode ALWAYS restores standard Standing (0.44m W5 upright pose) first,
             // then chains into SitDown — preventing direct fold-down from low crouch poses.
@@ -872,7 +900,12 @@ impl BrainEngine {
                 });
             } else {
                 let standing_target = JointVec16(kinematics.standing_pose).discard_wheels();
-                self.begin_stand_up_from(start, standing_target, HEIGHT_SIT_STAND_BLEND_COUNTS, true);
+                self.begin_stand_up_from(
+                    start,
+                    standing_target,
+                    HEIGHT_SIT_STAND_BLEND_COUNTS,
+                    true,
+                );
             }
         } else if self.fsm == FsmState::Walking || is_gesture {
             // Recover smoothly back to upright standing before sitting down.
@@ -1329,6 +1362,53 @@ impl BrainEngine {
         self.step_with_inputs(proprio, pad, now_us, is_policy_tick);
     }
 
+    pub fn remote_stick_delegated(&self, now_us: u64) -> bool {
+        self.remote_stick_delegated_until_us > now_us
+    }
+
+    pub fn set_remote_stick_delegation(
+        &mut self,
+        enabled: bool,
+        ttl_ms: u64,
+        now_us: u64,
+    ) -> RemoteStickSnapshot {
+        let deadline_us = if enabled {
+            let clamped_ms = ttl_ms.clamp(200, 5_000);
+            now_us.saturating_add(clamped_ms.saturating_mul(1_000))
+        } else {
+            0
+        };
+        self.apply_remote_delegation_deadline(deadline_us, enabled, now_us);
+        self.remote_stick_snapshot(now_us)
+    }
+
+    pub fn apply_remote_delegation_deadline(
+        &mut self,
+        deadline_us: u64,
+        release_yunzhuo: bool,
+        now_us: u64,
+    ) {
+        self.remote_stick_delegated_until_us = deadline_us;
+        if deadline_us > now_us {
+            self.remote_stick_delegated_was_active = true;
+            if release_yunzhuo && self.arbiter.owner() == ControlOwner::Yunzhuo {
+                self.arbiter.release_yunzhuo();
+                if self.fsm == FsmState::Walking {
+                    self.walk_cmd = WalkCommand::default();
+                }
+            }
+        } else {
+            self.remote_stick_delegated_was_active = false;
+        }
+    }
+
+    pub fn remote_stick_snapshot(&self, now_us: u64) -> RemoteStickSnapshot {
+        let mut snap = self.latest_remote_snapshot;
+        snap.delegated = self.remote_stick_delegated(now_us);
+        snap.remaining_ms = self.remote_stick_delegated_until_us.saturating_sub(now_us) / 1_000;
+        snap
+    }
+
     fn step_with_inputs(
         &mut self,
         proprio: ProprioFrame,
@@ -1337,6 +1417,59 @@ impl BrainEngine {
         is_policy_tick: bool,
     ) {
         self.record_proprio(proprio);
+
+        let sticks_delegated = self.remote_stick_delegated(now_us);
+        if !sticks_delegated && self.remote_stick_delegated_was_active {
+            self.remote_stick_delegated_was_active = false;
+            tracing::warn!(
+                "Remote stick delegation TTL expired; reverting YunZhuo sticks to direct control"
+            );
+            if self.fsm == FsmState::Walking && self.arbiter.owner() != ControlOwner::Yunzhuo {
+                self.walk_cmd = WalkCommand::default();
+            }
+        }
+
+        let lim = self.active_command_limits();
+        let (vx_max, vy_max, yaw_max) = match self.speed_mode {
+            SpeedMode::Normal => (lim.vx_max, lim.vy_max, lim.yaw_max),
+            SpeedMode::High => (2.5, 2.5, 2.5),
+        };
+        let pad_vx = if pad.active {
+            shape_signed_command(pad.ly, 0.10, lim.forward_min, vx_max)
+        } else {
+            0.0
+        };
+        let pad_vy = if pad.active {
+            shape_signed_command(-pad.lx, 0.10, lim.lateral_min, vy_max)
+        } else {
+            0.0
+        };
+        let pad_yaw = if pad.active {
+            shape_signed_command(-pad.rx, 0.10, lim.yaw_min, yaw_max)
+        } else {
+            0.0
+        };
+        let stick_active = pad.active
+            && (pad.lx.abs() > 0.10
+                || pad.ly.abs() > 0.10
+                || pad.rx.abs() > 0.10
+                || pad.ry.abs() > 0.10);
+        self.latest_remote_snapshot = RemoteStickSnapshot {
+            active: pad.active,
+            stick_active,
+            delegated: sticks_delegated,
+            remaining_ms: self.remote_stick_delegated_until_us.saturating_sub(now_us) / 1_000,
+            h_enabled: pad.h_enabled,
+            damp_btn: pad.damp_btn,
+            lx: if pad.active { pad.lx } else { 0.0 },
+            ly: if pad.active { pad.ly } else { 0.0 },
+            rx: if pad.active { pad.rx } else { 0.0 },
+            ry: if pad.active { pad.ry } else { 0.0 },
+            vx_mps: pad_vx,
+            vy_mps: pad_vy,
+            yaw_rps: pad_yaw,
+            sample_us: now_us,
+        };
 
         // Physical remote preemption & rising-edge closed-loop actions (highest priority on real activity)
         if pad.active {
@@ -1364,9 +1497,12 @@ impl BrainEngine {
                         );
                     } else {
                         tracing::info!(
-                            "YunZhuo H rising edge -> preempting arbiter and enabling motors"
+                            delegated = sticks_delegated,
+                            "YunZhuo H rising edge -> enabling motors"
                         );
-                        self.arbiter.preempt_yunzhuo(now_us);
+                        if !sticks_delegated {
+                            self.arbiter.preempt_yunzhuo(now_us);
+                        }
                         if let Err(err) = self.enable_motors() {
                             tracing::warn!(error = %err, "YunZhuo H enable_motors refused");
                         }
@@ -1387,10 +1523,6 @@ impl BrainEngine {
             self.prev_pad_r1 = pad.r1;
             self.prev_pad_red = pad.damp_btn;
 
-            let stick_active = pad.lx.abs() > 0.10
-                || pad.ly.abs() > 0.10
-                || pad.rx.abs() > 0.10
-                || pad.ry.abs() > 0.10;
             let red_estop_active = pad.damp_btn
                 && (rising_red
                     || self.safety.motor_output_enabled()
@@ -1413,7 +1545,7 @@ impl BrainEngine {
                 );
             }
 
-            if remote_action && !red_estop_active {
+            if !sticks_delegated && remote_action && !red_estop_active {
                 self.arbiter.preempt_yunzhuo(now_us);
             }
             if red_estop_active {
@@ -1454,22 +1586,18 @@ impl BrainEngine {
                 if let Err(err) = self.sit_down() {
                     tracing::warn!(error = %err, "YunZhuo L2 sit_down refused");
                 }
-            } else if (self.fsm == FsmState::Standing
-                || self.fsm == FsmState::Walking
-                || (self.fsm == FsmState::Transitioning
-                    && matches!(self.transition_task, Some(TransitionTask::Gesture(_)))
-                    && stick_active))
+            } else if !sticks_delegated
+                && (self.fsm == FsmState::Standing
+                    || self.fsm == FsmState::Walking
+                    || (self.fsm == FsmState::Transitioning
+                        && matches!(self.transition_task, Some(TransitionTask::Gesture(_)))
+                        && stick_active))
                 && (stick_active || self.arbiter.owner() == ControlOwner::Yunzhuo)
             {
-                let lim = self.active_command_limits();
-                let (vx_max, vy_max, yaw_max) = match self.speed_mode {
-                    SpeedMode::Normal => (lim.vx_max, lim.vy_max, lim.yaw_max),
-                    SpeedMode::High => (2.5, 2.5, 2.5),
-                };
                 let _ = self.set_walk_velocity(WalkCommand {
-                    vx: shape_signed_command(pad.ly, 0.10, lim.forward_min, vx_max),
-                    vy: shape_signed_command(-pad.lx, 0.10, lim.lateral_min, vy_max),
-                    yaw: shape_signed_command(-pad.rx, 0.10, lim.yaw_min, yaw_max),
+                    vx: pad_vx,
+                    vy: pad_vy,
+                    yaw: pad_yaw,
                 });
             }
         } else {
@@ -1950,10 +2078,7 @@ impl BrainEngine {
                         } => {
                             if *settling_walk || *rising_to_dock {
                                 // Run the currently active policy at zero velocity while settling / rising smoothly.
-                                let mut step_out: Option<(
-                                    JointVec16,
-                                    ([f64; NUM_JOINTS], [f64; NUM_JOINTS]),
-                                )> = None;
+                                let mut step_out: Option<PolicyStepTarget> = None;
                                 if let Some(pkg) = self.policies.active_mut() {
                                     let manifest = pkg.graph.manifest();
                                     let bounds = (
@@ -1971,9 +2096,8 @@ impl BrainEngine {
                                     }
                                 }
                                 if let Some((raw_target, bounds)) = step_out {
-                                    let (pose, kp, kd) = self.height.apply_handover(
-                                        raw_target, infer_kp, infer_kd,
-                                    );
+                                    let (pose, kp, kd) =
+                                        self.height.apply_handover(raw_target, infer_kp, infer_kd);
                                     self.last_commanded_pose = pose;
                                     let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
                                     if self
@@ -1994,7 +2118,8 @@ impl BrainEngine {
                                                 *settle_ticks = 0;
                                             }
                                             if *settle_ticks >= STAND_UP_SETTLE_REQUIRED_TICKS
-                                                || *waited_settle_ticks >= STAND_UP_SETTLE_TIMEOUT_TICKS
+                                                || *waited_settle_ticks
+                                                    >= STAND_UP_SETTLE_TIMEOUT_TICKS
                                             {
                                                 *settling_walk = false;
                                             }
@@ -2127,10 +2252,7 @@ impl BrainEngine {
                             rise_ticks,
                             settled_ticks,
                         } => {
-                            let mut step_out: Option<(
-                                JointVec16,
-                                ([f64; NUM_JOINTS], [f64; NUM_JOINTS]),
-                            )> = None;
+                            let mut step_out: Option<PolicyStepTarget> = None;
                             if let Some(pkg) = self.policies.active_mut() {
                                 let manifest = pkg.graph.manifest();
                                 let bounds = (
@@ -2235,10 +2357,7 @@ impl BrainEngine {
             FsmState::Standing => {
                 // Keep policy history warm while holding standing pose (or running height policy if active!)
                 if self.height.supported {
-                    let mut height_step: Option<(
-                        JointVec16,
-                        ([f64; NUM_JOINTS], [f64; NUM_JOINTS]),
-                    )> = None;
+                    let mut height_step: Option<PolicyStepTarget> = None;
                     if let Some(pkg) = self.policies.active_mut() {
                         let manifest = pkg.graph.manifest();
                         let bounds = (

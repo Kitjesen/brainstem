@@ -1458,9 +1458,10 @@ mod linux_reader {
                 if yz.healthy {
                     let externally_enabled = guard.externally_enabled;
                     let control_enabled = yz.h || externally_enabled;
-                    let snap = guard
-                        .yunzhuo_machine
-                        .update_with_enable(&yz, rel_us, externally_enabled);
+                    let snap =
+                        guard
+                            .yunzhuo_machine
+                            .update_with_enable(&yz, rel_us, externally_enabled);
                     guard.yunzhuo_pad = snap.pad;
                     guard.live_status.h = yz.h;
                     guard.live_status.ch5 = yz.g_s;
