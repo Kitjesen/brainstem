@@ -33,10 +33,90 @@ const STAND_UP_SETTLE_GYRO_MAX_RAD_S: f64 = 0.15;
 const STAND_UP_SETTLE_REQUIRED_TICKS: usize = 15; // 300ms @ 50Hz
 const STAND_UP_SETTLE_TIMEOUT_TICKS: usize = 100; // 2.0s @ 50Hz
 
-/// Battery low-voltage protection matching legacy Dart `thunder.dart:1401-1434`.
-const LOW_VOLTAGE_THRESHOLD_V: f32 = 42.0;
+/// Two-tier 14S battery protection:
+/// - Tier 1 (`44.5V` default, hysteresis release `45.2V`): early low-battery alert for audio/HUD.
+/// - Tier 2 (`43.0V` default, 1.0s debounce): graceful SitDown -> motor disable -> stand lockout
+///   before BMS undervoltage cutoff can drop power mid-stand.
+pub const DEFAULT_LOW_VOLTAGE_WARN_V: f32 = 44.5;
+pub const DEFAULT_LOW_VOLTAGE_WARN_CLEAR_V: f32 = 45.2;
+pub const DEFAULT_LOW_VOLTAGE_CRITICAL_V: f32 = 43.0;
+pub const DEFAULT_LOW_VOLTAGE_LOCKOUT_RELEASE_V: f32 = 44.2;
+const LOW_VOLTAGE_WARN_DEBOUNCE_TICKS: usize = 100; // 2.0s continuous @ 50Hz
+const LOW_VOLTAGE_CLEAR_DEBOUNCE_TICKS: usize = 75; // 1.5s continuous @ 50Hz
 const LOW_VOLTAGE_DEBOUNCE_TICKS: usize = 50; // 1.0s continuous @ 50Hz
 const LOW_VOLTAGE_SIT_TIMEOUT_TICKS: usize = 400; // 8.0s @ 50Hz
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryAlertLevel {
+    #[default]
+    Normal,
+    Low,
+    Critical,
+}
+
+impl BatteryAlertLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Low => "low",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LowVoltageConfig {
+    pub warn_v: f32,
+    pub warn_clear_v: f32,
+    pub critical_v: f32,
+    pub lockout_release_v: f32,
+    pub warn_debounce_ticks: usize,
+    pub clear_debounce_ticks: usize,
+    pub critical_debounce_ticks: usize,
+    pub sit_timeout_ticks: usize,
+}
+
+impl Default for LowVoltageConfig {
+    fn default() -> Self {
+        Self {
+            warn_v: DEFAULT_LOW_VOLTAGE_WARN_V,
+            warn_clear_v: DEFAULT_LOW_VOLTAGE_WARN_CLEAR_V,
+            critical_v: DEFAULT_LOW_VOLTAGE_CRITICAL_V,
+            lockout_release_v: DEFAULT_LOW_VOLTAGE_LOCKOUT_RELEASE_V,
+            warn_debounce_ticks: LOW_VOLTAGE_WARN_DEBOUNCE_TICKS,
+            clear_debounce_ticks: LOW_VOLTAGE_CLEAR_DEBOUNCE_TICKS,
+            critical_debounce_ticks: LOW_VOLTAGE_DEBOUNCE_TICKS,
+            sit_timeout_ticks: LOW_VOLTAGE_SIT_TIMEOUT_TICKS,
+        }
+    }
+}
+
+impl LowVoltageConfig {
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(raw) = std::env::var("DOSO_LOW_VOLTAGE_CRITICAL_V") {
+            if let Ok(val) = raw.trim().parse::<f32>() {
+                if val.is_finite() && (35.0..=52.0).contains(&val) {
+                    cfg.critical_v = val;
+                    cfg.lockout_release_v = val + 1.2;
+                }
+            }
+        }
+        if let Ok(raw) = std::env::var("DOSO_LOW_VOLTAGE_WARN_V") {
+            if let Ok(val) = raw.trim().parse::<f32>() {
+                if val.is_finite() && val >= cfg.critical_v + 0.5 && val <= 56.0 {
+                    cfg.warn_v = val;
+                    cfg.warn_clear_v = val + 0.7;
+                }
+            }
+        } else if cfg.warn_v < cfg.critical_v + 0.5 {
+            cfg.warn_v = cfg.critical_v + 1.5;
+            cfg.warn_clear_v = cfg.warn_v + 0.7;
+        }
+        cfg
+    }
+}
 
 /// Online smooth profile switching & body-height standing dock parameters (@ 50Hz).
 const PROFILE_SWITCH_BLEND_FRAMES: usize = 40; // 0.8s smoothstep (pose, kp, kd) handover
@@ -226,8 +306,13 @@ pub struct BrainEngine {
     remote_stick_delegated_was_active: bool,
     latest_remote_snapshot: RemoteStickSnapshot,
     pending_walk_stand_up: Option<PendingWalkStandUp>,
+    low_voltage_cfg: LowVoltageConfig,
+    battery_alert: BatteryAlertLevel,
+    low_voltage_warn_ticks: usize,
+    low_voltage_clear_ticks: usize,
     low_voltage_ticks: usize,
     low_voltage_shutdown_ticks: Option<usize>,
+    low_voltage_stand_lockout: bool,
     tick_counter: u64,
 }
 
@@ -275,8 +360,13 @@ impl BrainEngine {
             remote_stick_delegated_was_active: false,
             latest_remote_snapshot: RemoteStickSnapshot::default(),
             pending_walk_stand_up: None,
+            low_voltage_cfg: LowVoltageConfig::from_env(),
+            battery_alert: BatteryAlertLevel::Normal,
+            low_voltage_warn_ticks: 0,
+            low_voltage_clear_ticks: 0,
             low_voltage_ticks: 0,
             low_voltage_shutdown_ticks: None,
+            low_voltage_stand_lockout: false,
             tick_counter: 0,
         }
     }
@@ -768,6 +858,12 @@ impl BrainEngine {
         if let Some(reason) = self.safety.latched_fault() {
             bail!("StandUp refused: latched safety fault {reason:?}");
         }
+        if self.low_voltage_stand_lockout {
+            bail!(
+                "StandUp refused: low_battery_lockout (recharge above {:.1}V before standing)",
+                self.low_voltage_cfg.lockout_release_v
+            );
+        }
         if self.has_proprio || self.hal.name().starts_with("socketcan") {
             let mask = self.latest_proprio.online_mask();
             if mask != 0xFFFF || !self.latest_proprio.imu.online {
@@ -1048,7 +1144,27 @@ impl BrainEngine {
         wheels_ok && gyro_ok
     }
 
+    pub fn battery_alert(&self) -> BatteryAlertLevel {
+        self.battery_alert
+    }
+
+    pub fn low_voltage_lockout(&self) -> bool {
+        self.low_voltage_stand_lockout
+    }
+
+    pub fn set_low_voltage_config(&mut self, cfg: LowVoltageConfig) {
+        self.low_voltage_cfg = cfg;
+    }
+
     fn tick_low_voltage_protection(&mut self, proprio: &ProprioFrame) {
+        let min_vbus = proprio
+            .joints
+            .iter()
+            .filter(|j| j.online && j.vbus_v.is_finite() && j.vbus_v > 1.0)
+            .map(|j| j.vbus_v)
+            .fold(None::<f32>, |acc, v| Some(acc.map_or(v, |cur| cur.min(v))));
+
+        // Finish any active graceful low-voltage SitDown -> Grounded -> disable sequence first.
         if let Some(elapsed) = self.low_voltage_shutdown_ticks.as_mut() {
             if self.fsm == FsmState::Grounded || !self.safety.motor_output_enabled() {
                 if self.safety.motor_output_enabled() {
@@ -1057,7 +1173,7 @@ impl BrainEngine {
                 }
                 self.low_voltage_shutdown_ticks = None;
                 self.low_voltage_ticks = 0;
-            } else if *elapsed >= LOW_VOLTAGE_SIT_TIMEOUT_TICKS {
+            } else if *elapsed >= self.low_voltage_cfg.sit_timeout_ticks {
                 tracing::error!("Low voltage: Grounded timeout (8s), force disabling motors");
                 let _ = self.disable_motors(false);
                 self.low_voltage_shutdown_ticks = None;
@@ -1068,29 +1184,31 @@ impl BrainEngine {
             return;
         }
 
-        if !self.safety.motor_output_enabled() {
+        let Some(v) = min_vbus else {
             self.low_voltage_ticks = 0;
+            self.low_voltage_warn_ticks = 0;
+            self.low_voltage_clear_ticks = 0;
             return;
-        }
+        };
 
-        let min_vbus = proprio
-            .joints
-            .iter()
-            .filter(|j| j.online && j.vbus_v.is_finite() && j.vbus_v > 1.0)
-            .map(|j| j.vbus_v)
-            .fold(None::<f32>, |acc, v| Some(acc.map_or(v, |cur| cur.min(v))));
+        let cfg = self.low_voltage_cfg;
 
-        if let Some(v) = min_vbus {
-            if v < LOW_VOLTAGE_THRESHOLD_V {
-                self.low_voltage_ticks += 1;
-                if self.low_voltage_ticks >= LOW_VOLTAGE_DEBOUNCE_TICKS {
+        // Tier 2: Critical low voltage -> graceful SitDown + motor disable + stand lockout.
+        if v < cfg.critical_v {
+            self.low_voltage_clear_ticks = 0;
+            self.low_voltage_warn_ticks = self.low_voltage_warn_ticks.saturating_add(1);
+            self.low_voltage_ticks = self.low_voltage_ticks.saturating_add(1);
+            if self.low_voltage_ticks >= cfg.critical_debounce_ticks {
+                self.battery_alert = BatteryAlertLevel::Critical;
+                self.low_voltage_stand_lockout = true;
+                self.low_voltage_ticks = 0;
+                if self.safety.motor_output_enabled() {
                     tracing::error!(
                         vbus_min_v = v,
-                        threshold_v = LOW_VOLTAGE_THRESHOLD_V,
+                        threshold_v = cfg.critical_v,
                         fsm = ?self.fsm,
-                        "LOW VOLTAGE: initiating graceful SitDown -> motor disable"
+                        "CRITICAL LOW VOLTAGE: initiating graceful SitDown -> motor disable"
                     );
-                    self.low_voltage_ticks = 0;
                     if self.fsm == FsmState::Grounded {
                         let _ = self.disable_motors(false);
                     } else {
@@ -1103,10 +1221,67 @@ impl BrainEngine {
                         self.low_voltage_shutdown_ticks = Some(0);
                     }
                 }
-                return;
             }
+            return;
         }
         self.low_voltage_ticks = 0;
+
+        // Tier 1: Early low-battery warning (sound / HUD alert without interrupting control).
+        if v < cfg.warn_v {
+            self.low_voltage_clear_ticks = 0;
+            self.low_voltage_warn_ticks = self.low_voltage_warn_ticks.saturating_add(1);
+            if self.low_voltage_warn_ticks >= cfg.warn_debounce_ticks
+                && self.battery_alert == BatteryAlertLevel::Normal
+            {
+                tracing::warn!(
+                    vbus_min_v = v,
+                    threshold_v = cfg.warn_v,
+                    "LOW BATTERY WARNING: bus voltage below alert threshold"
+                );
+                self.battery_alert = BatteryAlertLevel::Low;
+            }
+            // Release stand lockout once recharged above `lockout_release_v` even if still below warn_v.
+            if self.low_voltage_stand_lockout && v >= cfg.lockout_release_v {
+                self.low_voltage_clear_ticks = self.low_voltage_clear_ticks.saturating_add(1);
+                if self.low_voltage_clear_ticks >= cfg.clear_debounce_ticks {
+                    self.low_voltage_stand_lockout = false;
+                    self.battery_alert = BatteryAlertLevel::Low;
+                    self.low_voltage_clear_ticks = 0;
+                }
+            }
+            return;
+        }
+        self.low_voltage_warn_ticks = 0;
+
+        // Hysteresis recovery back to Normal once battery is charged/recovered.
+        if v >= cfg.lockout_release_v && self.low_voltage_stand_lockout {
+            self.low_voltage_clear_ticks = self.low_voltage_clear_ticks.saturating_add(1);
+            if self.low_voltage_clear_ticks >= cfg.clear_debounce_ticks {
+                tracing::info!(
+                    vbus_min_v = v,
+                    release_v = cfg.lockout_release_v,
+                    "Low battery stand lockout cleared after voltage recovery"
+                );
+                self.low_voltage_stand_lockout = false;
+                if v >= cfg.warn_clear_v {
+                    self.battery_alert = BatteryAlertLevel::Normal;
+                } else {
+                    self.battery_alert = BatteryAlertLevel::Low;
+                }
+                self.low_voltage_clear_ticks = 0;
+            }
+            return;
+        }
+
+        if self.battery_alert != BatteryAlertLevel::Normal && v >= cfg.warn_clear_v {
+            self.low_voltage_clear_ticks = self.low_voltage_clear_ticks.saturating_add(1);
+            if self.low_voltage_clear_ticks >= cfg.clear_debounce_ticks {
+                self.battery_alert = BatteryAlertLevel::Normal;
+                self.low_voltage_clear_ticks = 0;
+            }
+        } else {
+            self.low_voltage_clear_ticks = 0;
+        }
     }
 
     fn is_proprio_stationary(proprio: &ProprioFrame) -> bool {
@@ -2705,7 +2880,7 @@ mod gesture_tests {
     use doso_policy::LoadedPolicyPackage;
     use doso_safety::SafetyConfig;
 
-    use super::BrainEngine;
+    use super::{BatteryAlertLevel, BrainEngine, LowVoltageConfig};
     use crate::gestures::{GestureClip, GestureKeyframe, GesturePose};
 
     const STANDING: [f64; NUM_JOINTS] = [
@@ -3010,5 +3185,90 @@ mod gesture_tests {
             assert!(engine.safety.latched_fault().is_none());
             assert_eq!(engine.fsm, FsmState::Transitioning);
         }
+    }
+
+    #[test]
+    fn two_tier_low_voltage_warns_at_44_5v_and_gracefully_sits_and_locks_at_43_0v() {
+        let mut engine = standing_engine("flat_w5");
+        engine.set_low_voltage_config(LowVoltageConfig {
+            warn_v: 44.5,
+            warn_clear_v: 45.2,
+            critical_v: 43.0,
+            lockout_release_v: 44.2,
+            warn_debounce_ticks: 4,
+            clear_debounce_ticks: 3,
+            critical_debounce_ticks: 3,
+            sit_timeout_ticks: 400,
+        });
+
+        let make_frame = |vbus: f32, now_us: u64| {
+            let mut p = doso_core::ProprioFrame::default();
+            p.imu.online = true;
+            p.imu.timestamp_us = now_us;
+            p.imu.projected_gravity = [0.0, 0.0, -1.0];
+            for j in &mut p.joints {
+                j.online = true;
+                j.last_seen_us = now_us;
+                j.vbus_v = vbus;
+            }
+            p
+        };
+
+        let mut now_us = 20_000u64;
+        // 1) Tier 1 warning (< 44.5V): triggers BatteryAlertLevel::Low without interrupting Standing.
+        for _ in 0..4 {
+            now_us += 20_000;
+            let p = make_frame(44.2, now_us);
+            engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, true);
+        }
+        assert_eq!(engine.battery_alert(), BatteryAlertLevel::Low);
+        assert!(!engine.low_voltage_lockout());
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert!(engine.safety.motor_output_enabled());
+
+        // Hysteresis: 44.8V (< 45.2V) keeps Low alert latched.
+        for _ in 0..5 {
+            now_us += 20_000;
+            let p = make_frame(44.8, now_us);
+            engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, true);
+        }
+        assert_eq!(engine.battery_alert(), BatteryAlertLevel::Low);
+
+        // 2) Tier 2 critical (< 43.0V): initiates graceful SitDown -> Grounded -> disables motors + stand lockout.
+        for _ in 0..3 {
+            now_us += 20_000;
+            let p = make_frame(42.8, now_us);
+            engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, true);
+        }
+        assert_eq!(engine.battery_alert(), BatteryAlertLevel::Critical);
+        assert!(engine.low_voltage_lockout());
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+
+        // Step until SitDown finishes cleanly to Grounded and disables motors.
+        for _ in 0..250 {
+            now_us += 20_000;
+            let p = make_frame(42.8, now_us);
+            engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, true);
+            if engine.fsm == FsmState::Grounded && !engine.safety.motor_output_enabled() {
+                break;
+            }
+        }
+        assert_eq!(engine.fsm, FsmState::Grounded);
+        assert!(!engine.safety.motor_output_enabled());
+
+        // Attempting StandUp while locked out fails with low_battery_lockout.
+        engine.enable_motors().unwrap();
+        let err = engine.stand_up().unwrap_err().to_string();
+        assert!(err.contains("low_battery_lockout"), "unexpected err: {err}");
+        engine.disable_motors(false).unwrap();
+
+        // Charging back above 45.5V clears lockout and restores Normal alert.
+        for _ in 0..4 {
+            now_us += 20_000;
+            let p = make_frame(45.5, now_us);
+            engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, true);
+        }
+        assert!(!engine.low_voltage_lockout());
+        assert_eq!(engine.battery_alert(), BatteryAlertLevel::Normal);
     }
 }

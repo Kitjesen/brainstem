@@ -119,6 +119,8 @@ struct HealthCorePayload {
 struct HealthResponse {
     #[serde(flatten)]
     core: HealthCorePayload,
+    battery_alert: &'static str,
+    low_voltage_lockout: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     zenoh_listen: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -398,7 +400,7 @@ fn cms_state_label(state: FsmState) -> &'static str {
 }
 
 async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse {
-    let core = {
+    let (core, battery_alert, low_voltage_lockout) = {
         let now = state.shared.now_us();
         let guard = state
             .shared
@@ -423,22 +425,28 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
             .map(|j| j.vbus_v)
             .reduce(f32::min)
             .unwrap_or(0.0);
-        HealthCorePayload {
-            ok: brainstem_ready,
-            boot_id: state.cfg.boot_id.clone(),
-            version: state.cfg.version.clone(),
-            release_id: state.cfg.release_id.clone(),
-            brainstem_ready,
-            strategy_ready,
-            can_read_only,
-            active_profile,
-            uptime_s,
-            motor_output_enabled: st.motor_output_enabled,
-            cms_state: cms_state_label(st.fsm_state).to_string(),
-            online_mask,
-            imu_fresh,
-            vbus_min_v,
-        }
+        let battery_alert = guard.battery_alert().as_str();
+        let low_voltage_lockout = guard.low_voltage_lockout();
+        (
+            HealthCorePayload {
+                ok: brainstem_ready,
+                boot_id: state.cfg.boot_id.clone(),
+                version: state.cfg.version.clone(),
+                release_id: state.cfg.release_id.clone(),
+                brainstem_ready,
+                strategy_ready,
+                can_read_only,
+                active_profile,
+                uptime_s,
+                motor_output_enabled: st.motor_output_enabled,
+                cms_state: cms_state_label(st.fsm_state).to_string(),
+                online_mask,
+                imu_fresh,
+                vbus_min_v,
+            },
+            battery_alert,
+            low_voltage_lockout,
+        )
     };
     let ok = core.ok;
 
@@ -456,6 +464,8 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
 
     let resp = HealthResponse {
         core,
+        battery_alert,
+        low_voltage_lockout,
         zenoh_listen: state.cfg.zenoh_listen.clone(),
         zenoh_prefix: state.cfg.zenoh_prefix.clone(),
         algorithm,
