@@ -635,8 +635,8 @@ fn verified_disable_vbus_polling_fault_decode_and_set_zero_gates() {
     assert!(!core.disable_pending());
     assert!(core.motor_disable_confirmed());
 
-    // Verify initial boot sweep polls get_vbus across all 16 motors, then stays silent for 10s,
-    // then starts a fresh 16-motor sweep at >= VBUS_POLL_INTERVAL_US (Dart parity).
+    // Verify initial boot sweep polls get_vbus across all 16 motors, stays silent until
+    // VBUS_POLL_INTERVAL_US (2s), then starts a fresh 16-motor sweep.
     let mut vbus_polled = Vec::new();
     for step in 0..16u64 {
         core.sample_proprio_step(45_000 + step * 5_000, |f| vbus_polled.push(f));
@@ -645,12 +645,12 @@ fn verified_disable_vbus_polling_fault_decode_and_set_zero_gates() {
     let sweep_end_us = 45_000 + 15 * 5_000;
 
     let mut vbus_silent = Vec::new();
-    for step in 1..=20u64 {
-        core.sample_proprio_step(sweep_end_us + step * 400_000, |f| vbus_silent.push(f));
+    for step in 1..=9u64 {
+        core.sample_proprio_step(sweep_end_us + step * 200_000, |f| vbus_silent.push(f));
     }
     assert!(
         vbus_silent.is_empty(),
-        "Vbus must not spam CAN before 10s interval elapses, got {} frames",
+        "Vbus must not spam CAN before 2s interval elapses, got {} frames",
         vbus_silent.len()
     );
 

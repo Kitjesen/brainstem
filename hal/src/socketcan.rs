@@ -17,8 +17,11 @@ use crate::traits::CanBusFrame;
 
 pub const WHEEL_CAN_TIMEOUT_US: u32 = 500_000;
 pub const JOINT_STALE_TIMEOUT_US: u64 = 200_000;
-/// Periodic Vbus sweep cadence matching Dart `thunder.dart` (10s low-voltage poll).
-pub const VBUS_POLL_INTERVAL_US: u64 = 10_000_000;
+/// Periodic Vbus sweep cadence: 2s normal, accelerating to 1s below `VBUS_LOW_POLL_THRESHOLD_V`
+/// so critical battery sag is caught well before BMS undervoltage cutoff.
+pub const VBUS_POLL_INTERVAL_US: u64 = 2_000_000;
+pub const VBUS_LOW_POLL_INTERVAL_US: u64 = 1_000_000;
+pub const VBUS_LOW_POLL_THRESHOLD_V: f32 = 46.0;
 pub const MOTORS_PER_LEG: usize = 4;
 pub const RX_MMSG_BATCH: usize = 16;
 /// Worst-case per-tick maintenance TX count: up to 16 disable retries + 1 round-robin `get_vbus`.
@@ -437,7 +440,7 @@ impl SocketCanCore {
                     }
                 }
             } else {
-                // Periodic 16-motor get_vbus sweep once at boot and then every 10s (matching Dart `thunder.dart`).
+                // Periodic 16-motor get_vbus sweep once at boot, then every 2s (1s below 46V).
                 if self.vbus_sweep_remaining == 0 && now_us >= self.vbus_next_sweep_us {
                     self.vbus_cursor = 0;
                     self.vbus_sweep_remaining = NUM_JOINTS;
@@ -447,7 +450,18 @@ impl SocketCanCore {
                     self.vbus_cursor = (idx + 1) % NUM_JOINTS;
                     self.vbus_sweep_remaining -= 1;
                     if self.vbus_sweep_remaining == 0 {
-                        self.vbus_next_sweep_us = now_us.saturating_add(VBUS_POLL_INTERVAL_US);
+                        let any_low_vbus = self.joints.iter().any(|j| {
+                            j.online
+                                && j.vbus_v.is_finite()
+                                && j.vbus_v > 1.0
+                                && j.vbus_v < VBUS_LOW_POLL_THRESHOLD_V
+                        });
+                        let interval_us = if any_low_vbus {
+                            VBUS_LOW_POLL_INTERVAL_US
+                        } else {
+                            VBUS_POLL_INTERVAL_US
+                        };
+                        self.vbus_next_sweep_us = now_us.saturating_add(interval_us);
                     }
                     let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
                     if let Ok(frame) = RsEvent::get_vbus(can_id).encode() {

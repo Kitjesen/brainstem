@@ -4,8 +4,8 @@ pub mod handover;
 pub mod recovery;
 
 pub use engine::{
-    BodyHeightState, BrainEngine, BrainStatusSnapshot, ExternalSessionState, HistoryFrameSnapshot,
-    SpeedMode,
+    BatteryAlertLevel, BodyHeightState, BrainEngine, BrainStatusSnapshot, ExternalSessionState,
+    HistoryFrameSnapshot, LowVoltageConfig, RemoteStickSnapshot, SpeedMode,
 };
 pub use gestures::{
     GestureCatalog, GestureClip, GestureKeyframe, GesturePose, DEFAULT_GESTURES_DIR,

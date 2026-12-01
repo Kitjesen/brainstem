@@ -12,7 +12,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
 use base64::Engine as _;
-use doso_core::FsmState;
+use doso_core::{ControlOwner, FsmState};
 use doso_policy::{LoadedPolicyPackage, PolicyManifest, ShadowEvaluator};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::Ed25519KeyPair;
@@ -89,6 +89,17 @@ pub struct RollbackRequest {
     pub slot: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RemoteDelegationRequest {
+    pub enabled: bool,
+    #[serde(default = "default_delegation_ttl_ms")]
+    pub ttl_ms: u64,
+}
+
+fn default_delegation_ttl_ms() -> u64 {
+    1500
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PersistedSlotBindings {
     #[serde(default)]
@@ -119,6 +130,8 @@ struct HealthCorePayload {
 struct HealthResponse {
     #[serde(flatten)]
     core: HealthCorePayload,
+    battery_alert: &'static str,
+    low_voltage_lockout: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     zenoh_listen: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -213,6 +226,8 @@ pub fn build_hot_deploy_router_with_config(
 
     Router::new()
         .route("/health", get(handle_health))
+        .route("/v1/remote/state", get(handle_remote_state))
+        .route("/v1/remote/delegation", post(handle_remote_delegation))
         .route("/v1/policies", get(handle_list_policies))
         .route("/v1/policies/push", post(handle_push_policy))
         .route("/v1/policies/rollback", post(handle_rollback_policy))
@@ -397,8 +412,93 @@ fn cms_state_label(state: FsmState) -> &'static str {
     }
 }
 
+fn control_owner_label(owner: ControlOwner) -> &'static str {
+    match owner {
+        ControlOwner::None => "none",
+        ControlOwner::Grpc => "grpc",
+        ControlOwner::Yunzhuo => "yunzhuo",
+    }
+}
+
+fn remote_state_json(
+    snap: doso_brain::RemoteStickSnapshot,
+    st: &doso_brain::BrainStatusSnapshot,
+) -> String {
+    serde_json::json!({
+        "ok": true,
+        "delegated": snap.delegated,
+        "remaining_ms": snap.remaining_ms,
+        "control_owner": control_owner_label(st.source_owner),
+        "cms_state": cms_state_label(st.fsm_state),
+        "motor_output_enabled": st.motor_output_enabled,
+        "remote": {
+            "active": snap.active,
+            "stick_active": snap.stick_active,
+            "h_enabled": snap.h_enabled,
+            "damp_btn": snap.damp_btn,
+            "lx": snap.lx,
+            "ly": snap.ly,
+            "rx": snap.rx,
+            "ry": snap.ry,
+            "vx_mps": snap.vx_mps,
+            "vy_mps": snap.vy_mps,
+            "yaw_rps": snap.yaw_rps,
+            "sample_us": snap.sample_us,
+        }
+    })
+    .to_string()
+}
+
+async fn handle_remote_state(State(state): State<HotDeployState>) -> impl IntoResponse {
+    let body = {
+        let now = state.shared.now_us();
+        let guard = state
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let snap = guard.remote_stick_snapshot(now);
+        let st = guard.status_snapshot(now);
+        remote_state_json(snap, &st)
+    };
+    json_resp(StatusCode::OK, body)
+}
+
+async fn handle_remote_delegation(
+    State(state): State<HotDeployState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
+        return unauth.into_response();
+    }
+    let req: RemoteDelegationRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "ok": false, "error": format!("invalid request: {e}") })
+                    .to_string(),
+            )
+            .into_response();
+        }
+    };
+    let payload = {
+        let now = state.shared.now_us();
+        let mut guard = state
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let snap = guard.set_remote_stick_delegation(req.enabled, req.ttl_ms, now);
+        let st = guard.status_snapshot(now);
+        remote_state_json(snap, &st)
+    };
+    json_resp(StatusCode::OK, payload).into_response()
+}
+
 async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse {
-    let core = {
+    let (core, battery_alert, low_voltage_lockout) = {
         let now = state.shared.now_us();
         let guard = state
             .shared
@@ -423,22 +523,28 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
             .map(|j| j.vbus_v)
             .reduce(f32::min)
             .unwrap_or(0.0);
-        HealthCorePayload {
-            ok: brainstem_ready,
-            boot_id: state.cfg.boot_id.clone(),
-            version: state.cfg.version.clone(),
-            release_id: state.cfg.release_id.clone(),
-            brainstem_ready,
-            strategy_ready,
-            can_read_only,
-            active_profile,
-            uptime_s,
-            motor_output_enabled: st.motor_output_enabled,
-            cms_state: cms_state_label(st.fsm_state).to_string(),
-            online_mask,
-            imu_fresh,
-            vbus_min_v,
-        }
+        let battery_alert = guard.battery_alert().as_str();
+        let low_voltage_lockout = guard.low_voltage_lockout();
+        (
+            HealthCorePayload {
+                ok: brainstem_ready,
+                boot_id: state.cfg.boot_id.clone(),
+                version: state.cfg.version.clone(),
+                release_id: state.cfg.release_id.clone(),
+                brainstem_ready,
+                strategy_ready,
+                can_read_only,
+                active_profile,
+                uptime_s,
+                motor_output_enabled: st.motor_output_enabled,
+                cms_state: cms_state_label(st.fsm_state).to_string(),
+                online_mask,
+                imu_fresh,
+                vbus_min_v,
+            },
+            battery_alert,
+            low_voltage_lockout,
+        )
     };
     let ok = core.ok;
 
@@ -456,6 +562,8 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
 
     let resp = HealthResponse {
         core,
+        battery_alert,
+        low_voltage_lockout,
         zenoh_listen: state.cfg.zenoh_listen.clone(),
         zenoh_prefix: state.cfg.zenoh_prefix.clone(),
         algorithm,
