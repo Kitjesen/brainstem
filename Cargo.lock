@@ -309,8 +309,8 @@ dependencies = [
 
 [[package]]
 name = "brainstem-dds-bridge"
-version = "0.3.1"
-source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=a52bdfb9a23e6c5daecc7ea036d882fe4b4ccca0#a52bdfb9a23e6c5daecc7ea036d882fe4b4ccca0"
+version = "0.3.2"
+source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=932d83008c86763224424ececf0080c44192ec46#932d83008c86763224424ececf0080c44192ec46"
 dependencies = [
  "anyhow",
  "cc",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "doso-brain"
-version = "0.0.9"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "doso-core",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "doso-brainstem"
-version = "0.0.9"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "axum",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "doso-cli"
-version = "0.0.9"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -780,14 +780,14 @@ dependencies = [
 
 [[package]]
 name = "doso-core"
-version = "0.0.9"
+version = "0.0.11"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "doso-hal"
-version = "0.0.9"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "doso-core",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "doso-policy"
-version = "0.0.9"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "doso-core",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "doso-safety"
-version = "0.0.9"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "doso-core",
@@ -819,8 +819,8 @@ dependencies = [
 
 [[package]]
 name = "doso-sdk"
-version = "0.3.1"
-source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=a52bdfb9a23e6c5daecc7ea036d882fe4b4ccca0#a52bdfb9a23e6c5daecc7ea036d882fe4b4ccca0"
+version = "0.3.2"
+source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=932d83008c86763224424ececf0080c44192ec46#932d83008c86763224424ececf0080c44192ec46"
 dependencies = [
  "doso-zenoh",
  "getrandom 0.3.4",
@@ -836,16 +836,16 @@ dependencies = [
 
 [[package]]
 name = "doso-shm-ipc"
-version = "0.3.1"
-source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=a52bdfb9a23e6c5daecc7ea036d882fe4b4ccca0#a52bdfb9a23e6c5daecc7ea036d882fe4b4ccca0"
+version = "0.3.2"
+source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=932d83008c86763224424ececf0080c44192ec46#932d83008c86763224424ececf0080c44192ec46"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "doso-zenoh"
-version = "0.3.1"
-source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=a52bdfb9a23e6c5daecc7ea036d882fe4b4ccca0#a52bdfb9a23e6c5daecc7ea036d882fe4b4ccca0"
+version = "0.3.2"
+source = "git+https://github.com/Kitjesen/DOSO-SDK.git?rev=932d83008c86763224424ececf0080c44192ec46#932d83008c86763224424ececf0080c44192ec46"
 dependencies = [
  "anyhow",
  "bytes",

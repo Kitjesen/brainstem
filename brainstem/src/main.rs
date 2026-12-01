@@ -134,9 +134,18 @@ struct Args {
     #[arg(long, env = "DOSO_HEALTH_SIGNING_KEY")]
     health_signing_key: Option<PathBuf>,
 
-    /// Optional onboard AskMe HTTP endpoint (e.g. `http://127.0.0.1:8765`).
+    /// Optional legacy onboard AskMe HTTP endpoint (e.g. `http://127.0.0.1:8765`).
+    /// Leave unset when AskMe connects natively to this Zenoh router (`{prefix}/rpc/voice/**`).
     #[arg(long, env = "ASKME_ENDPOINT")]
     askme_endpoint: Option<String>,
+
+    /// Optional API token for legacy AskMe HTTP fallback (`ASKME_ENDPOINT`).
+    #[arg(long, env = "ASKME_API_TOKEN")]
+    askme_token: Option<String>,
+
+    /// Operator ID passed to legacy AskMe HTTP fallback (`ASKME_ENDPOINT`).
+    #[arg(long, env = "ASKME_OPERATOR_ID", default_value = "supervisor-1")]
+    askme_operator_id: String,
 
     #[arg(long, env = "DOSO_DEVICE_ID", default_value = "THUNDER-RUST-001")]
     device_id: String,
@@ -740,10 +749,10 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
     // 2. Build shared unified customer-facing `doso.v1` BaseGatewayService in the SAME process!
     let askme_cfg = args.askme_endpoint.as_ref().map(|ep| AskMeVoiceConfig {
         endpoint: ep.clone(),
-        operator_id: "supervisor-1".into(),
-        api_token: None,
-        robot_id: "xiaosuan-1".into(),
-        timeout: Duration::from_secs(10),
+        operator_id: args.askme_operator_id.clone(),
+        api_token: args.askme_token.clone(),
+        robot_id: args.device_id.clone(),
+        timeout: Duration::from_secs(35),
     });
     let gw_cfg = BaseGatewayConfig {
         brainstem_endpoint: "in-process://brainstem".into(),
