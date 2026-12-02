@@ -16,6 +16,7 @@ pub struct PolicyEvalContext {
     pub projected_gravity: [f64; 3],
     pub velocity_cmd: WalkCommand,
     pub body_height_cmd: f64,
+    pub handstand_cmd: f64,
     pub joint_pos: JointVec16,
     pub joint_vel: JointVec16,
     pub joint_tau: JointVec16,
@@ -31,6 +32,7 @@ impl Default for PolicyEvalContext {
             projected_gravity: [0.0, 0.0, -1.0],
             velocity_cmd: WalkCommand::default(),
             body_height_cmd: 0.0,
+            handstand_cmd: 0.0,
             joint_pos: JointVec16::zero(),
             joint_vel: JointVec16::zero(),
             joint_tau: JointVec16::zero(),
@@ -54,11 +56,18 @@ impl PolicyEvalContext {
             projected_gravity: proprio.imu.projected_gravity,
             velocity_cmd,
             body_height_cmd,
+            handstand_cmd: 0.0,
             joint_pos: proprio.positions(),
             joint_vel: proprio.velocities(),
             joint_tau: JointVec16(std::array::from_fn(|i| proprio.joints[i].tau)),
             force_wheel_stop,
         }
+    }
+
+    #[inline]
+    pub fn with_handstand_cmd(mut self, handstand_cmd: f64) -> Self {
+        self.handstand_cmd = handstand_cmd;
+        self
     }
 }
 
@@ -161,21 +170,31 @@ impl InputChannelState {
                     }
                     offset += 3;
                 }
-                ObsTerm::VelocityCmd { scale, pre_clip } => {
+                ObsTerm::VelocityCmd {
+                    scale,
+                    scale_per_axis,
+                    pre_clip,
+                } => {
                     let clip = pre_clip.or(default_clip);
+                    let scales = scale_per_axis.unwrap_or([scale, scale, scale]);
                     let raw = [
                         ctx.velocity_cmd.vx,
                         ctx.velocity_cmd.vy,
                         ctx.velocity_cmd.yaw,
                     ];
                     for (i, &rv) in raw.iter().enumerate() {
-                        let v = apply_clip(rv, clip) * scale;
+                        let v = apply_clip(rv, clip) * scales[i];
                         self.single_scratch[offset + i] = sanitize_f64(v);
                     }
                     offset += 3;
                 }
                 ObsTerm::BodyHeightCmd => {
                     let v = apply_clip(ctx.body_height_cmd, default_clip);
+                    self.single_scratch[offset] = sanitize_f64(v);
+                    offset += 1;
+                }
+                ObsTerm::HandstandCmd => {
+                    let v = apply_clip(ctx.handstand_cmd, default_clip);
                     self.single_scratch[offset] = sanitize_f64(v);
                     offset += 1;
                 }
