@@ -19,7 +19,7 @@ pub fn decode_yunzhuo_channels(channels: &[u16; 16], flags: u8, now_us: u64) -> 
         l1: channels[10] == SBUS_HIGH,
         l2: channels[6] == SBUS_HIGH,
         r1: channels[14] == SBUS_HIGH,
-        r2: channels[15] == SBUS_HIGH,
+        r2: channels[15] >= 1362,
         damp_btn: channels[12] == SBUS_HIGH,
         h_enabled: Some(channels[5] == SBUS_HIGH),
         timestamp_us: now_us,

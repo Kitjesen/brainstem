@@ -96,6 +96,11 @@ pub struct RemoteDelegationRequest {
     pub ttl_ms: u64,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct HandstandRequest {
+    pub enabled: bool,
+}
+
 fn default_delegation_ttl_ms() -> u64 {
     1500
 }
@@ -228,6 +233,7 @@ pub fn build_hot_deploy_router_with_config(
         .route("/health", get(handle_health))
         .route("/v1/remote/state", get(handle_remote_state))
         .route("/v1/remote/delegation", post(handle_remote_delegation))
+        .route("/v1/handstand", post(handle_handstand))
         .route("/v1/policies", get(handle_list_policies))
         .route("/v1/policies/push", post(handle_push_policy))
         .route("/v1/policies/rollback", post(handle_rollback_policy))
@@ -431,6 +437,7 @@ fn remote_state_json(
         "control_owner": control_owner_label(st.source_owner),
         "cms_state": cms_state_label(st.fsm_state),
         "motor_output_enabled": st.motor_output_enabled,
+        "handstand_cmd": snap.handstand_cmd,
         "remote": {
             "active": snap.active,
             "stick_active": snap.stick_active,
@@ -495,6 +502,53 @@ async fn handle_remote_delegation(
         remote_state_json(snap, &st)
     };
     json_resp(StatusCode::OK, payload).into_response()
+}
+
+async fn handle_handstand(
+    State(state): State<HotDeployState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
+        return unauth.into_response();
+    }
+    let req: HandstandRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "ok": false, "error": format!("invalid request: {e}") })
+                    .to_string(),
+            )
+            .into_response();
+        }
+    };
+    let res = {
+        let now = state.shared.now_us();
+        let mut guard = state
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.set_handstand_cmd(req.enabled).map(|()| {
+            let st = guard.status_snapshot(now);
+            serde_json::json!({
+                "ok": true,
+                "handstand_cmd": guard.handstand_enabled(),
+                "cms_state": cms_state_label(st.fsm_state),
+                "motor_output_enabled": st.motor_output_enabled,
+            })
+            .to_string()
+        })
+    };
+    match res {
+        Ok(payload) => json_resp(StatusCode::OK, payload).into_response(),
+        Err(e) => json_resp(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        )
+        .into_response(),
+    }
 }
 
 async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse {

@@ -190,6 +190,7 @@ pub struct RemoteStickSnapshot {
     pub vx_mps: f64,
     pub vy_mps: f64,
     pub yaw_rps: f64,
+    pub handstand_cmd: bool,
     pub sample_us: u64,
 }
 
@@ -1590,7 +1591,7 @@ impl BrainEngine {
     }
 
     pub fn remote_stick_delegated(&self, now_us: u64) -> bool {
-        self.remote_stick_delegated_until_us > now_us
+        self.active_handstand_spec().is_none() && self.remote_stick_delegated_until_us > now_us
     }
 
     pub fn set_remote_stick_delegation(
@@ -1617,11 +1618,13 @@ impl BrainEngine {
     ) {
         self.remote_stick_delegated_until_us = deadline_us;
         if deadline_us > now_us {
-            self.remote_stick_delegated_was_active = true;
-            if release_yunzhuo && self.arbiter.owner() == ControlOwner::Yunzhuo {
-                self.arbiter.release_yunzhuo();
-                if self.fsm == FsmState::Walking {
-                    self.walk_cmd = WalkCommand::default();
+            if self.active_handstand_spec().is_none() {
+                self.remote_stick_delegated_was_active = true;
+                if release_yunzhuo && self.arbiter.owner() == ControlOwner::Yunzhuo {
+                    self.arbiter.release_yunzhuo();
+                    if self.fsm == FsmState::Walking {
+                        self.walk_cmd = WalkCommand::default();
+                    }
                 }
             }
         } else {
@@ -1632,7 +1635,12 @@ impl BrainEngine {
     pub fn remote_stick_snapshot(&self, now_us: u64) -> RemoteStickSnapshot {
         let mut snap = self.latest_remote_snapshot;
         snap.delegated = self.remote_stick_delegated(now_us);
-        snap.remaining_ms = self.remote_stick_delegated_until_us.saturating_sub(now_us) / 1_000;
+        snap.remaining_ms = if snap.delegated {
+            self.remote_stick_delegated_until_us.saturating_sub(now_us) / 1_000
+        } else {
+            0
+        };
+        snap.handstand_cmd = self.handstand_cmd;
         snap
     }
 
@@ -1702,6 +1710,7 @@ impl BrainEngine {
             vx_mps: pad_vx,
             vy_mps: pad_vy,
             yaw_rps: pad_yaw,
+            handstand_cmd: self.handstand_cmd,
             sample_us: now_us,
         };
 
@@ -1828,8 +1837,13 @@ impl BrainEngine {
                     tracing::warn!(error = %err, "YunZhuo L2 sit_down refused");
                 }
             } else {
-                if r2_handstand_toggle && !sticks_delegated {
-                    if self.fsm == FsmState::Standing && self.safety.motor_output_enabled() {
+                if rising_r2 {
+                    if hs_spec.is_none() {
+                        tracing::info!(
+                            profile = self.policies.active_name(),
+                            "YunZhuo R2 ignored (active policy has no handstand capability)"
+                        );
+                    } else if self.fsm == FsmState::Standing && self.safety.motor_output_enabled() {
                         if let Some(pkg) = self.policies.active_mut() {
                             pkg.reset();
                         }
@@ -1838,12 +1852,24 @@ impl BrainEngine {
                         self.force_wheel_stop = false;
                         self.handstand_cmd = true;
                         self.fsm = FsmState::Walking;
-                        tracing::info!("YunZhuo R2 -> entered Walking with handstand=ON");
+                        self.arbiter.preempt_yunzhuo(now_us);
+                        tracing::info!(
+                            delegated = sticks_delegated,
+                            "YunZhuo R2 -> entered Walking with handstand=ON"
+                        );
                     } else if self.fsm == FsmState::Walking {
                         self.handstand_cmd = !self.handstand_cmd;
+                        self.arbiter.preempt_yunzhuo(now_us);
                         tracing::info!(
                             handstand = self.handstand_cmd,
+                            delegated = sticks_delegated,
                             "YunZhuo R2 -> handstand toggled"
+                        );
+                    } else {
+                        tracing::info!(
+                            fsm = ?self.fsm,
+                            motor_output_enabled = self.safety.motor_output_enabled(),
+                            "YunZhuo R2 ignored (stand up first before toggling handstand)"
                         );
                     }
                 }
@@ -2894,7 +2920,7 @@ impl BrainEngine {
         (pose, kp, kd)
     }
 
-    fn active_handstand_spec(&self) -> Option<doso_policy::HandstandSpec> {
+    pub fn active_handstand_spec(&self) -> Option<doso_policy::HandstandSpec> {
         self.policies
             .active()
             .and_then(|p| p.graph.manifest().capabilities.handstand)
@@ -2919,7 +2945,31 @@ impl BrainEngine {
         if enabled && self.active_handstand_spec().is_none() {
             bail!("Active profile does not support handstand capability");
         }
+        if enabled {
+            if !self.safety.motor_output_enabled() {
+                bail!("Handstand requires motors to be enabled");
+            }
+            if self.fsm == FsmState::Standing {
+                if let Some(pkg) = self.policies.active_mut() {
+                    pkg.reset();
+                }
+                self.walk_entry_pose = self.last_commanded_pose.discard_wheels();
+                self.walk_entry_frame = 0;
+                self.force_wheel_stop = false;
+                self.handstand_cmd = true;
+                self.fsm = FsmState::Walking;
+                tracing::info!("HTTP/API -> entered Walking with handstand=ON");
+                return Ok(());
+            }
+            if self.fsm != FsmState::Walking {
+                bail!(
+                    "Handstand requires Standing or Walking state (currently {:?})",
+                    self.fsm
+                );
+            }
+        }
         self.handstand_cmd = enabled;
+        tracing::info!(handstand = enabled, "HTTP/API -> handstand updated");
         Ok(())
     }
 
@@ -3468,6 +3518,11 @@ capabilities:
         drive_to_completion(&mut engine, 20_000, 200);
         assert_eq!(engine.fsm, FsmState::Standing);
         assert!(!engine.handstand_enabled());
+
+        // 0. Even when external nav/lingtu continuously renews remote stick delegation,
+        // a handstand policy must NOT block YunZhuo R2 or clamp sticks through external delegation.
+        let deleg = engine.set_remote_stick_delegation(true, 1_500, 4_990_000);
+        assert!(!deleg.delegated);
 
         // 1. Pressing R2 in Standing enters Walking with handstand=ON
         let mut p = engine.hal.sample_proprio(5_000_000);
