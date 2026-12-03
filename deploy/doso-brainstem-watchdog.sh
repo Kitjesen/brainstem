@@ -8,6 +8,10 @@ set -euo pipefail
 # Physical Motion Safety Contract:
 #   NEVER interrupts or rolls back a running Brainstem while motors are energized
 #   (`motor_output_enabled == true`) or the robot is not grounded/damped.
+#
+# OTA Mutex Contract:
+#   Yields cleanly while `doso-ota` holds `$DOSO_OTA_LOCK_FILE` (default
+#   `/var/lib/doso-ota/ota-in-progress`) with age < `$DOSO_OTA_LOCK_STALE_SEC` (default 900s).
 
 BRAINSTEM_ROOT="${DOSO_BRAINSTEM_ROOT:-/opt/doso/components/brainstem}"
 CURRENT_LINK="${DOSO_BRAINSTEM_CURRENT_LINK:-$BRAINSTEM_ROOT/current}"
@@ -17,6 +21,8 @@ RELEASES_DIR="${DOSO_BRAINSTEM_RELEASES_DIR:-$BRAINSTEM_ROOT/releases}"
 HEALTH_URL="${DOSO_BRAINSTEM_HEALTH_URL:-http://127.0.0.1:5054/health}"
 UNIT_NAME="${DOSO_BRAINSTEM_UNIT:-doso-brainstem.service}"
 STATE_FILE="${DOSO_BRAINSTEM_WATCHDOG_STATE:-/run/doso-brainstem-watchdog.state}"
+OTA_LOCK_FILE="${DOSO_OTA_LOCK_FILE:-/var/lib/doso-ota/ota-in-progress}"
+OTA_LOCK_STALE_SEC="${DOSO_OTA_LOCK_STALE_SEC:-900}"
 MAX_FAILS="${DOSO_BRAINSTEM_WATCHDOG_MAX_FAILS:-3}"
 WINDOW_SEC="${DOSO_BRAINSTEM_WATCHDOG_WINDOW_SEC:-180}"
 COOLDOWN_SEC="${DOSO_BRAINSTEM_WATCHDOG_COOLDOWN_SEC:-300}"
@@ -41,6 +47,89 @@ write_state_atomic() {
     printf '%s %s %s %s\n' "$target" "$first_ts" "$count" "$last_rb" > "$tmp"
     mv -f "$tmp" "$STATE_FILE"
 }
+
+check_ota_lock() {
+    if [ ! -f "$OTA_LOCK_FILE" ]; then
+        return 0
+    fi
+    local status="stale" age="-1" job_id="unknown" comp="unknown" phase="unknown"
+    local mtime_s parsed=""
+    mtime_s="$(stat -c %Y "$OTA_LOCK_FILE" 2>/dev/null || echo 0)"
+    if command -v python3 >/dev/null 2>&1; then
+        parsed="$(python3 -c '
+import json, sys, time
+
+try:
+    stale_sec = max(1, int(sys.argv[1]))
+except Exception:
+    stale_sec = 900
+try:
+    mtime_s = float(sys.argv[2])
+except Exception:
+    mtime_s = 0.0
+
+now = time.time()
+max_future_skew = 60.0
+job_id = "unknown"
+comp = "unknown"
+phase = "unknown"
+age = None
+
+try:
+    data = json.loads(sys.stdin.read())
+    if isinstance(data, dict):
+        job_id = str(data.get("jobId") or "unknown")
+        comp = str(data.get("component") or "unknown")
+        phase = str(data.get("phase") or "unknown")
+        started_ms = data.get("startedAtMs")
+        if isinstance(started_ms, (int, float)) and not isinstance(started_ms, bool) and started_ms > 0:
+            cand_age = now - (float(started_ms) / 1000.0)
+            if cand_age >= -max_future_skew:
+                age = max(0, int(cand_age))
+except Exception:
+    pass
+
+if age is None and mtime_s > 0:
+    mtime_age = now - mtime_s
+    if mtime_age >= -max_future_skew:
+        age = max(0, int(mtime_age))
+
+def clean(val):
+    out = "".join(c if (c.isalnum() or c in "-_.:") else "_" for c in val)
+    return out or "unknown"
+
+if age is None:
+    print(f"stale -1 {clean(job_id)} {clean(comp)} {clean(phase)}")
+elif age < stale_sec:
+    print(f"active {age} {clean(job_id)} {clean(comp)} {clean(phase)}")
+else:
+    print(f"stale {age} {clean(job_id)} {clean(comp)} {clean(phase)}")
+' "$OTA_LOCK_STALE_SEC" "$mtime_s" < "$OTA_LOCK_FILE" 2>/dev/null || true)"
+    fi
+    if [ -n "$parsed" ]; then
+        read -r status age job_id comp phase <<< "$parsed"
+    elif [ "$mtime_s" -gt 0 ]; then
+        local now_s diff_s
+        now_s="$(date +%s)"
+        diff_s=$((now_s - mtime_s))
+        if [ "$diff_s" -ge -60 ] && [ "$diff_s" -lt "$OTA_LOCK_STALE_SEC" ]; then
+            status="active"
+            age=$((diff_s < 0 ? 0 : diff_s))
+        else
+            status="stale"
+            age="$diff_s"
+        fi
+    fi
+
+    if [ "$status" = "active" ]; then
+        log_msg "Yielding during active OTA (lock=$OTA_LOCK_FILE jobId=$job_id component=$comp phase=$phase age=${age}s ttl=${OTA_LOCK_STALE_SEC}s)"
+        exit 0
+    fi
+    log_msg "Ignoring stale OTA lockfile $OTA_LOCK_FILE (jobId=$job_id component=$comp phase=$phase age=${age}s >= ttl=${OTA_LOCK_STALE_SEC}s)"
+}
+
+# 0. Yield cleanly whenever doso-ota is actively installing/verifying/rolling back.
+check_ota_lock
 
 cur_target="$(readlink -f "$CURRENT_LINK" 2>/dev/null || true)"
 if [ -z "$cur_target" ]; then
