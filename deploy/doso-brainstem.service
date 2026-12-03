@@ -3,6 +3,7 @@ Description=DOSO Unified Single-Process Rust Brainstem Runtime
 After=network-online.target brainstem-can.service doso-realtime-tune.service
 Wants=network-online.target brainstem-can.service doso-realtime-tune.service
 Conflicts=brainstem.service brainstem-dds-bridge.service
+OnFailure=doso-brainstem-watchdog.service
 StartLimitIntervalSec=60
 StartLimitBurst=5
 

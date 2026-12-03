@@ -13,6 +13,7 @@ on Ubuntu 20.04 (Jetson NX), Ubuntu 22.04 (RDK S100), and Ubuntu 24.04+:
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import io
 import json
@@ -28,6 +29,60 @@ FIXED_MTIME = 1700000000  # deterministic tar mtime for reproducible checksums
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def verify_aarch64_elf(data: bytes, label: str) -> None:
+    if len(data) < 20 or not data.startswith(b"\x7fELF"):
+        raise SystemExit(f"Expected Linux ELF binary for {label}")
+    ei_class = data[4]
+    ei_data = data[5]
+    if ei_class != 2 or ei_data != 1:
+        raise SystemExit(
+            f"Expected 64-bit little-endian ELF for {label}, got class={ei_class} data={ei_data}"
+        )
+    e_machine = int.from_bytes(data[18:20], "little")
+    if e_machine != 183:  # EM_AARCH64
+        raise SystemExit(
+            f"Expected AArch64 ELF (e_machine=183) for {label}, got e_machine={e_machine}"
+        )
+
+
+def normalize_policy_yaml_for_ota(raw_yaml: str) -> bytes:
+    out_lines: list[str] = []
+    replaced = False
+    for line in raw_yaml.replace("\r\n", "\n").splitlines():
+        stripped = line.lstrip()
+        if not replaced and stripped.startswith("file:"):
+            indent = line[: len(line) - len(stripped)]
+            out_lines.append(f'{indent}file: "model.onnx"')
+            replaced = True
+        else:
+            out_lines.append(line)
+    return ("\n".join(out_lines) + "\n").encode("utf-8")
+
+
+def build_standalone_policy_entries(pkg_dir: pathlib.Path) -> list[tuple[str, bytes, int]]:
+    yaml_path = pkg_dir / "policy.yaml"
+    if not yaml_path.is_file():
+        raise SystemExit(f"Missing policy.yaml in {pkg_dir}")
+    raw_yaml = yaml_path.read_text(encoding="utf-8")
+    model_rel = "model.onnx"
+    for line in raw_yaml.splitlines():
+        s = line.strip()
+        if s.startswith("file:"):
+            model_rel = s.split(":", 1)[1].strip().strip('"').strip("'")
+            break
+    onnx_path = (pkg_dir / model_rel).resolve()
+    if not onnx_path.is_file():
+        raise SystemExit(f"Missing ONNX model referenced by {yaml_path}: {onnx_path}")
+    entries: list[tuple[str, bytes, int]] = [
+        ("policy.yaml", normalize_policy_yaml_for_ota(raw_yaml), 0o644),
+        ("model.onnx", onnx_path.read_bytes(), 0o644),
+    ]
+    golden_path = pkg_dir / "golden.json"
+    if golden_path.is_file():
+        entries.append(("golden.json", read_normalized(golden_path), 0o644))
+    return entries
 
 
 def read_normalized(path: pathlib.Path) -> bytes:
@@ -52,7 +107,11 @@ def add_bytes_to_tar(tf: tarfile.TarFile, arcname: str, data: bytes, mode: int) 
 
 def write_tar_gz(out_path: pathlib.Path, entries: list[tuple[str, bytes, int]]) -> str:
     sums_lines: list[str] = []
-    with tarfile.open(out_path, "w:gz", format=tarfile.GNU_FORMAT) as tf:
+    with (
+        out_path.open("wb") as raw_f,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=FIXED_MTIME) as gz_f,
+        tarfile.open(fileobj=gz_f, mode="w", format=tarfile.GNU_FORMAT) as tf,
+    ):
         for arcname, data, mode in entries:
             digest = add_bytes_to_tar(tf, arcname, data, mode)
             sums_lines.append(f"{digest}  {arcname}")
@@ -99,6 +158,11 @@ def main() -> int:
     )
     parser.add_argument("--ota-channel", default="auto", help="Channel for --sync-ota (auto/stable/qa/dev)")
     parser.add_argument("--auto-rollout", default="canary", choices=("canary", "none"), help="Auto-rollout mode for --sync-ota")
+    parser.add_argument(
+        "--policy-packages",
+        action="store_true",
+        help="Also emit deterministic Channel B standalone policy_package tarballs (doso-policy-<name>-<tag>.tar.gz)",
+    )
     args = parser.parse_args()
 
     repo_root = (
@@ -124,8 +188,8 @@ def main() -> int:
 
     bs_bytes = bs_bin.read_bytes()
     cli_bytes = cli_bin.read_bytes()
-    if not bs_bytes.startswith(b"\x7fELF") or not cli_bytes.startswith(b"\x7fELF"):
-        raise SystemExit("Expected Linux ELF binaries for doso-brainstem and doso-cli")
+    verify_aarch64_elf(bs_bytes, "doso-brainstem")
+    verify_aarch64_elf(cli_bytes, "doso-cli")
 
     manifest_obj = {
         "version": tag,
@@ -202,16 +266,34 @@ def main() -> int:
     models_tar_path = out_dir / models_tar_name
     models_tar_sha = write_tar_gz(models_tar_path, model_entries)
 
+    # 3b. Optional standalone Channel B `policy_package` tarballs (self-contained root policy.yaml + model.onnx + golden.json + SHA256SUMS)
+    policy_tar_records: list[tuple[str, pathlib.Path, str]] = []
+    if args.policy_packages:
+        for pkg_name in ("flat_w5", "stairs_cts_v39", "height_th3f11", "recovery_v89"):
+            pkg_dir = models_root / "packages" / pkg_name
+            pkg_entries = build_standalone_policy_entries(pkg_dir)
+            pkg_tar_name = f"doso-policy-{pkg_name}-{tag}.tar.gz"
+            pkg_tar_path = out_dir / pkg_tar_name
+            pkg_tar_sha = write_tar_gz(pkg_tar_path, pkg_entries)
+            policy_tar_records.append((pkg_name, pkg_tar_path, pkg_tar_sha))
+
     # 4. Top-level SHA256SUMS.txt
-    top_sums = (
-        f"{bs_tar_sha}  {bs_tar_name}\n"
-        f"{gestures_tar_sha}  {gestures_tar_name}\n"
-        f"{models_tar_sha}  {models_tar_name}\n"
-    )
+    top_sums_lines = [
+        f"{bs_tar_sha}  {bs_tar_name}",
+        f"{gestures_tar_sha}  {gestures_tar_name}",
+        f"{models_tar_sha}  {models_tar_name}",
+    ]
+    for _, pkg_tar_path, pkg_tar_sha in policy_tar_records:
+        top_sums_lines.append(f"{pkg_tar_sha}  {pkg_tar_path.name}")
+    top_sums = "\n".join(top_sums_lines) + "\n"
     sums_path = out_dir / "SHA256SUMS.txt"
     sums_path.write_bytes(top_sums.encode("utf-8"))
 
     # 5. Structured Release Notes
+    policy_notes_rows = "".join(
+        f"| `{pkg_tar_path.name}` | Channel B standalone policy `{pkg_name}` (`policy.yaml`, `model.onnx`, `golden.json`, `SHA256SUMS`) | `{pkg_tar_sha}` |\n"
+        for pkg_name, pkg_tar_path, pkg_tar_sha in policy_tar_records
+    )
     notes = f"""## DOSO Brainstem {tag}
 
 - **Commit**: `{commit}`
@@ -225,7 +307,7 @@ def main() -> int:
 | `{bs_tar_name}` | `bin/doso-brainstem`, `bin/doso-cli`, `data/gestures/{{index,library}}.json`, `manifest.json`, `release.json`, `SHA256SUMS` | `{bs_tar_sha}` |
 | `{gestures_tar_name}` | 35 onboard gestures (`data/gestures/{{index,library}}.json`, LF) | `{gestures_tar_sha}` |
 | `{models_tar_name}` | 4 RL policy packages (`flat_w5`, `stairs_cts_v39`, `height_th3f11` [`0.15~0.44m`, `vx 1.5 / vy 0.6 / yaw 1.0`], `recovery_v89`) | `{models_tar_sha}` |
-| `SHA256SUMS.txt` | Top-level archive checksums | — |
+{policy_notes_rows}| `SHA256SUMS.txt` | Top-level archive checksums | — |
 
 ### Embedded Binary Checksums
 
@@ -250,9 +332,17 @@ sudo systemctl restart doso-brainstem.service
     print(f"ASSET_BRAINSTEM={bs_tar_path} sha256={bs_tar_sha}")
     print(f"ASSET_GESTURES={gestures_tar_path} sha256={gestures_tar_sha}")
     print(f"ASSET_MODELS={models_tar_path} sha256={models_tar_sha}")
+    for pkg_name, pkg_tar_path, pkg_tar_sha in policy_tar_records:
+        print(f"ASSET_POLICY_{pkg_name.upper()}={pkg_tar_path} sha256={pkg_tar_sha}")
 
     if args.publish:
-        assets = [str(bs_tar_path), str(gestures_tar_path), str(models_tar_path), str(sums_path)]
+        assets = [
+            str(bs_tar_path),
+            str(gestures_tar_path),
+            str(models_tar_path),
+            *(str(p) for _, p, _ in policy_tar_records),
+            str(sums_path),
+        ]
         check = subprocess.run(
             ["gh", "release", "view", tag, "--repo", args.repo],
             stdout=subprocess.DEVNULL,

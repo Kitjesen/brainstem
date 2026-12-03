@@ -1219,3 +1219,285 @@ async fn health_ed25519_signature_remains_compatible_when_zenoh_active() {
         .verify(canonical_payload.as_bytes(), &sig_bytes)
         .expect("14-field OTA Ed25519 signature must still verify when Zenoh fields are present");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_deploy_activate_refused_when_motors_enabled_or_standing_before_mutation() {
+    let tmp_dir = tempfile::tempdir().expect("temp packages dir");
+    let src_pkgs = packages_root();
+
+    let mut engine = BrainEngine::new(
+        Box::new(BenchNullHal::new(true)),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    preload_packages(&mut engine, &src_pkgs).expect("preload baseline packages");
+    let baseline_active = engine.policies.active_name().to_string();
+
+    let shared = Arc::new(SharedBrain {
+        engine: Mutex::new(engine),
+        boot_instant: Instant::now(),
+    });
+    {
+        let now = shared.now_us();
+        let mut guard = shared.engine.lock().unwrap();
+        guard.tick_200hz(now);
+        guard.enable_motors().unwrap();
+    }
+
+    let cfg = HotDeployConfig {
+        packages_dir: Some(tmp_dir.path().to_path_buf()),
+        admin_token: Some("safety-tok".to_string()),
+        ..HotDeployConfig::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_hot_deploy_router_with_config(shared.clone(), cfg);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let flat_dir = src_pkgs.join("flat_w5");
+    let base_yaml = std::fs::read_to_string(flat_dir.join("policy.yaml")).unwrap();
+    let parsed_manifest = doso_policy::PolicyManifest::from_yaml_str(&base_yaml).unwrap();
+    let onnx_b64 = B64.encode(std::fs::read(flat_dir.join(&parsed_manifest.model.file)).unwrap());
+    let good_golden = std::fs::read_to_string(flat_dir.join("golden.json")).unwrap();
+    let cand_yaml = base_yaml.replacen(
+        &format!("name: {}", parsed_manifest.name),
+        "name: flat_unsafe_cand",
+        1,
+    );
+
+    let activate_payload = serde_json::json!({
+        "manifest_yaml": cand_yaml,
+        "onnx_base64": onnx_b64,
+        "golden_json": good_golden,
+        "slot": "flat",
+        "shadow_frames": 5,
+        "activate": true,
+    })
+    .to_string();
+
+    // 1. Motors enabled in Grounded state -> MUST refuse with HTTP 409 stage="safety_gate" BEFORE disk or slot mutation.
+    let (code, body) = admin_http_with_auth(
+        "POST",
+        addr,
+        "/v1/policies/push",
+        Some(&activate_payload),
+        Some("safety-tok"),
+    )
+    .await;
+    assert_eq!(
+        code, 409,
+        "must refuse activate when motors enabled: {body}"
+    );
+    let val: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(val["ok"], false);
+    assert_eq!(val["stage"], "safety_gate");
+    assert!(
+        !tmp_dir.path().join("flat_unsafe_cand").exists(),
+        "safety_gate refusal must not persist policy to disk"
+    );
+    {
+        let guard = shared.engine.lock().unwrap();
+        assert_eq!(guard.policies.active_name(), baseline_active);
+        assert_eq!(
+            guard.policies.slots().get("flat").map(String::as_str),
+            Some(baseline_active.as_str())
+        );
+    }
+
+    // 2. Standing / Transitioning with motors enabled -> still refuses activate=true, allows activate=false staging.
+    {
+        let mut guard = shared.engine.lock().unwrap();
+        guard.stand_up().unwrap();
+    }
+    let (code_stand, body_stand) = admin_http_with_auth(
+        "POST",
+        addr,
+        "/v1/policies/push",
+        Some(&activate_payload),
+        Some("safety-tok"),
+    )
+    .await;
+    assert_eq!(
+        code_stand, 409,
+        "must refuse activate while standing/transitioning: {body_stand}"
+    );
+    let val_stand: serde_json::Value = serde_json::from_str(&body_stand).unwrap();
+    assert_eq!(val_stand["stage"], "safety_gate");
+
+    let stage_only_payload = serde_json::json!({
+        "manifest_yaml": cand_yaml,
+        "onnx_base64": onnx_b64,
+        "golden_json": good_golden,
+        "slot": "staged_slot",
+        "shadow_frames": 5,
+        "activate": false,
+    })
+    .to_string();
+    let (code_stage, body_stage) = admin_http_with_auth(
+        "POST",
+        addr,
+        "/v1/policies/push",
+        Some(&stage_only_payload),
+        Some("safety-tok"),
+    )
+    .await;
+    assert_eq!(
+        code_stage, 200,
+        "non-activating stage push should succeed: {body_stage}"
+    );
+    assert_eq!(
+        shared.engine.lock().unwrap().policies.active_name(),
+        baseline_active,
+        "non-activating push must not switch active locomotion policy"
+    );
+
+    // 3. Disable motors (Grounded + disarmed) -> activate=true now succeeds cleanly.
+    {
+        let mut guard = shared.engine.lock().unwrap();
+        guard.disable_motors(false).unwrap();
+    }
+    let (code_ok, body_ok) = admin_http_with_auth(
+        "POST",
+        addr,
+        "/v1/policies/push",
+        Some(&activate_payload),
+        Some("safety-tok"),
+    )
+    .await;
+    assert_eq!(
+        code_ok, 200,
+        "grounded+disarmed activate must succeed: {body_ok}"
+    );
+    assert_eq!(
+        shared.engine.lock().unwrap().policies.active_name(),
+        "flat_unsafe_cand"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_deploy_previous_slots_rollback_survives_service_restart() {
+    let tmp_dir = tempfile::tempdir().expect("temp packages dir");
+    let src_pkgs = packages_root();
+
+    let mut engine = BrainEngine::new(
+        Box::new(BenchNullHal::new(false)),
+        SafetyConfig {
+            allow_motor_enable: false,
+            ..SafetyConfig::default()
+        },
+    );
+    preload_packages(&mut engine, &src_pkgs).expect("preload baseline packages");
+
+    let shared = Arc::new(SharedBrain {
+        engine: Mutex::new(engine),
+        boot_instant: Instant::now(),
+    });
+    let cfg = HotDeployConfig {
+        packages_dir: Some(tmp_dir.path().to_path_buf()),
+        admin_token: Some("rb-tok".to_string()),
+        ..HotDeployConfig::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_hot_deploy_router_with_config(shared, cfg);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let flat_dir = src_pkgs.join("flat_w5");
+    let base_yaml = std::fs::read_to_string(flat_dir.join("policy.yaml")).unwrap();
+    let parsed_manifest = doso_policy::PolicyManifest::from_yaml_str(&base_yaml).unwrap();
+    let onnx_b64 = B64.encode(std::fs::read(flat_dir.join(&parsed_manifest.model.file)).unwrap());
+    let good_golden = std::fs::read_to_string(flat_dir.join("golden.json")).unwrap();
+
+    for name in ["custom_v1", "custom_v2"] {
+        let yaml = base_yaml.replacen(
+            &format!("name: {}", parsed_manifest.name),
+            &format!("name: {name}"),
+            1,
+        );
+        let payload = serde_json::json!({
+            "manifest_yaml": yaml,
+            "onnx_base64": onnx_b64,
+            "golden_json": good_golden,
+            "slot": "custom_slot",
+            "shadow_frames": 5,
+            "activate": true,
+        })
+        .to_string();
+        let (code, body) = admin_http_with_auth(
+            "POST",
+            addr,
+            "/v1/policies/push",
+            Some(&payload),
+            Some("rb-tok"),
+        )
+        .await;
+        assert_eq!(code, 200, "push {name} failed: {body}");
+    }
+
+    let (list_code, list_body) =
+        admin_http_with_auth("GET", addr, "/v1/policies", None, Some("rb-tok")).await;
+    assert_eq!(list_code, 200, "list failed: {list_body}");
+    let list_json: serde_json::Value = serde_json::from_str(&list_body).unwrap();
+    assert_eq!(list_json["slots"]["custom_slot"], "custom_v2");
+    assert_eq!(list_json["previous_slots"]["custom_slot"], "custom_v1");
+
+    // Simulate clean service restart preloading ONLY tmp_dir.
+    let mut restarted = BrainEngine::new(
+        Box::new(BenchNullHal::new(false)),
+        SafetyConfig {
+            allow_motor_enable: false,
+            ..SafetyConfig::default()
+        },
+    );
+    preload_packages(&mut restarted, tmp_dir.path())
+        .expect("restarted engine must load persisted packages & previous_slots");
+    assert_eq!(restarted.policies.active_name(), "custom_v2");
+    assert_eq!(
+        restarted
+            .policies
+            .previous_slots()
+            .get("custom_slot")
+            .map(String::as_str),
+        Some("custom_v1")
+    );
+
+    let restarted_shared = Arc::new(SharedBrain {
+        engine: Mutex::new(restarted),
+        boot_instant: Instant::now(),
+    });
+    let r_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r_addr = r_listener.local_addr().unwrap();
+    let r_router = build_hot_deploy_router_with_config(
+        restarted_shared,
+        HotDeployConfig {
+            packages_dir: Some(tmp_dir.path().to_path_buf()),
+            admin_token: Some("rb-tok".to_string()),
+            ..HotDeployConfig::default()
+        },
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(r_listener, r_router).await;
+    });
+
+    let (rb_code, rb_body) = admin_http_with_auth(
+        "POST",
+        r_addr,
+        "/v1/policies/rollback",
+        Some(r#"{"slot":"custom_slot"}"#),
+        Some("rb-tok"),
+    )
+    .await;
+    assert_eq!(
+        rb_code, 200,
+        "rollback after restart must succeed: {rb_body}"
+    );
+    let rb_json: serde_json::Value = serde_json::from_str(&rb_body).unwrap();
+    assert_eq!(rb_json["restored_policy"], "custom_v1");
+    assert_eq!(rb_json["active_profile"], "custom_v1");
+}
