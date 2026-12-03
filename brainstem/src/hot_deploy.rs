@@ -105,6 +105,8 @@ pub struct PersistedSlotBindings {
     #[serde(default)]
     pub slots: BTreeMap<String, String>,
     #[serde(default)]
+    pub previous_slots: BTreeMap<String, String>,
+    #[serde(default)]
     pub active_profile: Option<String>,
 }
 
@@ -382,10 +384,12 @@ fn persist_policy_package_atomic(
 fn persist_slot_bindings(
     packages_dir: &Path,
     slots: &BTreeMap<String, String>,
+    previous_slots: &BTreeMap<String, String>,
     active_profile: &str,
 ) -> Result<()> {
     let bindings = PersistedSlotBindings {
         slots: slots.clone(),
+        previous_slots: previous_slots.clone(),
         active_profile: if active_profile.is_empty() {
             None
         } else {
@@ -397,6 +401,26 @@ fn persist_slot_bindings(
     let dst = packages_dir.join(SLOT_BINDINGS_FILE);
     std::fs::write(&tmp, payload)?;
     std::fs::rename(&tmp, &dst)?;
+    Ok(())
+}
+
+/// Hard physical-motion safety interlock required before hot-activating a new policy over HTTP.
+/// Enforces grounded FSM state, disarmed motor outputs, and no active low-voltage lockout.
+fn check_policy_activation_safety(
+    guard: &doso_brain::BrainEngine,
+    now_us: u64,
+) -> std::result::Result<(), String> {
+    let st = guard.status_snapshot(now_us);
+    if st.fsm_state != FsmState::Grounded || st.motor_output_enabled {
+        return Err(format!(
+            "Policy activation requires Grounded state and disabled motors (cms_state={}, motor_output_enabled={})",
+            cms_state_label(st.fsm_state),
+            st.motor_output_enabled
+        ));
+    }
+    if guard.low_voltage_lockout() {
+        return Err("Policy activation refused: low_voltage_lockout".to_string());
+    }
     Ok(())
 }
 
@@ -597,6 +621,12 @@ async fn handle_list_policies(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    let previous_slots: BTreeMap<String, String> = guard
+        .policies
+        .previous_slots()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     let policies: Vec<serde_json::Value> = guard
         .policies
         .reports()
@@ -617,6 +647,7 @@ async fn handle_list_policies(
         "ok": true,
         "active_profile": active,
         "slots": slots,
+        "previous_slots": previous_slots,
         "policies": policies,
     })
     .to_string();
@@ -762,6 +793,31 @@ async fn handle_push_policy(
         serde_json::Value::Null
     };
 
+    // 2.5 Hard motion safety pre-check before touching disk when immediate activation is requested.
+    if req.activate {
+        let safety_err = {
+            let now = state.shared.now_us();
+            let guard = state
+                .shared
+                .engine
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            check_policy_activation_safety(&guard, now).err()
+        };
+        if let Some(err_msg) = safety_err {
+            return json_resp(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "ok": false,
+                    "stage": "safety_gate",
+                    "error": err_msg
+                })
+                .to_string(),
+            )
+            .into_response();
+        }
+    }
+
     // 3. Persist verified package atomically to `<packages_dir>/<name>/` OFF-LOCK before registration.
     let persisted_path: Option<String> = if let Some(pkg_root) = state.cfg.packages_dir.clone() {
         let policy_name = pkg.report.name.clone();
@@ -808,13 +864,28 @@ async fn handle_push_policy(
         None
     };
 
-    // 4. Briefly re-acquire lock ONLY for atomic in-memory slot registration + optional activation.
-    let (report, active_after, slots_snapshot) = {
+    // 4. Briefly re-acquire lock ONLY for atomic safety re-check + in-memory slot registration + optional activation.
+    let (report, active_after, slots_snapshot, previous_slots_snapshot) = {
+        let now = state.shared.now_us();
         let mut guard = state
             .shared
             .engine
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        if req.activate {
+            if let Err(err_msg) = check_policy_activation_safety(&guard, now) {
+                return json_resp(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "ok": false,
+                        "stage": "safety_gate",
+                        "error": err_msg
+                    })
+                    .to_string(),
+                )
+                .into_response();
+            }
+        }
         let report = match guard.register_policy(pkg, req.slot.as_deref()) {
             Ok(r) => r,
             Err(e) => {
@@ -853,11 +924,27 @@ async fn handle_push_policy(
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        (report, active_after, slots_snapshot)
+        let previous_slots_snapshot: BTreeMap<String, String> = guard
+            .policies
+            .previous_slots()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        (
+            report,
+            active_after,
+            slots_snapshot,
+            previous_slots_snapshot,
+        )
     };
 
     if let Some(pkg_root) = &state.cfg.packages_dir {
-        if let Err(err) = persist_slot_bindings(pkg_root, &slots_snapshot, &active_after) {
+        if let Err(err) = persist_slot_bindings(
+            pkg_root,
+            &slots_snapshot,
+            &previous_slots_snapshot,
+            &active_after,
+        ) {
             warn!(error = %err, "Failed persisting slot bindings after hot push");
         }
     }
@@ -899,7 +986,7 @@ async fn handle_rollback_policy(
             .into_response();
         }
     };
-    let (restored, active_after, slots_snapshot) = {
+    let (restored, active_after, slots_snapshot, previous_slots_snapshot) = {
         let mut guard = state
             .shared
             .engine
@@ -914,7 +1001,18 @@ async fn handle_rollback_policy(
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                (restored, active_after, slots_snapshot)
+                let previous_slots_snapshot: BTreeMap<String, String> = guard
+                    .policies
+                    .previous_slots()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                (
+                    restored,
+                    active_after,
+                    slots_snapshot,
+                    previous_slots_snapshot,
+                )
             }
             Err(e) => {
                 return json_resp(
@@ -927,7 +1025,12 @@ async fn handle_rollback_policy(
     };
 
     if let Some(pkg_root) = &state.cfg.packages_dir {
-        if let Err(err) = persist_slot_bindings(pkg_root, &slots_snapshot, &active_after) {
+        if let Err(err) = persist_slot_bindings(
+            pkg_root,
+            &slots_snapshot,
+            &previous_slots_snapshot,
+            &active_after,
+        ) {
             warn!(error = %err, "Failed persisting slot bindings after rollback");
         }
     }

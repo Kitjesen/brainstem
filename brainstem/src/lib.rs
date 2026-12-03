@@ -78,6 +78,9 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
                         warn!(slot = %slot, target = %target, error = %err, "skipped stale persisted slot binding");
                     }
                 }
+                if !saved.previous_slots.is_empty() {
+                    engine.policies.restore_previous_slots(saved.previous_slots);
+                }
                 if let Some(active) = saved.active_profile {
                     if engine.switch_profile(&active).is_ok() {
                         return Ok(());

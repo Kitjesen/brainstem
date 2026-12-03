@@ -355,6 +355,23 @@ impl PolicyRegistry {
         &self.slots
     }
 
+    pub fn previous_slots(&self) -> &HashMap<String, String> {
+        &self.previous_slot_target
+    }
+
+    pub fn restore_previous_slots<I>(&mut self, entries: I)
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        for (slot, prev) in entries {
+            if self.packages.contains_key(&prev)
+                && self.slots.get(&slot).map(String::as_str) != Some(prev.as_str())
+            {
+                self.previous_slot_target.insert(slot, prev);
+            }
+        }
+    }
+
     pub fn reports(&self) -> Vec<PolicyLoadReport> {
         let mut out: Vec<_> = self.packages.values().map(|p| p.report.clone()).collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));

@@ -26,17 +26,23 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import hashlib
+import io
 import json
 import math
+import os
 import shutil
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+FIXED_TAR_MTIME = 1700000000
 
 
 THUNDER_V4_STANDING: list[float] = [
@@ -800,12 +806,16 @@ def generate_golden_suite(
     }
 
 
-def post_json(url: str, payload: dict) -> dict:
+def post_json(url: str, payload: dict, bearer_token: str | None = None) -> dict:
     body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    tok = (bearer_token or "").strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
     req = urllib.request.Request(
         url,
         data=body,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -815,6 +825,78 @@ def post_json(url: str, payload: dict) -> dict:
     except urllib.error.HTTPError as exc:
         err_text = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"HTTP {exc.code}: {err_text}") from exc
+
+
+def _normalize_policy_yaml_model_file(raw_yaml: str) -> bytes:
+    out_lines: list[str] = []
+    replaced = False
+    for line in raw_yaml.replace("\r\n", "\n").splitlines():
+        stripped = line.lstrip()
+        if not replaced and stripped.startswith("file:"):
+            indent = line[: len(line) - len(stripped)]
+            out_lines.append(f'{indent}file: "model.onnx"')
+            replaced = True
+        else:
+            out_lines.append(line)
+    return ("\n".join(out_lines) + "\n").encode("utf-8")
+
+
+def build_policy_package_tar_gz(pkg_dir: Path, tar_out: Path) -> str:
+    """Build a deterministic Channel B `policy_package` `.tar.gz` archive with root
+    `policy.yaml` (rewritten to `file: "model.onnx"`), `model.onnx`, optional `golden.json`,
+    and LF-normalized `SHA256SUMS`."""
+    yaml_path = pkg_dir / "policy.yaml"
+    if not yaml_path.is_file():
+        raise FileNotFoundError(f"Missing policy.yaml in {pkg_dir}")
+    raw_yaml = yaml_path.read_text(encoding="utf-8")
+    model_rel = "model.onnx"
+    for line in raw_yaml.splitlines():
+        s = line.strip()
+        if s.startswith("file:"):
+            model_rel = s.split(":", 1)[1].strip().strip('"').strip("'")
+            break
+    onnx_path = (pkg_dir / model_rel).resolve()
+    if not onnx_path.is_file():
+        raise FileNotFoundError(f"Missing ONNX file referenced by {yaml_path}: {onnx_path}")
+
+    entries: list[tuple[str, bytes, int]] = [
+        ("policy.yaml", _normalize_policy_yaml_model_file(raw_yaml), 0o644),
+        ("model.onnx", onnx_path.read_bytes(), 0o644),
+    ]
+    golden_path = pkg_dir / "golden.json"
+    if golden_path.is_file():
+        golden_bytes = golden_path.read_bytes().replace(b"\r\n", b"\n")
+        entries.append(("golden.json", golden_bytes, 0o644))
+
+    tar_out.parent.mkdir(parents=True, exist_ok=True)
+    sums_lines: list[str] = []
+    with (
+        tar_out.open("wb") as raw_f,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=FIXED_TAR_MTIME) as gz_f,
+        tarfile.open(fileobj=gz_f, mode="w", format=tarfile.GNU_FORMAT) as tf,
+    ):
+        for arcname, data, mode in entries:
+            info = tarfile.TarInfo(name=arcname)
+            info.size = len(data)
+            info.mode = mode
+            info.uid = 0
+            info.gid = 0
+            info.uname = "root"
+            info.gname = "root"
+            info.mtime = FIXED_TAR_MTIME
+            tf.addfile(info, io.BytesIO(data))
+            sums_lines.append(f"{hashlib.sha256(data).hexdigest()}  {arcname}")
+        sums_bytes = ("\n".join(sums_lines) + "\n").encode("utf-8")
+        info = tarfile.TarInfo(name="SHA256SUMS")
+        info.size = len(sums_bytes)
+        info.mode = 0o644
+        info.uid = 0
+        info.gid = 0
+        info.uname = "root"
+        info.gname = "root"
+        info.mtime = FIXED_TAR_MTIME
+        tf.addfile(info, io.BytesIO(sums_bytes))
+    return hashlib.sha256(tar_out.read_bytes()).hexdigest()
 
 
 # ─── CLI Subcommand Handlers ─────────────────────────────────────────────────
@@ -892,11 +974,18 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     (out_dir / "policy.yaml").write_text(yaml_text, encoding="utf-8")
     (out_dir / "golden.json").write_text(golden_text, encoding="utf-8")
 
+    tar_sha: str | None = None
+    tar_path: Path | None = None
+    if args.tar_out:
+        tar_path = Path(args.tar_out).resolve()
+        tar_sha = build_policy_package_tar_gz(out_dir, tar_path)
+
     yaml_lines = len(yaml_text.strip().splitlines())
     in_summary = ", ".join(f"{name}:{ch.total_dim}D" for name, ch in bound_channels)
 
     if args.dry_run:
         wall_ms = (time.perf_counter() - t0) * 1000.0
+        tar_line = f"\n  ota_tarball:  {tar_path} (sha256={tar_sha})" if tar_path and tar_sha else ""
         print(
             f"DRY_RUN_OK in {wall_ms:.1f}ms:\n"
             f"  package:      {out_dir}\n"
@@ -905,6 +994,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             f"  tensors:      inputs=[{in_summary}] -> output='{action_tensor}'\n"
             f"  policy.yaml:  {yaml_lines} lines\n"
             f"  golden.json:  {len(golden_suite['steps'])} synthetic steps verified (tol={golden_suite['max_abs_tolerance']:.0e})"
+            f"{tar_line}"
         )
         return 0
 
@@ -918,6 +1008,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             "shadow_frames": args.shadow_frames,
             "activate": args.activate,
         },
+        bearer_token=args.token,
     )
     wall_ms = (time.perf_counter() - t0) * 1000.0
     warmup_us = resp.get("warmup_us", "n/a")
@@ -946,7 +1037,22 @@ def cmd_pack(args: argparse.Namespace) -> int:
     shutil.copy2(onnx_src, out_dir / "model.onnx")
     yaml_text = TEMPLATES[args.template].format(name=args.name, sha256=sha)
     (out_dir / "policy.yaml").write_text(yaml_text, encoding="utf-8")
-    print(f"Packaged '{args.name}' -> {out_dir} (sha256={sha[:16]}...)")
+    if args.tar_out:
+        tar_path = Path(args.tar_out).resolve()
+        tar_sha = build_policy_package_tar_gz(out_dir, tar_path)
+        print(f"Packaged '{args.name}' -> {out_dir} (onnx_sha256={sha[:16]}..., tar={tar_path} sha256={tar_sha})")
+    else:
+        print(f"Packaged '{args.name}' -> {out_dir} (sha256={sha[:16]}...)")
+    return 0
+
+
+def cmd_pack_ota(args: argparse.Namespace) -> int:
+    pkg_dir = Path(args.pkg_dir).resolve()
+    tar_path = Path(args.out).resolve()
+    tar_sha = build_policy_package_tar_gz(pkg_dir, tar_path)
+    print(f"POLICY_OTA_ARCHIVE={tar_path}")
+    print(f"POLICY_OTA_SHA256={tar_sha}")
+    print(f"POLICY_OTA_SIZE={tar_path.stat().st_size}")
     return 0
 
 
@@ -974,6 +1080,7 @@ def cmd_push(args: argparse.Namespace) -> int:
             "shadow_frames": args.shadow_frames,
             "activate": args.activate,
         },
+        bearer_token=args.token,
     )
     dt_ms = (time.perf_counter() - t0) * 1000.0
     print(f"HOT_PUSH_OK in {dt_ms:.1f}ms:\n" + json.dumps(resp, indent=2, ensure_ascii=False))
@@ -984,6 +1091,7 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     resp = post_json(
         f"{args.admin_url.rstrip('/')}/v1/policies/rollback",
         {"slot": args.slot},
+        bearer_token=args.token,
     )
     print(json.dumps(resp, indent=2, ensure_ascii=False))
     return 0
@@ -992,6 +1100,7 @@ def cmd_rollback(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="DOSO zero-restart policy inspector, packager & 1s deployer")
     sub = parser.add_subparsers(dest="cmd", required=True)
+    default_token = os.environ.get("DOSO_POLICY_ADMIN_TOKEN")
 
     p_insp = sub.add_parser("inspect", help="Inspect ONNX input/output tensor names, shapes, and SHA256")
     p_insp.add_argument("onnx", help="Path to .onnx checkpoint file")
@@ -1005,7 +1114,9 @@ def main() -> int:
     p_dep.add_argument("--kp", default=None, help="Override leg kp 'hip,thigh,calf' (e.g. 90,120,120)")
     p_dep.add_argument("--kd", default=None, help="Override kd 'hip,thigh,calf,wheel' (e.g. 7,12,12,1)")
     p_dep.add_argument("--out-dir", default=None, help="Output package directory (defaults to models/packages/<name>)")
+    p_dep.add_argument("--tar-out", default=None, help="Optional deterministic Channel B policy_package .tar.gz output path")
     p_dep.add_argument("--admin-url", default="http://127.0.0.1:5054")
+    p_dep.add_argument("--token", default=default_token, help="Bearer token for :5054 (defaults to $DOSO_POLICY_ADMIN_TOKEN)")
     p_dep.add_argument("--slot", default=None, help="Operator slot to bind (e.g. flat, stairs, height)")
     p_dep.add_argument("--shadow-frames", type=int, default=50)
     p_dep.add_argument("--activate", action="store_true", help="Immediately switch active locomotion profile")
@@ -1017,11 +1128,18 @@ def main() -> int:
     p_pack.add_argument("--name", required=True)
     p_pack.add_argument("--template", choices=sorted(TEMPLATES), default="height")
     p_pack.add_argument("--out-dir", required=True)
+    p_pack.add_argument("--tar-out", default=None, help="Optional deterministic Channel B policy_package .tar.gz output path")
     p_pack.set_defaults(func=cmd_pack)
+
+    p_pack_ota = sub.add_parser("pack-ota", help="Build a deterministic Channel B policy_package .tar.gz from a package directory")
+    p_pack_ota.add_argument("--pkg-dir", required=True, help="Directory containing policy.yaml (and referenced ONNX / optional golden.json)")
+    p_pack_ota.add_argument("--out", required=True, help="Destination .tar.gz path")
+    p_pack_ota.set_defaults(func=cmd_pack_ota)
 
     p_push = sub.add_parser("push", help="Hot-push, Golden-verify, Shadow-eval, and bind a policy")
     p_push.add_argument("--pkg-dir", required=True)
     p_push.add_argument("--admin-url", default="http://127.0.0.1:5054")
+    p_push.add_argument("--token", default=default_token, help="Bearer token for :5054 (defaults to $DOSO_POLICY_ADMIN_TOKEN)")
     p_push.add_argument("--slot", default=None)
     p_push.add_argument("--shadow-frames", type=int, default=50)
     p_push.add_argument("--activate", action="store_true")
@@ -1029,6 +1147,7 @@ def main() -> int:
 
     p_rb = sub.add_parser("rollback", help="Instant rollback of an operator slot")
     p_rb.add_argument("--admin-url", default="http://127.0.0.1:5054")
+    p_rb.add_argument("--token", default=default_token, help="Bearer token for :5054 (defaults to $DOSO_POLICY_ADMIN_TOKEN)")
     p_rb.add_argument("--slot", required=True)
     p_rb.set_defaults(func=cmd_rollback)
 
