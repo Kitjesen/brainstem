@@ -380,9 +380,12 @@ pub enum ObsTerm {
     },
     VelocityCmd {
         scale: f64,
+        #[serde(default)]
+        scale_per_axis: Option<[f64; 3]>,
         pre_clip: Option<[f64; 2]>,
     },
     BodyHeightCmd,
+    HandstandCmd,
     JointPosRel {
         subset: JointPosSubset,
         pre_clip: Option<[f64; 2]>,
@@ -457,9 +460,12 @@ enum MapObsTerm {
         #[serde(default = "default_f64_one")]
         scale: f64,
         #[serde(default)]
+        scale_per_axis: Option<[f64; 3]>,
+        #[serde(default)]
         pre_clip: Option<[f64; 2]>,
     },
     BodyHeightCmd,
+    HandstandCmd,
     JointPosRel {
         subset: JointPosSubset,
         #[serde(default)]
@@ -515,8 +521,17 @@ impl From<MapObsTerm> for ObsTerm {
             MapObsTerm::ProjectedGravity { pre_clip } => Self::ProjectedGravity { pre_clip },
             MapObsTerm::QuatWxyz { pre_clip } => Self::QuatWxyz { pre_clip },
             MapObsTerm::RpyRad { scale, pre_clip } => Self::RpyRad { scale, pre_clip },
-            MapObsTerm::VelocityCmd { scale, pre_clip } => Self::VelocityCmd { scale, pre_clip },
+            MapObsTerm::VelocityCmd {
+                scale,
+                scale_per_axis,
+                pre_clip,
+            } => Self::VelocityCmd {
+                scale,
+                scale_per_axis,
+                pre_clip,
+            },
             MapObsTerm::BodyHeightCmd => Self::BodyHeightCmd,
+            MapObsTerm::HandstandCmd => Self::HandstandCmd,
             MapObsTerm::JointPosRel {
                 subset,
                 pre_clip,
@@ -615,9 +630,11 @@ impl ObsTerm {
             }),
             "cmd_vel" => Ok(Self::VelocityCmd {
                 scale: 1.0,
+                scale_per_axis: None,
                 pre_clip: None,
             }),
             "cmd_height" => Ok(Self::BodyHeightCmd),
+            "cmd_handstand" => Ok(Self::HandstandCmd),
             "dof_pos_12" => Ok(Self::JointPosRel {
                 subset: JointPosSubset::Legs12,
                 pre_clip: None,
@@ -690,7 +707,7 @@ impl ObsTerm {
             | Self::RpyRad { .. }
             | Self::VelocityCmd { .. } => 3,
             Self::QuatWxyz { .. } => 4,
-            Self::BodyHeightCmd | Self::Constant { .. } => 1,
+            Self::BodyHeightCmd | Self::HandstandCmd | Self::Constant { .. } => 1,
             Self::JointPosRel { subset, .. } | Self::JointPosAbs { subset, .. } => match subset {
                 JointPosSubset::Legs12 => 12,
                 JointPosSubset::All16ZeroWheels | JointPosSubset::All16 => 16,
@@ -718,6 +735,7 @@ impl ObsTerm {
             Self::RpyRad { .. } => "rpy".to_string(),
             Self::VelocityCmd { .. } => "cmd_vel".to_string(),
             Self::BodyHeightCmd => "cmd_height".to_string(),
+            Self::HandstandCmd => "cmd_handstand".to_string(),
             Self::JointPosRel { subset, .. } => match subset {
                 JointPosSubset::Legs12 => "dof_pos_12".to_string(),
                 JointPosSubset::All16 => "dof_pos_16".to_string(),
@@ -1120,10 +1138,45 @@ impl Default for CommandLimitsSpec {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HandstandSpec {
+    #[serde(default = "default_hs_max_abs_gy")]
+    pub max_abs_gravity_y: f64,
+    #[serde(default = "default_hs_min_gx")]
+    pub min_gravity_x: f64,
+    #[serde(default = "default_hs_max_gz")]
+    pub max_gravity_z: f64,
+    #[serde(default = "default_f64_one")]
+    pub right_stick_yaw_gain: f64,
+}
+
+fn default_hs_max_abs_gy() -> f64 {
+    0.65
+}
+fn default_hs_min_gx() -> f64 {
+    -0.55
+}
+fn default_hs_max_gz() -> f64 {
+    0.45
+}
+
+impl Default for HandstandSpec {
+    fn default() -> Self {
+        Self {
+            max_abs_gravity_y: default_hs_max_abs_gy(),
+            min_gravity_x: default_hs_min_gx(),
+            max_gravity_z: default_hs_max_gz(),
+            right_stick_yaw_gain: 1.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CapabilitiesSpec {
     #[serde(default)]
     pub body_height: Option<BodyHeightSpec>,
+    #[serde(default)]
+    pub handstand: Option<HandstandSpec>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1317,6 +1370,19 @@ impl PolicyManifest {
                 bail!("invalid capabilities.body_height bounds");
             }
         }
+        if let Some(hs) = &self.capabilities.handstand {
+            if !hs.max_abs_gravity_y.is_finite()
+                || !(0.1..=1.0).contains(&hs.max_abs_gravity_y)
+                || !hs.min_gravity_x.is_finite()
+                || !(-1.0..=0.5).contains(&hs.min_gravity_x)
+                || !hs.max_gravity_z.is_finite()
+                || !(-0.5..=1.0).contains(&hs.max_gravity_z)
+                || !hs.right_stick_yaw_gain.is_finite()
+                || !(0.1..=4.0).contains(&hs.right_stick_yaw_gain)
+            {
+                bail!("invalid capabilities.handstand bounds");
+            }
+        }
         let lim = self.command_limits;
         if !lim.vx_max.is_finite()
             || lim.vx_max <= 0.0
@@ -1364,6 +1430,8 @@ pub struct GoldenCase {
     pub velocity_cmd: [f64; 3],
     #[serde(default)]
     pub body_height_cmd: f64,
+    #[serde(default)]
+    pub handstand_cmd: f64,
     pub q: [f64; NUM_JOINTS],
     pub dq: [f64; NUM_JOINTS],
     #[serde(default = "zero_pose", alias = "joint_tau")]

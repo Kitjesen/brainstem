@@ -126,7 +126,7 @@ impl YunZhuoState {
             l1: channels[10] == SBUS_HIGH,
             l2: channels[6] == SBUS_HIGH,
             r1: channels[14] == SBUS_HIGH,
-            r2: channels[15] == SBUS_HIGH,
+            r2: channels[15] >= 1362,
             left_stick: [
                 (channels[3] as f64 - SBUS_CENTER as f64) / 720.0,
                 (channels[2] as f64 - SBUS_CENTER as f64) / 720.0,
@@ -945,6 +945,7 @@ mod linux_reader {
         receiving_logged: bool,
         unhealthy_warned: bool,
         unarmed_warned: bool,
+        prev_aux_high: Option<u16>,
     }
 
     /// Combined Linux background reader for YunZhuo SBUS/SUBS serial (`DOSO_REMOTE_PORT`, e.g. `/dev/yunzhuo`)
@@ -973,6 +974,7 @@ mod linux_reader {
                 receiving_logged: false,
                 unhealthy_warned: false,
                 unarmed_warned: false,
+                prev_aux_high: None,
             }));
             let stop_flag = Arc::new(AtomicBool::new(false));
             let worker_shared = Arc::clone(&shared);
@@ -1510,7 +1512,34 @@ mod linux_reader {
                     }
                     if snap.pad.r2 {
                         guard.pending_r2 = true;
+                        tracing::info!(
+                            ch15 = yz.raw_channels[15],
+                            r2 = yz.r2,
+                            "YunZhuo R2 edge queued"
+                        );
                     }
+                    let mut aux_mask = 0u16;
+                    for (idx, &raw) in yz.raw_channels.iter().enumerate().skip(4) {
+                        if idx != 13 && raw >= 1362 {
+                            aux_mask |= 1u16 << idx;
+                        }
+                    }
+                    if let Some(prev_mask) = guard.prev_aux_high {
+                        let diff = prev_mask ^ aux_mask;
+                        if diff != 0 {
+                            for idx in 4..16 {
+                                if idx != 13 && (diff & (1u16 << idx)) != 0 {
+                                    tracing::info!(
+                                        ch = idx,
+                                        raw = yz.raw_channels[idx],
+                                        high = (aux_mask & (1u16 << idx)) != 0,
+                                        "YunZhuo aux channel toggled"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    guard.prev_aux_high = Some(aux_mask);
                 } else {
                     // Match legacy Dart `real_controller.dart:138-140`:
                     // Drop individual `frame_lost`/`failsafe` frames without immediately wiping
@@ -1723,6 +1752,7 @@ mod linux_reader {
                 receiving_logged: false,
                 unhealthy_warned: false,
                 unarmed_warned: false,
+                prev_aux_high: None,
                 live_status: YunZhuoLiveStatus::default(),
                 js_mapper: JoystickPadMapper::new(),
             }));

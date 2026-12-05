@@ -233,10 +233,15 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             return Ok(Response::new(()));
         }
         let mut guard = self.shared.engine.lock().unwrap();
+        if guard.active_handstand_spec().is_some()
+            && guard.arbiter.owner() == doso_core::ControlOwner::Yunzhuo
+        {
+            return Ok(Response::new(()));
+        }
         let _ = guard.set_walk_velocity(WalkCommand {
             vx: v.x.clamp(-3.0, 3.0),
             vy: v.y.clamp(-3.0, 3.0),
-            yaw: v.z.clamp(-3.0, 3.0),
+            yaw: v.z.clamp(-12.0, 12.0),
         });
         Ok(Response::new(()))
     }
@@ -271,7 +276,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             let _ = guard.set_walk_velocity(WalkCommand {
                 vx: d.x.clamp(-3.0, 3.0),
                 vy: d.y.clamp(-3.0, 3.0),
-                yaw: d.z.clamp(-3.0, 3.0),
+                yaw: d.z.clamp(-12.0, 12.0),
             });
         }
         let reason = rpc::CommandRejectReason::None as i32;

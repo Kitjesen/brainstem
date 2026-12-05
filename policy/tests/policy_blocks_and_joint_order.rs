@@ -450,6 +450,7 @@ fn bidirectional_joint_order_observation_and_action_symmetry_across_rollouts() {
                 yaw: 0.25,
             },
             body_height_cmd: 0.38,
+            handstand_cmd: 0.0,
             joint_pos: JointVec16(std::array::from_fn(|i| {
                 THUNDER_V4_STANDING_POSE[i] + ((i as f64 + 1.0) * 0.021 - 0.17) + s * 0.1
             })),

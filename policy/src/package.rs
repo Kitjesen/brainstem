@@ -100,6 +100,7 @@ impl LoadedPolicyPackage {
                         yaw: case.velocity_cmd[2],
                     },
                     body_height_cmd: case.body_height_cmd,
+                    handstand_cmd: case.handstand_cmd,
                     joint_pos: JointVec16(case.q),
                     joint_vel: JointVec16(case.dq),
                     joint_tau: JointVec16(case.tau),

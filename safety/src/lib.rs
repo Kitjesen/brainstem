@@ -75,6 +75,17 @@ impl Default for SafetyConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TiltGuard {
+    Disabled,
+    Upright,
+    HandstandEnvelope {
+        max_abs_gy: f64,
+        min_gx: f64,
+        max_gz: f64,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SafetyTripReason {
     NonFiniteCommand,
@@ -195,6 +206,20 @@ impl SafetyGate {
         now_us: u64,
         enforce_tilt: bool,
     ) -> std::result::Result<(), SafetyTripReason> {
+        let guard = if enforce_tilt {
+            TiltGuard::Upright
+        } else {
+            TiltGuard::Disabled
+        };
+        self.check_proprio_health_with_tilt(proprio, now_us, guard)
+    }
+
+    pub fn check_proprio_health_with_tilt(
+        &self,
+        proprio: &ProprioFrame,
+        now_us: u64,
+        tilt_guard: TiltGuard,
+    ) -> std::result::Result<(), SafetyTripReason> {
         if !proprio.imu.online
             || now_us.saturating_sub(proprio.imu.timestamp_us) > self.cfg.max_proprio_age_us
         {
@@ -219,8 +244,29 @@ impl SafetyGate {
                 return Err(SafetyTripReason::JointLimitExceeded);
             }
         }
-        if enforce_tilt && (-proprio.imu.projected_gravity[2]) < self.cfg.min_upright_cos {
-            return Err(SafetyTripReason::TiltExceeded);
+        let pg = proprio.imu.projected_gravity;
+        match tilt_guard {
+            TiltGuard::Disabled => {}
+            TiltGuard::Upright => {
+                if (-pg[2]) < self.cfg.min_upright_cos {
+                    return Err(SafetyTripReason::TiltExceeded);
+                }
+            }
+            TiltGuard::HandstandEnvelope {
+                max_abs_gy,
+                min_gx,
+                max_gz,
+            } => {
+                if !pg[0].is_finite()
+                    || !pg[1].is_finite()
+                    || !pg[2].is_finite()
+                    || pg[1].abs() > max_abs_gy
+                    || pg[0] < min_gx
+                    || pg[2] > max_gz
+                {
+                    return Err(SafetyTripReason::TiltExceeded);
+                }
+            }
         }
         Ok(())
     }
@@ -247,6 +293,23 @@ impl SafetyGate {
         leg_bounds: Option<(&[f64; NUM_JOINTS], &[f64; NUM_JOINTS])>,
         cmd: &MitCmd16,
     ) -> std::result::Result<(), SafetyTripReason> {
+        let guard = if enforce_tilt {
+            TiltGuard::Upright
+        } else {
+            TiltGuard::Disabled
+        };
+        self.filter_and_dispatch_with_tilt(hal, proprio, now_us, guard, leg_bounds, cmd)
+    }
+
+    pub fn filter_and_dispatch_with_tilt(
+        &mut self,
+        hal: &mut dyn HalBackend,
+        proprio: &ProprioFrame,
+        now_us: u64,
+        tilt_guard: TiltGuard,
+        leg_bounds: Option<(&[f64; NUM_JOINTS], &[f64; NUM_JOINTS])>,
+        cmd: &MitCmd16,
+    ) -> std::result::Result<(), SafetyTripReason> {
         if !self.motor_output_enabled {
             return Ok(());
         }
@@ -255,7 +318,7 @@ impl SafetyGate {
             let _ = hal.send_mit_verified(&damp);
             return Err(latched);
         }
-        if let Err(reason) = self.check_proprio_health(proprio, now_us, enforce_tilt) {
+        if let Err(reason) = self.check_proprio_health_with_tilt(proprio, now_us, tilt_guard) {
             if reason.requires_hard_disable() {
                 self.trip_into_damp(hal, proprio, reason);
             } else {
@@ -502,5 +565,52 @@ mod tests {
             .unwrap_err();
         assert_eq!(esc, SafetyTripReason::MotorFaultOrOvertemp);
         assert!(!gate.motor_output_enabled());
+    }
+
+    #[test]
+    fn handstand_envelope_allows_vertical_pitch_and_trips_roll_or_flip() {
+        let mut hal = BenchNullHal::new(true);
+        let mut gate = SafetyGate::new(SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        });
+        gate.enable_motors(&mut hal).unwrap();
+        let env = TiltGuard::HandstandEnvelope {
+            max_abs_gy: 0.65,
+            min_gx: -0.55,
+            max_gz: 0.45,
+        };
+        let cmd = MitCmd16::default();
+
+        // Pose B (84 deg) and Pose D' (89 deg) must pass cleanly
+        for pg in [[0.0, 0.0, -1.0], [0.995, 0.08, -0.10], [0.999, -0.07, 0.05]] {
+            let mut p = hal.sample_proprio(1_000);
+            p.imu.projected_gravity = pg;
+            assert!(
+                gate.filter_and_dispatch_with_tilt(&mut hal, &p, 1_000, env, None, &cmd)
+                    .is_ok(),
+                "expected {pg:?} to pass handstand envelope"
+            );
+        }
+
+        // Lateral roll fall (|gy| > 0.65) must trip TiltExceeded
+        let mut rolled = hal.sample_proprio(1_000);
+        rolled.imu.projected_gravity = [0.6, 0.75, -0.25];
+        assert_eq!(
+            gate.filter_and_dispatch_with_tilt(&mut hal, &rolled, 1_000, env, None, &cmd)
+                .unwrap_err(),
+            SafetyTripReason::TiltExceeded
+        );
+
+        // Reset fault and verify upside-down over-pitch (gz > 0.45) trips TiltExceeded
+        gate.clear_fault(&mut hal).unwrap();
+        gate.enable_motors(&mut hal).unwrap();
+        let mut over_pitched = hal.sample_proprio(1_000);
+        over_pitched.imu.projected_gravity = [0.85, 0.0, 0.52];
+        assert_eq!(
+            gate.filter_and_dispatch_with_tilt(&mut hal, &over_pitched, 1_000, env, None, &cmd)
+                .unwrap_err(),
+            SafetyTripReason::TiltExceeded
+        );
     }
 }
