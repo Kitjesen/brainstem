@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & publish (e.g. v0.0.6; defaults to current ref)"
+        description: "Release tag to build & publish (e.g. v0.0.12; defaults to current ref)"
         required: false
         type: string
       channel:
@@ -38,15 +38,51 @@ on:
         options:
           - canary
           - none
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to build & publish (e.g. v0.0.12 or v0.0.11-qa.42)"
+        required: true
+        type: string
+      channel:
+        description: "DOSO Cloud OTA channel (auto, stable, qa, or dev)"
+        required: false
+        default: "auto"
+        type: string
+      publish_github_release:
+        description: "Create/update GitHub Release with build archives"
+        required: false
+        default: true
+        type: boolean
+      sync_ota:
+        description: "Sync ARM64 archive to DOSO private OSS & Cloud OTA"
+        required: false
+        default: true
+        type: boolean
+      auto_rollout:
+        description: "Auto-rollout mode after sync (canary or none)"
+        required: false
+        default: "canary"
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as prerelease (auto-enabled for -qa/-rc/-dev tags)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
+
+concurrency:
+  group: brainstem-release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
 
 jobs:
   release-arm64:
     # Universal GLIBC 2.31 build runs on Ubuntu 20.04 (Jetson NX), Ubuntu 22.04 (RDK S100), and 24.04+.
     # Runs on our dedicated Aliyun Shanghai self-hosted builder (zero private-repo GitHub Actions minutes cost).
     runs-on: [self-hosted, linux, x64, doso-builder]
+    environment: ota-release
     env:
       CYCLONEDDS_ROOT: off
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
@@ -68,9 +104,14 @@ jobs:
           else
             TAG="v$(tr -d '[:space:]' < VERSION)"
           fi
+          IS_PRERELEASE="false"
+          if [ "${{ inputs.prerelease }}" = "true" ] || [[ "${TAG,,}" =~ -(qa|rc|beta|alpha|pre|dev) ]]; then
+            IS_PRERELEASE="true"
+          fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
           echo "commit=$(git rev-parse --short HEAD)" >> "${GITHUB_OUTPUT}"
-          echo "Release tag: ${TAG} ($(git rev-parse --short HEAD))"
+          echo "Release tag: ${TAG} (prerelease=${IS_PRERELEASE}, $(git rev-parse --short HEAD))"
 
       - name: Configure git transport for DOSO-SDK
         shell: bash
@@ -154,23 +195,37 @@ jobs:
           cat dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_github_release != false }}
+        if: ${{ (github.event_name != 'workflow_dispatch' && github.event_name != 'workflow_call') || inputs.publish_github_release != false }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
-            gh release edit "${RELEASE_TAG}" --notes-file dist/RELEASE_NOTES.md
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              gh release edit "${RELEASE_TAG}" --prerelease
+            else
+              gh release edit "${RELEASE_TAG}" --prerelease=false --latest
+            fi
           else
+            FLAGS=()
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              FLAGS+=(--prerelease)
+            else
+              FLAGS+=(--latest)
+            fi
             gh release create "${RELEASE_TAG}" dist/*.tar.gz dist/SHA256SUMS.txt \
+              --target "${TARGET_SHA}" \
               --title "DOSO Brainstem ${RELEASE_TAG}" \
-              --notes-file dist/RELEASE_NOTES.md
+              --notes-file dist/RELEASE_NOTES.md \
+              "${FLAGS[@]}"
           fi
 
       - name: Sync ARM64 firmware to DOSO Cloud OTA & Private OSS
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.sync_ota != false }}
+        if: ${{ (github.event_name != 'workflow_dispatch' && github.event_name != 'workflow_call') || inputs.sync_ota != false }}
         shell: bash
         env:
           DOSO_OTA_CLOUD_URL: ${{ vars.DOSO_OTA_CLOUD_URL || 'https://api.dosorobotics.com/ota' }}
