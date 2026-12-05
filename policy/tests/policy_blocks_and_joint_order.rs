@@ -450,6 +450,8 @@ fn bidirectional_joint_order_observation_and_action_symmetry_across_rollouts() {
                 yaw: 0.25,
             },
             body_height_cmd: 0.38,
+            handstand_cmd: 0.0,
+            joystick_jump_cmd: [0.0; 5],
             joint_pos: JointVec16(std::array::from_fn(|i| {
                 THUNDER_V4_STANDING_POSE[i] + ((i as f64 + 1.0) * 0.021 - 0.17) + s * 0.1
             })),
@@ -458,6 +460,7 @@ fn bidirectional_joint_order_observation_and_action_symmetry_across_rollouts() {
                 ((i as f64 + 1.0) * 1.15 - 9.0) - s * 0.5
             })),
             force_wheel_stop: false,
+            motion_frame: None,
         };
 
         let ref_out = g_thunder.step(&ctx, &mut b_thunder).unwrap();

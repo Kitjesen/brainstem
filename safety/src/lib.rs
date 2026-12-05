@@ -5,7 +5,8 @@ use doso_core::kinematics::motor_limits_for_flat_index;
 use doso_core::{MitCmd16, MitTarget, ProprioFrame, NUM_JOINTS, WHEEL_START_INDEX};
 use doso_hal::HalBackend;
 
-/// Final software joint position envelope matching `_deployActionMin`/`_deployActionMax` in `behaviour.dart`.
+/// Final software joint position envelope matching `_deployActionMin`/`_deployActionMax` in `behaviour.dart`,
+/// with rear calves (`RR_calf = 8`, `RL_calf = 11`) extended to support Parallel All-Elbow (`>>`) poses.
 pub const DEPLOY_ACTION_MIN: [f64; NUM_JOINTS] = [
     -0.39,
     -3.12,
@@ -15,7 +16,7 @@ pub const DEPLOY_ACTION_MIN: [f64; NUM_JOINTS] = [
     -3.12,
     -0.39,
     0.02,
-    -3.12,
+    -5.65,
     -0.39,
     -3.12,
     -3.12,
@@ -37,7 +38,7 @@ pub const DEPLOY_ACTION_MAX: [f64; NUM_JOINTS] = [
     3.12,
     0.39,
     -0.02,
-    3.12,
+    5.65,
     37.69911184307752,
     37.69911184307752,
     37.69911184307752,
@@ -47,6 +48,25 @@ pub const DEPLOY_ACTION_MAX: [f64; NUM_JOINTS] = [
 /// Default absolute leg joint angle limit (rad) matching Dart `THUNDER_JOINT_LIMIT_RAD = 3.14`.
 #[allow(clippy::approx_constant)]
 pub const DEFAULT_MAX_LEG_JOINT_RAD: f64 = 3.14;
+
+/// Extended rear-calf safety bound (rad) enabling Parallel All-Elbow (`>>`) standing (±4.44 rad)
+/// and steep 22 cm stair climbing (measured peak 5.33 rad) while strictly blocking near-360° wrap
+/// (`-6.18 / -6.28 rad`) and keeping all other 10 leg joints within `±3.14 rad`.
+pub const REAR_CALF_ELBOW_MAX_RAD: f64 = 5.65;
+
+/// Per-joint safe angle envelope `(min_rad, max_rad)` for Thunder V5 legs (`0..12`).
+///
+/// Only `RR_calf` (`idx 8`, negative branch `[-5.65, +max_default]`) and `RL_calf` (`idx 11`,
+/// positive branch `[-max_default, +5.65]`) extend past `±max_default`; all other 10 leg joints
+/// stay strictly inside `[-max_default, +max_default]`.
+pub fn leg_joint_safety_bounds(idx: usize, max_default: f64) -> (f64, f64) {
+    let lim = max_default.abs();
+    match idx {
+        8 => ((-REAR_CALF_ELBOW_MAX_RAD).min(-lim), lim),
+        11 => (-lim, REAR_CALF_ELBOW_MAX_RAD.max(lim)),
+        _ => (-lim, lim),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SafetyConfig {
@@ -73,6 +93,20 @@ impl Default for SafetyConfig {
             max_leg_joint_rad: DEFAULT_MAX_LEG_JOINT_RAD,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TiltGuard {
+    Disabled,
+    Upright,
+    HandstandEnvelope {
+        max_abs_gy: f64,
+        min_gx: f64,
+        max_gz: f64,
+    },
+    MotionJumpEnvelope {
+        max_abs_gy: f64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +229,20 @@ impl SafetyGate {
         now_us: u64,
         enforce_tilt: bool,
     ) -> std::result::Result<(), SafetyTripReason> {
+        let guard = if enforce_tilt {
+            TiltGuard::Upright
+        } else {
+            TiltGuard::Disabled
+        };
+        self.check_proprio_health_with_tilt(proprio, now_us, guard)
+    }
+
+    pub fn check_proprio_health_with_tilt(
+        &self,
+        proprio: &ProprioFrame,
+        now_us: u64,
+        tilt_guard: TiltGuard,
+    ) -> std::result::Result<(), SafetyTripReason> {
         if !proprio.imu.online
             || now_us.saturating_sub(proprio.imu.timestamp_us) > self.cfg.max_proprio_age_us
         {
@@ -207,20 +255,52 @@ impl SafetyGate {
             if j.error_bits != 0 || j.temp_c > self.cfg.max_temp_c {
                 return Err(SafetyTripReason::MotorFaultOrOvertemp);
             }
-            if idx < WHEEL_START_INDEX
-                && (!j.q.is_finite() || j.q.abs() > self.cfg.max_leg_joint_rad)
-            {
-                tracing::warn!(
-                    joint_idx = idx,
-                    q_rad = j.q,
-                    limit_rad = self.cfg.max_leg_joint_rad,
-                    "Leg joint position exceeded safety limit"
-                );
-                return Err(SafetyTripReason::JointLimitExceeded);
+            if idx < WHEEL_START_INDEX {
+                let (lo, hi) = leg_joint_safety_bounds(idx, self.cfg.max_leg_joint_rad);
+                if !j.q.is_finite() || j.q < lo || j.q > hi {
+                    tracing::warn!(
+                        joint_idx = idx,
+                        q_rad = j.q,
+                        lo_rad = lo,
+                        hi_rad = hi,
+                        "Leg joint position exceeded safety limit"
+                    );
+                    return Err(SafetyTripReason::JointLimitExceeded);
+                }
             }
         }
-        if enforce_tilt && (-proprio.imu.projected_gravity[2]) < self.cfg.min_upright_cos {
-            return Err(SafetyTripReason::TiltExceeded);
+        let pg = proprio.imu.projected_gravity;
+        match tilt_guard {
+            TiltGuard::Disabled => {}
+            TiltGuard::Upright => {
+                if (-pg[2]) < self.cfg.min_upright_cos {
+                    return Err(SafetyTripReason::TiltExceeded);
+                }
+            }
+            TiltGuard::HandstandEnvelope {
+                max_abs_gy,
+                min_gx,
+                max_gz,
+            } => {
+                if !pg[0].is_finite()
+                    || !pg[1].is_finite()
+                    || !pg[2].is_finite()
+                    || pg[1].abs() > max_abs_gy
+                    || pg[0] < min_gx
+                    || pg[2] > max_gz
+                {
+                    return Err(SafetyTripReason::TiltExceeded);
+                }
+            }
+            TiltGuard::MotionJumpEnvelope { max_abs_gy } => {
+                if !pg[0].is_finite()
+                    || !pg[1].is_finite()
+                    || !pg[2].is_finite()
+                    || pg[1].abs() > max_abs_gy
+                {
+                    return Err(SafetyTripReason::TiltExceeded);
+                }
+            }
         }
         Ok(())
     }
@@ -247,6 +327,23 @@ impl SafetyGate {
         leg_bounds: Option<(&[f64; NUM_JOINTS], &[f64; NUM_JOINTS])>,
         cmd: &MitCmd16,
     ) -> std::result::Result<(), SafetyTripReason> {
+        let guard = if enforce_tilt {
+            TiltGuard::Upright
+        } else {
+            TiltGuard::Disabled
+        };
+        self.filter_and_dispatch_with_tilt(hal, proprio, now_us, guard, leg_bounds, cmd)
+    }
+
+    pub fn filter_and_dispatch_with_tilt(
+        &mut self,
+        hal: &mut dyn HalBackend,
+        proprio: &ProprioFrame,
+        now_us: u64,
+        tilt_guard: TiltGuard,
+        leg_bounds: Option<(&[f64; NUM_JOINTS], &[f64; NUM_JOINTS])>,
+        cmd: &MitCmd16,
+    ) -> std::result::Result<(), SafetyTripReason> {
         if !self.motor_output_enabled {
             return Ok(());
         }
@@ -255,7 +352,7 @@ impl SafetyGate {
             let _ = hal.send_mit_verified(&damp);
             return Err(latched);
         }
-        if let Err(reason) = self.check_proprio_health(proprio, now_us, enforce_tilt) {
+        if let Err(reason) = self.check_proprio_health_with_tilt(proprio, now_us, tilt_guard) {
             if reason.requires_hard_disable() {
                 self.trip_into_damp(hal, proprio, reason);
             } else {
@@ -462,6 +559,49 @@ mod tests {
     }
 
     #[test]
+    fn rear_calf_elbow_envelope_allows_elbow_branch_and_rejects_overshoot() {
+        let mut hal = BenchNullHal::new(true);
+        let mut gate = SafetyGate::new(SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        });
+        gate.enable_motors(&mut hal).unwrap();
+        let cmd = MitCmd16::default();
+
+        // All-Elbow standing (-4.44 / +4.44) and steep 22cm stairs (-5.35 / +5.35) must pass.
+        for (rr_c, rl_c) in [(-4.44, 4.44), (-5.35, 5.35)] {
+            let mut proprio = hal.sample_proprio(1_000);
+            proprio.joints[8].q = rr_c;
+            proprio.joints[11].q = rl_c;
+            assert!(
+                gate.filter_and_dispatch(&mut hal, &proprio, 1_000, false, None, &cmd)
+                    .is_ok(),
+                "expected rear calves ({rr_c}, {rl_c}) to pass"
+            );
+        }
+
+        // Wrong-sign overshoot on RR_calf (+3.20) or over-rotation past -5.65 (-5.75, -6.18) must trip!
+        for bad_rr in [3.20, -5.75, -6.18] {
+            let mut proprio = hal.sample_proprio(1_000);
+            proprio.joints[8].q = bad_rr;
+            let err = gate
+                .filter_and_dispatch(&mut hal, &proprio, 1_000, false, None, &cmd)
+                .unwrap_err();
+            assert_eq!(err, SafetyTripReason::JointLimitExceeded);
+            gate.clear_fault(&mut hal).unwrap();
+            gate.enable_motors(&mut hal).unwrap();
+        }
+        // Overshoot past +5.65 on RL_calf must trip!
+        let mut proprio = hal.sample_proprio(1_000);
+        proprio.joints[11].q = 5.75;
+        assert_eq!(
+            gate.filter_and_dispatch(&mut hal, &proprio, 1_000, false, None, &cmd)
+                .unwrap_err(),
+            SafetyTripReason::JointLimitExceeded
+        );
+    }
+
+    #[test]
     fn tilt_exceeded_soft_damps_until_protective_damp_or_fatal_escalation() {
         let mut hal = BenchNullHal::new(true);
         let mut gate = SafetyGate::new(SafetyConfig {
@@ -502,5 +642,87 @@ mod tests {
             .unwrap_err();
         assert_eq!(esc, SafetyTripReason::MotorFaultOrOvertemp);
         assert!(!gate.motor_output_enabled());
+    }
+
+    #[test]
+    fn handstand_envelope_allows_vertical_pitch_and_trips_roll_or_flip() {
+        let mut hal = BenchNullHal::new(true);
+        let mut gate = SafetyGate::new(SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        });
+        gate.enable_motors(&mut hal).unwrap();
+        let env = TiltGuard::HandstandEnvelope {
+            max_abs_gy: 0.65,
+            min_gx: -0.55,
+            max_gz: 0.45,
+        };
+        let cmd = MitCmd16::default();
+
+        // Pose B (84 deg) and Pose D' (89 deg) must pass cleanly
+        for pg in [[0.0, 0.0, -1.0], [0.995, 0.08, -0.10], [0.999, -0.07, 0.05]] {
+            let mut p = hal.sample_proprio(1_000);
+            p.imu.projected_gravity = pg;
+            assert!(
+                gate.filter_and_dispatch_with_tilt(&mut hal, &p, 1_000, env, None, &cmd)
+                    .is_ok(),
+                "expected {pg:?} to pass handstand envelope"
+            );
+        }
+
+        // Lateral roll fall (|gy| > 0.65) must trip TiltExceeded
+        let mut rolled = hal.sample_proprio(1_000);
+        rolled.imu.projected_gravity = [0.6, 0.75, -0.25];
+        assert_eq!(
+            gate.filter_and_dispatch_with_tilt(&mut hal, &rolled, 1_000, env, None, &cmd)
+                .unwrap_err(),
+            SafetyTripReason::TiltExceeded
+        );
+
+        // Reset fault and verify upside-down over-pitch (gz > 0.45) trips TiltExceeded
+        gate.clear_fault(&mut hal).unwrap();
+        gate.enable_motors(&mut hal).unwrap();
+        let mut over_pitched = hal.sample_proprio(1_000);
+        over_pitched.imu.projected_gravity = [0.85, 0.0, 0.52];
+        assert_eq!(
+            gate.filter_and_dispatch_with_tilt(&mut hal, &over_pitched, 1_000, env, None, &cmd)
+                .unwrap_err(),
+            SafetyTripReason::TiltExceeded
+        );
+    }
+
+    #[test]
+    fn motion_jump_envelope_allows_full_pitch_and_trips_lateral_roll() {
+        let mut hal = BenchNullHal::new(true);
+        let mut gate = SafetyGate::new(SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        });
+        gate.enable_motors(&mut hal).unwrap();
+        let env = TiltGuard::MotionJumpEnvelope { max_abs_gy: 0.75 };
+        let cmd = MitCmd16::default();
+
+        for pg in [
+            [0.0, 0.0, -1.0],
+            [1.0, 0.05, 0.0],
+            [0.0, 0.0, 1.0],
+            [-1.0, -0.08, 0.0],
+        ] {
+            let mut p = hal.sample_proprio(1_000);
+            p.imu.projected_gravity = pg;
+            assert!(
+                gate.filter_and_dispatch_with_tilt(&mut hal, &p, 1_000, env, None, &cmd)
+                    .is_ok(),
+                "expected {pg:?} to pass motion jump pitch sweep"
+            );
+        }
+
+        let mut rolled = hal.sample_proprio(1_000);
+        rolled.imu.projected_gravity = [0.0, 0.85, -0.52];
+        assert_eq!(
+            gate.filter_and_dispatch_with_tilt(&mut hal, &rolled, 1_000, env, None, &cmd)
+                .unwrap_err(),
+            SafetyTripReason::TiltExceeded
+        );
     }
 }

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -853,11 +854,14 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
     let router = build_hot_deploy_router_with_config(shared.clone(), hot_cfg);
     let (admin_shutdown_tx, admin_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let admin_handle = tokio::spawn(async move {
-        let _ = axum::serve(admin_listener, router)
-            .with_graceful_shutdown(async move {
-                let _ = admin_shutdown_rx.await;
-            })
-            .await;
+        let _ = axum::serve(
+            admin_listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = admin_shutdown_rx.await;
+        })
+        .await;
     });
     info!(
         addr = %admin_addr,

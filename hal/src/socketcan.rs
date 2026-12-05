@@ -17,10 +17,11 @@ use crate::traits::CanBusFrame;
 
 pub const WHEEL_CAN_TIMEOUT_US: u32 = 500_000;
 pub const JOINT_STALE_TIMEOUT_US: u64 = 200_000;
-/// Periodic Vbus sweep cadence: 2s normal, accelerating to 1s below `VBUS_LOW_POLL_THRESHOLD_V`
-/// so critical battery sag is caught well before BMS undervoltage cutoff.
+/// Periodic Vbus sweep cadence at idle/normal control (once at boot, then every 2s, or 1s below 46V).
 pub const VBUS_POLL_INTERVAL_US: u64 = 2_000_000;
 pub const VBUS_LOW_POLL_INTERVAL_US: u64 = 1_000_000;
+/// Jump-only continuous Vbus sweep interval (0 = enqueue next motor each 200 Hz tick, 12.5 Hz/motor = 200 Hz bus sample).
+pub const VBUS_HIGH_RATE_POLL_INTERVAL_US: u64 = 0;
 pub const VBUS_LOW_POLL_THRESHOLD_V: f32 = 46.0;
 pub const MOTORS_PER_LEG: usize = 4;
 pub const RX_MMSG_BATCH: usize = 16;
@@ -236,6 +237,7 @@ pub struct SocketCanCore {
     vbus_cursor: usize,
     vbus_sweep_remaining: usize,
     vbus_next_sweep_us: u64,
+    vbus_high_rate: bool,
     seq: u64,
     imu: ImuState,
     joints: [JointFeedback; NUM_JOINTS],
@@ -255,6 +257,7 @@ impl SocketCanCore {
             vbus_cursor: 0,
             vbus_sweep_remaining: NUM_JOINTS,
             vbus_next_sweep_us: 0,
+            vbus_high_rate: false,
             seq: 0,
             imu: ImuState::default(),
             joints: [JointFeedback::default(); NUM_JOINTS],
@@ -267,6 +270,13 @@ impl SocketCanCore {
 
     pub fn tx_enabled(&self) -> bool {
         self.tx_enabled
+    }
+
+    pub fn set_vbus_high_rate(&mut self, enabled: bool) {
+        self.vbus_high_rate = enabled;
+        if enabled {
+            self.vbus_next_sweep_us = 0;
+        }
     }
 
     pub fn motors_enabled(&self) -> bool {
@@ -456,7 +466,9 @@ impl SocketCanCore {
                                 && j.vbus_v > 1.0
                                 && j.vbus_v < VBUS_LOW_POLL_THRESHOLD_V
                         });
-                        let interval_us = if any_low_vbus {
+                        let interval_us = if self.vbus_high_rate {
+                            VBUS_HIGH_RATE_POLL_INTERVAL_US
+                        } else if any_low_vbus {
                             VBUS_LOW_POLL_INTERVAL_US
                         } else {
                             VBUS_POLL_INTERVAL_US
@@ -1353,6 +1365,10 @@ mod linux_hal {
             self.core.motor_disable_confirmed()
         }
 
+        fn set_vbus_high_rate(&mut self, enabled: bool) {
+            self.core.set_vbus_high_rate(enabled);
+        }
+
         fn diagnostics(&self) -> HalDiagnostics {
             HalDiagnostics {
                 backend_name: self.name(),
@@ -1468,3 +1484,56 @@ mod linux_hal {
 
 #[cfg(target_os = "linux")]
 pub use linux_hal::{SocketCanHal, SocketCanRawBus};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vbus_high_rate_toggles_continuous_sweep_and_restores_idle_cadence() {
+        let (mut core, _) = SocketCanCore::new(true).unwrap();
+        // Drain the boot sweep across 16 steps (200 Hz = 5_000 us/step).
+        for step in 0..NUM_JOINTS {
+            let mut count = 0;
+            core.sample_proprio_step((step as u64) * 5_000, |_| count += 1);
+            assert_eq!(count, 1, "boot sweep step {step} should emit 1 get_vbus");
+        }
+        // Normal idle mode stays silent immediately after boot sweep completes.
+        let mut idle_count = 0;
+        core.sample_proprio_step(16 * 5_000, |_| idle_count += 1);
+        assert_eq!(idle_count, 0);
+
+        // Enabling jump-only high rate resumes immediate continuous sweeps across full 16-motor cycles.
+        core.set_vbus_high_rate(true);
+        for step in 17..55 {
+            let mut count = 0;
+            core.sample_proprio_step((step as u64) * 5_000, |_| count += 1);
+            assert_eq!(
+                count, 1,
+                "high-rate vbus step {step} must keep polling continuously"
+            );
+        }
+
+        // Disabling high rate finishes the current 16-motor sweep and restores the 2s interval.
+        core.set_vbus_high_rate(false);
+        let mut drained = false;
+        let mut last_us = 0;
+        for step in 55..80 {
+            let now_us = (step as u64) * 5_000;
+            let mut count = 0;
+            core.sample_proprio_step(now_us, |_| count += 1);
+            if count == 0 {
+                drained = true;
+                last_us = now_us;
+                break;
+            }
+        }
+        assert!(
+            drained,
+            "disabling high-rate vbus must return to idle silence"
+        );
+        let mut before_2s = 0;
+        core.sample_proprio_step(last_us + VBUS_POLL_INTERVAL_US - 10_000, |_| before_2s += 1);
+        assert_eq!(before_2s, 0);
+    }
+}

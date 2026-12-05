@@ -321,6 +321,9 @@ fn default_schema_v2() -> u32 {
 fn default_one() -> usize {
     1
 }
+fn default_ten() -> usize {
+    10
+}
 fn default_frame_major() -> HistoryLayout {
     HistoryLayout::FrameMajor
 }
@@ -380,9 +383,13 @@ pub enum ObsTerm {
     },
     VelocityCmd {
         scale: f64,
+        #[serde(default)]
+        scale_per_axis: Option<[f64; 3]>,
         pre_clip: Option<[f64; 2]>,
     },
     BodyHeightCmd,
+    HandstandCmd,
+    JoystickJumpCmd,
     JointPosRel {
         subset: JointPosSubset,
         pre_clip: Option<[f64; 2]>,
@@ -418,6 +425,12 @@ pub enum ObsTerm {
     },
     PhaseSinCos {
         period_s: f64,
+    },
+    MotionGoalWindow {
+        num_frames: usize,
+    },
+    MotionAnchorOriB {
+        num_frames: usize,
     },
 }
 
@@ -457,9 +470,13 @@ enum MapObsTerm {
         #[serde(default = "default_f64_one")]
         scale: f64,
         #[serde(default)]
+        scale_per_axis: Option<[f64; 3]>,
+        #[serde(default)]
         pre_clip: Option<[f64; 2]>,
     },
     BodyHeightCmd,
+    HandstandCmd,
+    JoystickJumpCmd,
     JointPosRel {
         subset: JointPosSubset,
         #[serde(default)]
@@ -505,6 +522,14 @@ enum MapObsTerm {
     PhaseSinCos {
         period_s: f64,
     },
+    MotionGoalWindow {
+        #[serde(default = "default_ten")]
+        num_frames: usize,
+    },
+    MotionAnchorOriB {
+        #[serde(default = "default_ten")]
+        num_frames: usize,
+    },
 }
 
 impl From<MapObsTerm> for ObsTerm {
@@ -515,8 +540,18 @@ impl From<MapObsTerm> for ObsTerm {
             MapObsTerm::ProjectedGravity { pre_clip } => Self::ProjectedGravity { pre_clip },
             MapObsTerm::QuatWxyz { pre_clip } => Self::QuatWxyz { pre_clip },
             MapObsTerm::RpyRad { scale, pre_clip } => Self::RpyRad { scale, pre_clip },
-            MapObsTerm::VelocityCmd { scale, pre_clip } => Self::VelocityCmd { scale, pre_clip },
+            MapObsTerm::VelocityCmd {
+                scale,
+                scale_per_axis,
+                pre_clip,
+            } => Self::VelocityCmd {
+                scale,
+                scale_per_axis,
+                pre_clip,
+            },
             MapObsTerm::BodyHeightCmd => Self::BodyHeightCmd,
+            MapObsTerm::HandstandCmd => Self::HandstandCmd,
+            MapObsTerm::JoystickJumpCmd => Self::JoystickJumpCmd,
             MapObsTerm::JointPosRel {
                 subset,
                 pre_clip,
@@ -563,6 +598,8 @@ impl From<MapObsTerm> for ObsTerm {
             MapObsTerm::Zeros { len } => Self::Zeros { len },
             MapObsTerm::Constant { value } => Self::Constant { value },
             MapObsTerm::PhaseSinCos { period_s } => Self::PhaseSinCos { period_s },
+            MapObsTerm::MotionGoalWindow { num_frames } => Self::MotionGoalWindow { num_frames },
+            MapObsTerm::MotionAnchorOriB { num_frames } => Self::MotionAnchorOriB { num_frames },
         }
     }
 }
@@ -615,9 +652,14 @@ impl ObsTerm {
             }),
             "cmd_vel" => Ok(Self::VelocityCmd {
                 scale: 1.0,
+                scale_per_axis: None,
                 pre_clip: None,
             }),
             "cmd_height" => Ok(Self::BodyHeightCmd),
+            "cmd_handstand" => Ok(Self::HandstandCmd),
+            "cmd_joystick_jump" => Ok(Self::JoystickJumpCmd),
+            "motion_goal_window" => Ok(Self::MotionGoalWindow { num_frames: 10 }),
+            "motion_anchor_ori_b" => Ok(Self::MotionAnchorOriB { num_frames: 10 }),
             "dof_pos_12" => Ok(Self::JointPosRel {
                 subset: JointPosSubset::Legs12,
                 pre_clip: None,
@@ -677,7 +719,7 @@ impl ObsTerm {
                 legs_only: true,
             }),
             other => bail!(
-                "unknown observation block shorthand '{other}' (expected ang_vel, lin_acc, gravity, quat, rpy, cmd_vel, cmd_height, dof_pos_12/16/16_zero_wheels, dof_pos_abs_12/16, dof_vel_16/12, dof_tau_16/12, last_action/last_action_12, zeros(N), const(V), or phase_clock(P))"
+                "unknown observation block shorthand '{other}' (expected ang_vel, lin_acc, gravity, quat, rpy, cmd_vel, cmd_height, cmd_handstand, motion_goal_window, motion_anchor_ori_b, dof_pos_12/16/16_zero_wheels, dof_pos_abs_12/16, dof_vel_16/12, dof_tau_16/12, last_action/last_action_12, zeros(N), const(V), or phase_clock(P))"
             ),
         }
     }
@@ -690,7 +732,8 @@ impl ObsTerm {
             | Self::RpyRad { .. }
             | Self::VelocityCmd { .. } => 3,
             Self::QuatWxyz { .. } => 4,
-            Self::BodyHeightCmd | Self::Constant { .. } => 1,
+            Self::JoystickJumpCmd => 5,
+            Self::BodyHeightCmd | Self::HandstandCmd | Self::Constant { .. } => 1,
             Self::JointPosRel { subset, .. } | Self::JointPosAbs { subset, .. } => match subset {
                 JointPosSubset::Legs12 => 12,
                 JointPosSubset::All16ZeroWheels | JointPosSubset::All16 => 16,
@@ -706,6 +749,8 @@ impl ObsTerm {
             }
             Self::Zeros { len } => *len,
             Self::PhaseSinCos { .. } => 2,
+            Self::MotionGoalWindow { num_frames } => *num_frames * (NUM_JOINTS * 2),
+            Self::MotionAnchorOriB { num_frames } => *num_frames * 6,
         }
     }
 
@@ -718,6 +763,10 @@ impl ObsTerm {
             Self::RpyRad { .. } => "rpy".to_string(),
             Self::VelocityCmd { .. } => "cmd_vel".to_string(),
             Self::BodyHeightCmd => "cmd_height".to_string(),
+            Self::HandstandCmd => "cmd_handstand".to_string(),
+            Self::JoystickJumpCmd => "cmd_joystick_jump".to_string(),
+            Self::MotionGoalWindow { .. } => "motion_goal_window".to_string(),
+            Self::MotionAnchorOriB { .. } => "motion_anchor_ori_b".to_string(),
             Self::JointPosRel { subset, .. } => match subset {
                 JointPosSubset::Legs12 => "dof_pos_12".to_string(),
                 JointPosSubset::All16 => "dof_pos_16".to_string(),
@@ -804,6 +853,8 @@ pub struct InputTensorSpec {
     pub clip: Option<[f64; 2]>,
     #[serde(alias = "obs")]
     pub terms: Vec<ObsTerm>,
+    #[serde(default, alias = "tail_obs")]
+    pub tail_terms: Vec<ObsTerm>,
 }
 
 impl InputTensorSpec {
@@ -811,20 +862,34 @@ impl InputTensorSpec {
         self.terms.iter().map(ObsTerm::width).sum()
     }
 
+    pub fn tail_dim(&self) -> usize {
+        self.tail_terms.iter().map(ObsTerm::width).sum()
+    }
+
     pub fn total_dim(&self) -> usize {
-        self.single_frame_dim() * self.history.length
+        self.single_frame_dim() * self.history.length + self.tail_dim()
     }
 
     pub fn dim_breakdown(&self) -> String {
         let blocks: Vec<String> = self.terms.iter().map(ObsTerm::block_label).collect();
         let single = self.single_frame_dim();
-        if self.history.length == 1 {
+        let tail = self.tail_dim();
+        let tail_blocks: Vec<String> = self.tail_terms.iter().map(ObsTerm::block_label).collect();
+        if self.history.length == 1 && tail == 0 {
             format!("single_frame={single} [{}]", blocks.join(" + "))
-        } else {
+        } else if tail == 0 {
             format!(
                 "history={} * single_frame={single} [{}] = {}",
                 self.history.length,
                 blocks.join(" + "),
+                self.total_dim()
+            )
+        } else {
+            format!(
+                "history={} * single_frame={single} [{}] + tail={tail} [{}] = {}",
+                self.history.length,
+                blocks.join(" + "),
+                tail_blocks.join(" + "),
                 self.total_dim()
             )
         }
@@ -1120,10 +1185,143 @@ impl Default for CommandLimitsSpec {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HandstandSpec {
+    #[serde(default = "default_hs_max_abs_gy")]
+    pub max_abs_gravity_y: f64,
+    #[serde(default = "default_hs_min_gx")]
+    pub min_gravity_x: f64,
+    #[serde(default = "default_hs_max_gz")]
+    pub max_gravity_z: f64,
+    #[serde(default = "default_f64_one")]
+    pub right_stick_yaw_gain: f64,
+}
+
+fn default_hs_max_abs_gy() -> f64 {
+    0.65
+}
+fn default_hs_min_gx() -> f64 {
+    -0.55
+}
+fn default_hs_max_gz() -> f64 {
+    0.45
+}
+
+impl Default for HandstandSpec {
+    fn default() -> Self {
+        Self {
+            max_abs_gravity_y: default_hs_max_abs_gy(),
+            min_gravity_x: default_hs_min_gx(),
+            max_gravity_z: default_hs_max_gz(),
+            right_stick_yaw_gain: 1.0,
+        }
+    }
+}
+
+fn default_jump_max_abs_gy() -> f64 {
+    0.75
+}
+fn default_jump_min_upright() -> f64 {
+    0.70
+}
+fn default_jump_total_steps() -> usize {
+    165
+}
+fn default_jump_blend_steps() -> usize {
+    35
+}
+fn default_jump_stride() -> usize {
+    5
+}
+fn default_jump_wheel_kp() -> f64 {
+    17.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MotionJumpSpec {
+    #[serde(default = "default_ten")]
+    pub num_goal_frames: usize,
+    #[serde(default = "default_jump_stride")]
+    pub goal_frame_stride: usize,
+    #[serde(default = "default_jump_total_steps")]
+    pub total_policy_steps: usize,
+    #[serde(default = "default_jump_blend_steps")]
+    pub blend_steps: usize,
+    #[serde(default = "default_jump_wheel_kp")]
+    pub wheel_virtual_kp: f64,
+    #[serde(default = "default_jump_max_abs_gy")]
+    pub max_abs_gravity_y: f64,
+    #[serde(default = "default_jump_min_upright")]
+    pub landing_min_upright_cos: f64,
+    pub ref_joint_pos: Vec<[f64; NUM_JOINTS]>,
+    pub ref_joint_vel: Vec<[f64; NUM_JOINTS]>,
+    pub ref_root_quat_w: Vec<[f64; 4]>,
+}
+
+fn default_jj_duration_s() -> f64 {
+    1.60
+}
+fn default_jj_max_dx_m() -> f64 {
+    0.70
+}
+fn default_jj_max_dy_m() -> f64 {
+    0.45
+}
+fn default_jj_cooldown_s() -> f64 {
+    1.50
+}
+fn default_jj_entry_settle_ticks() -> usize {
+    25
+}
+fn default_jj_min_upright_cos() -> f64 {
+    0.90
+}
+fn default_jj_max_abs_roll_gy() -> f64 {
+    0.22
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct JoystickJumpSpec {
+    #[serde(default = "default_jj_duration_s")]
+    pub duration_s: f64,
+    #[serde(default = "default_jj_max_dx_m")]
+    pub max_dx_m: f64,
+    #[serde(default = "default_jj_max_dy_m")]
+    pub max_dy_m: f64,
+    #[serde(default = "default_jj_cooldown_s")]
+    pub cooldown_s: f64,
+    #[serde(default = "default_jj_entry_settle_ticks")]
+    pub entry_settle_ticks: usize,
+    #[serde(default = "default_jj_min_upright_cos")]
+    pub min_upright_cos: f64,
+    #[serde(default = "default_jj_max_abs_roll_gy")]
+    pub max_abs_roll_gy: f64,
+}
+
+impl Default for JoystickJumpSpec {
+    fn default() -> Self {
+        Self {
+            duration_s: default_jj_duration_s(),
+            max_dx_m: default_jj_max_dx_m(),
+            max_dy_m: default_jj_max_dy_m(),
+            cooldown_s: default_jj_cooldown_s(),
+            entry_settle_ticks: default_jj_entry_settle_ticks(),
+            min_upright_cos: default_jj_min_upright_cos(),
+            max_abs_roll_gy: default_jj_max_abs_roll_gy(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CapabilitiesSpec {
     #[serde(default)]
     pub body_height: Option<BodyHeightSpec>,
+    #[serde(default)]
+    pub handstand: Option<HandstandSpec>,
+    #[serde(default)]
+    pub motion_jump: Option<MotionJumpSpec>,
+    #[serde(default)]
+    pub joystick_jump: Option<JoystickJumpSpec>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1281,7 +1479,7 @@ impl PolicyManifest {
                     bail!("invalid clip bounds [{lo}, {hi}] on input '{}'", inp.tensor);
                 }
             }
-            for term in &inp.terms {
+            for term in inp.terms.iter().chain(inp.tail_terms.iter()) {
                 match *term {
                     ObsTerm::Zeros { len: 0 } => {
                         bail!("Zeros block in '{}' must have len >= 1", inp.tensor);
@@ -1293,6 +1491,21 @@ impl PolicyManifest {
                             "PhaseSinCos block in '{}' requires positive finite period_s",
                             inp.tensor
                         );
+                    }
+                    ObsTerm::MotionGoalWindow { num_frames }
+                    | ObsTerm::MotionAnchorOriB { num_frames } => {
+                        if num_frames == 0 {
+                            bail!(
+                                "motion obs term in '{}' requires num_frames >= 1",
+                                inp.tensor
+                            );
+                        }
+                        if self.capabilities.motion_jump.is_none() {
+                            bail!(
+                                "motion obs term in '{}' requires capabilities.motion_jump",
+                                inp.tensor
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -1315,6 +1528,79 @@ impl PolicyManifest {
         if let Some(bh) = &self.capabilities.body_height {
             if bh.min_m <= 0.0 || bh.max_m <= bh.min_m || bh.rate_mps <= 0.0 {
                 bail!("invalid capabilities.body_height bounds");
+            }
+        }
+        if let Some(hs) = &self.capabilities.handstand {
+            if !hs.max_abs_gravity_y.is_finite()
+                || !(0.1..=1.0).contains(&hs.max_abs_gravity_y)
+                || !hs.min_gravity_x.is_finite()
+                || !(-1.0..=0.5).contains(&hs.min_gravity_x)
+                || !hs.max_gravity_z.is_finite()
+                || !(-0.5..=1.0).contains(&hs.max_gravity_z)
+                || !hs.right_stick_yaw_gain.is_finite()
+                || !(0.1..=4.0).contains(&hs.right_stick_yaw_gain)
+            {
+                bail!("invalid capabilities.handstand bounds");
+            }
+        }
+        if let Some(mj) = &self.capabilities.motion_jump {
+            if mj.num_goal_frames == 0 || mj.goal_frame_stride == 0 || mj.total_policy_steps == 0 {
+                bail!("capabilities.motion_jump requires num_goal_frames, goal_frame_stride, total_policy_steps >= 1");
+            }
+            if !mj.wheel_virtual_kp.is_finite() || !(0.0..=50.0).contains(&mj.wheel_virtual_kp) {
+                bail!("capabilities.motion_jump.wheel_virtual_kp out of [0, 50]");
+            }
+            if !mj.max_abs_gravity_y.is_finite() || !(0.2..=1.0).contains(&mj.max_abs_gravity_y) {
+                bail!("capabilities.motion_jump.max_abs_gravity_y out of [0.2, 1.0]");
+            }
+            if !mj.landing_min_upright_cos.is_finite()
+                || !(0.3..=0.99).contains(&mj.landing_min_upright_cos)
+            {
+                bail!("capabilities.motion_jump.landing_min_upright_cos out of [0.3, 0.99]");
+            }
+            let n = mj.ref_joint_pos.len();
+            if n == 0 || mj.ref_joint_vel.len() != n || mj.ref_root_quat_w.len() != n {
+                bail!(
+                    "capabilities.motion_jump ref arrays must be non-empty and equal length (pos={}, vel={}, quat={})",
+                    n,
+                    mj.ref_joint_vel.len(),
+                    mj.ref_root_quat_w.len()
+                );
+            }
+            for (idx, ((pos, vel), quat)) in mj
+                .ref_joint_pos
+                .iter()
+                .zip(mj.ref_joint_vel.iter())
+                .zip(mj.ref_root_quat_w.iter())
+                .enumerate()
+            {
+                if pos.iter().any(|v| !v.is_finite()) || vel.iter().any(|v| !v.is_finite()) {
+                    bail!("capabilities.motion_jump ref pos/vel non-finite at frame {idx}");
+                }
+                if quat.iter().any(|v| !v.is_finite()) {
+                    bail!("capabilities.motion_jump ref_root_quat_w non-finite at frame {idx}");
+                }
+                let qnorm2: f64 = quat.iter().map(|v| v * v).sum();
+                if qnorm2 < 1e-12 {
+                    bail!("capabilities.motion_jump ref_root_quat_w zero norm at frame {idx}");
+                }
+            }
+        }
+        if let Some(jj) = &self.capabilities.joystick_jump {
+            if !jj.duration_s.is_finite()
+                || !(0.4..=5.0).contains(&jj.duration_s)
+                || !jj.max_dx_m.is_finite()
+                || !(0.0..=1.2).contains(&jj.max_dx_m)
+                || !jj.max_dy_m.is_finite()
+                || !(0.0..=1.0).contains(&jj.max_dy_m)
+                || !jj.cooldown_s.is_finite()
+                || !(0.0..=30.0).contains(&jj.cooldown_s)
+                || !jj.min_upright_cos.is_finite()
+                || !(0.5..=0.995).contains(&jj.min_upright_cos)
+                || !jj.max_abs_roll_gy.is_finite()
+                || !(0.05..=0.8).contains(&jj.max_abs_roll_gy)
+            {
+                bail!("invalid capabilities.joystick_jump bounds");
             }
         }
         let lim = self.command_limits;
@@ -1364,6 +1650,12 @@ pub struct GoldenCase {
     pub velocity_cmd: [f64; 3],
     #[serde(default)]
     pub body_height_cmd: f64,
+    #[serde(default)]
+    pub handstand_cmd: f64,
+    #[serde(default)]
+    pub joystick_jump_cmd: [f64; 5],
+    #[serde(default)]
+    pub motion_frame: Option<u64>,
     pub q: [f64; NUM_JOINTS],
     pub dq: [f64; NUM_JOINTS],
     #[serde(default = "zero_pose", alias = "joint_tau")]

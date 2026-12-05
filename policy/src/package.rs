@@ -68,6 +68,7 @@ impl LoadedPolicyPackage {
                 .as_ref()
                 .map_or(0.0, |b| b.default_m),
             joint_pos: JointVec16(manifest.kinematics.standing_pose),
+            motion_frame: Some(0),
             ..PolicyEvalContext::default()
         };
         let mut warmup_last_us = 0u64;
@@ -100,10 +101,13 @@ impl LoadedPolicyPackage {
                         yaw: case.velocity_cmd[2],
                     },
                     body_height_cmd: case.body_height_cmd,
+                    handstand_cmd: case.handstand_cmd,
+                    joystick_jump_cmd: case.joystick_jump_cmd,
                     joint_pos: JointVec16(case.q),
                     joint_vel: JointVec16(case.dq),
                     joint_tau: JointVec16(case.tau),
                     force_wheel_stop: false,
+                    motion_frame: case.motion_frame,
                 };
                 let out = graph.step(&ctx, backend.as_mut())?;
                 for (j, &exp_raw) in case.expected_raw_action.iter().enumerate() {

@@ -252,6 +252,8 @@ pub struct RemotePadState {
     pub l2: bool,
     pub r1: bool,
     pub r2: bool,
+    #[serde(default)]
+    pub lt: bool,
     pub damp_btn: bool,
     #[serde(default)]
     pub h_enabled: Option<bool>,

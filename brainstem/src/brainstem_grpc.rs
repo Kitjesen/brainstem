@@ -154,13 +154,21 @@ fn build_profile_info(guard: &BrainEngine) -> rpc::ProfileInfo {
     let mut caps = Vec::new();
     let mut active_mode_id = current.clone();
     for (slot, target) in guard.policies.slots() {
+        let Some(pkg) = guard.policies.get(target) else {
+            continue;
+        };
+        if pkg.graph.manifest().kind != doso_policy::PolicyKind::Locomotion {
+            continue;
+        }
         if target == &current {
             active_mode_id = slot.clone();
         }
-        let bh = guard
-            .policies
-            .get(target)
-            .and_then(|p| p.graph.manifest().capabilities.body_height.as_ref())
+        let bh = pkg
+            .graph
+            .manifest()
+            .capabilities
+            .body_height
+            .as_ref()
             .map(|b| rpc::BodyHeightCapability {
                 default_height_m: b.default_m,
                 min_height_m: b.min_m,
@@ -233,10 +241,15 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             return Ok(Response::new(()));
         }
         let mut guard = self.shared.engine.lock().unwrap();
+        if guard.active_handstand_spec().is_some()
+            && guard.arbiter.owner() == doso_core::ControlOwner::Yunzhuo
+        {
+            return Ok(Response::new(()));
+        }
         let _ = guard.set_walk_velocity(WalkCommand {
             vx: v.x.clamp(-3.0, 3.0),
             vy: v.y.clamp(-3.0, 3.0),
-            yaw: v.z.clamp(-3.0, 3.0),
+            yaw: v.z.clamp(-12.0, 12.0),
         });
         Ok(Response::new(()))
     }
@@ -271,7 +284,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             let _ = guard.set_walk_velocity(WalkCommand {
                 vx: d.x.clamp(-3.0, 3.0),
                 vy: d.y.clamp(-3.0, 3.0),
-                yaw: d.z.clamp(-3.0, 3.0),
+                yaw: d.z.clamp(-12.0, 12.0),
             });
         }
         let reason = rpc::CommandRejectReason::None as i32;

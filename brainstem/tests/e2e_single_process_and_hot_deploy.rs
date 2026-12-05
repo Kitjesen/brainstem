@@ -1501,3 +1501,70 @@ async fn hot_deploy_previous_slots_rollback_survives_service_restart() {
     assert_eq!(rb_json["restored_policy"], "custom_v1");
     assert_eq!(rb_json["active_profile"], "custom_v1");
 }
+
+#[tokio::test]
+async fn test_remote_delegation_loopback_and_bearer_auth() {
+    let mut engine = BrainEngine::new(Box::new(BenchNullHal::new(false)), SafetyConfig::default());
+    let src_pkgs = packages_root();
+    preload_packages(&mut engine, &src_pkgs).expect("preload baseline packages");
+    let shared = Arc::new(SharedBrain {
+        engine: Mutex::new(engine),
+        boot_instant: Instant::now(),
+    });
+    let cfg = HotDeployConfig {
+        admin_token: Some("secret-ota-token".to_string()),
+        ..HotDeployConfig::default()
+    };
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let router = build_hot_deploy_router_with_config(shared, cfg);
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            admin_listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    // Loopback /v1/remote/delegation works without sharing the OTA policy token.
+    let enable_body = r#"{"enabled":true,"ttl_ms":1500}"#;
+    let (code, body) = admin_http_with_auth(
+        "POST",
+        admin_addr,
+        "/v1/remote/delegation",
+        Some(enable_body),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "loopback delegation should succeed: {body}");
+    let val: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(val["delegated"], true);
+
+    // Invalid Bearer token is still rejected with 401; valid Bearer token succeeds.
+    let (bad_code, _) = admin_http_with_auth(
+        "POST",
+        admin_addr,
+        "/v1/remote/delegation",
+        Some(enable_body),
+        Some("wrong-token"),
+    )
+    .await;
+    assert_eq!(bad_code, 401);
+
+    let (ok_code, ok_body) = admin_http_with_auth(
+        "POST",
+        admin_addr,
+        "/v1/remote/delegation",
+        Some(r#"{"enabled":false,"ttl_ms":1500}"#),
+        Some("secret-ota-token"),
+    )
+    .await;
+    assert_eq!(ok_code, 200, "bearer delegation should succeed: {ok_body}");
+    let ok_val: serde_json::Value = serde_json::from_str(&ok_body).unwrap();
+    assert_eq!(ok_val["delegated"], false);
+
+    // Policy admin endpoints MUST still require Bearer auth even on loopback.
+    let (pol_code, _) = admin_http_with_auth("GET", admin_addr, "/v1/policies", None, None).await;
+    assert_eq!(pol_code, 401);
+}

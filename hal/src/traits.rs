@@ -48,5 +48,8 @@ pub trait HalBackend: Send {
         true
     }
 
+    /// Toggle high-cadence DC bus voltage sweeps (enabled only during jump execution).
+    fn set_vbus_high_rate(&mut self, _enabled: bool) {}
+
     fn diagnostics(&self) -> HalDiagnostics;
 }

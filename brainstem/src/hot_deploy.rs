@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::http::{header, Extensions, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::Router;
@@ -87,6 +88,29 @@ fn default_shadow_frames() -> usize {
 #[derive(Debug, Deserialize)]
 pub struct RollbackRequest {
     pub slot: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HandstandRequest {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct JumpArmRequest {
+    pub armed: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BroadjumpTriggerRequest {
+    #[serde(default)]
+    pub dx: f64,
+    #[serde(default)]
+    pub dy: f64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SwitchProfileRequest {
+    pub target: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -230,7 +254,18 @@ pub fn build_hot_deploy_router_with_config(
         .route("/health", get(handle_health))
         .route("/v1/remote/state", get(handle_remote_state))
         .route("/v1/remote/delegation", post(handle_remote_delegation))
+        .route("/v1/handstand", post(handle_handstand))
+        .route(
+            "/v1/broadjump",
+            get(handle_broadjump_status).post(handle_broadjump_trigger),
+        )
+        .route(
+            "/v1/jump",
+            get(handle_jump_status).post(handle_jump_trigger),
+        )
+        .route("/v1/jump/arm", post(handle_jump_arm))
         .route("/v1/policies", get(handle_list_policies))
+        .route("/v1/policies/switch", post(handle_switch_profile))
         .route("/v1/policies/push", post(handle_push_policy))
         .route("/v1/policies/rollback", post(handle_rollback_policy))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
@@ -447,6 +482,7 @@ fn control_owner_label(owner: ControlOwner) -> &'static str {
 fn remote_state_json(
     snap: doso_brain::RemoteStickSnapshot,
     st: &doso_brain::BrainStatusSnapshot,
+    jump: &doso_brain::JumpStatusSnapshot,
 ) -> String {
     serde_json::json!({
         "ok": true,
@@ -455,6 +491,11 @@ fn remote_state_json(
         "control_owner": control_owner_label(st.source_owner),
         "cms_state": cms_state_label(st.fsm_state),
         "motor_output_enabled": st.motor_output_enabled,
+        "handstand_cmd": snap.handstand_cmd,
+        "jump_policy": jump.policy_name,
+        "jump_active": jump.active,
+        "jump_armed": jump.armed,
+        "jump_ready": jump.ready_for_jump,
         "remote": {
             "active": snap.active,
             "stick_active": snap.stick_active,
@@ -483,18 +524,28 @@ async fn handle_remote_state(State(state): State<HotDeployState>) -> impl IntoRe
             .unwrap_or_else(|p| p.into_inner());
         let snap = guard.remote_stick_snapshot(now);
         let st = guard.status_snapshot(now);
-        remote_state_json(snap, &st)
+        let jump = guard.jump_status(now);
+        remote_state_json(snap, &st, &jump)
     };
     json_resp(StatusCode::OK, body)
 }
 
 async fn handle_remote_delegation(
     State(state): State<HotDeployState>,
+    extensions: Extensions,
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
-        return unauth.into_response();
+    // Allow local host delegation bridge (lt-host on loopback) without sharing the OTA policy token,
+    // while still rejecting invalid Bearer headers and all unauthenticated non-loopback requests.
+    let local_no_auth = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|ConnectInfo(addr)| addr.ip().is_loopback())
+        && !headers.contains_key(header::AUTHORIZATION);
+    if !local_no_auth {
+        if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
+            return unauth.into_response();
+        }
     }
     let req: RemoteDelegationRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -516,9 +567,319 @@ async fn handle_remote_delegation(
             .unwrap_or_else(|p| p.into_inner());
         let snap = guard.set_remote_stick_delegation(req.enabled, req.ttl_ms, now);
         let st = guard.status_snapshot(now);
-        remote_state_json(snap, &st)
+        let jump = guard.jump_status(now);
+        remote_state_json(snap, &st, &jump)
     };
     json_resp(StatusCode::OK, payload).into_response()
+}
+
+async fn handle_handstand(
+    State(state): State<HotDeployState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
+        return unauth.into_response();
+    }
+    let req: HandstandRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "ok": false, "error": format!("invalid request: {e}") })
+                    .to_string(),
+            )
+            .into_response();
+        }
+    };
+    let res = {
+        let now = state.shared.now_us();
+        let mut guard = state
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.set_handstand_cmd(req.enabled).map(|()| {
+            let st = guard.status_snapshot(now);
+            serde_json::json!({
+                "ok": true,
+                "handstand_cmd": guard.handstand_enabled(),
+                "cms_state": cms_state_label(st.fsm_state),
+                "motor_output_enabled": st.motor_output_enabled,
+            })
+            .to_string()
+        })
+    };
+    match res {
+        Ok(payload) => json_resp(StatusCode::OK, payload).into_response(),
+        Err(e) => json_resp(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        )
+        .into_response(),
+    }
+}
+
+async fn handle_broadjump_status(State(state): State<HotDeployState>) -> impl IntoResponse {
+    let body = {
+        let now = state.shared.now_us();
+        let guard = state
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let st = guard.status_snapshot(now);
+        let bj = guard.broadjump_status(now);
+        serde_json::json!({
+            "ok": true,
+            "cms_state": cms_state_label(st.fsm_state),
+            "motor_output_enabled": st.motor_output_enabled,
+            "active_profile": st.active_profile,
+            "broadjump": bj,
+        })
+        .to_string()
+    };
+    json_resp(StatusCode::OK, body)
+}
+
+async fn handle_broadjump_trigger(
+    State(state): State<HotDeployState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
+        return unauth.into_response();
+    }
+    let req: BroadjumpTriggerRequest = if body.is_empty() {
+        BroadjumpTriggerRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "ok": false, "error": format!("invalid request: {e}") })
+                        .to_string(),
+                )
+                .into_response();
+            }
+        }
+    };
+    let (code, payload) = {
+        let now = state.shared.now_us();
+        let mut guard = state
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match guard.trigger_broadjump(req.dx, req.dy, now) {
+            Ok(bj) => (
+                StatusCode::OK,
+                serde_json::json!({ "ok": true, "broadjump": bj }).to_string(),
+            ),
+            Err(e) => {
+                let bj = guard.broadjump_status(now);
+                (
+                    StatusCode::CONFLICT,
+                    serde_json::json!({ "ok": false, "error": e.to_string(), "broadjump": bj })
+                        .to_string(),
+                )
+            }
+        }
+    };
+    json_resp(code, payload).into_response()
+}
+
+async fn handle_switch_profile(
+    State(state): State<HotDeployState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
+        return unauth.into_response();
+    }
+    let req: SwitchProfileRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "ok": false, "error": format!("invalid request: {e}") })
+                    .to_string(),
+            )
+            .into_response();
+        }
+    };
+    let (code, payload, persist_info) = {
+        let mut guard = state
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match guard.switch_profile(&req.target) {
+            Ok(active_after) => {
+                let slots_snapshot: BTreeMap<String, String> = guard
+                    .policies
+                    .slots()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let previous_slots_snapshot: BTreeMap<String, String> = guard
+                    .policies
+                    .previous_slots()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "target": req.target,
+                    "active_profile": active_after,
+                    "slots": slots_snapshot,
+                })
+                .to_string();
+                (
+                    StatusCode::OK,
+                    resp,
+                    Some((slots_snapshot, previous_slots_snapshot, active_after)),
+                )
+            }
+            Err(e) => (
+                StatusCode::CONFLICT,
+                serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+                None,
+            ),
+        }
+    };
+    if let (Some(pkg_root), Some((slots_snapshot, previous_slots_snapshot, active_after))) =
+        (&state.cfg.packages_dir, persist_info)
+    {
+        if let Err(err) = persist_slot_bindings(
+            pkg_root,
+            &slots_snapshot,
+            &previous_slots_snapshot,
+            &active_after,
+        ) {
+            warn!(error = %err, "Failed persisting slot bindings after profile switch");
+        }
+    }
+    json_resp(code, payload).into_response()
+}
+
+async fn handle_jump_status(State(state): State<HotDeployState>) -> impl IntoResponse {
+    let body = {
+        let now = state.shared.now_us();
+        let guard = state
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let st = guard.status_snapshot(now);
+        let jump = guard.jump_status(now);
+        serde_json::json!({
+            "ok": true,
+            "cms_state": cms_state_label(st.fsm_state),
+            "motor_output_enabled": st.motor_output_enabled,
+            "active_profile": st.active_profile,
+            "jump": jump,
+        })
+        .to_string()
+    };
+    json_resp(StatusCode::OK, body)
+}
+
+async fn handle_jump_arm(
+    State(state): State<HotDeployState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
+        return unauth.into_response();
+    }
+    let req: JumpArmRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "ok": false, "error": format!("invalid request: {e}") })
+                    .to_string(),
+            )
+            .into_response();
+        }
+    };
+    let (status_code, payload) = {
+        let now = state.shared.now_us();
+        let mut guard = state
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match guard.set_jump_armed(req.armed, now) {
+            Ok(jump) => (
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "jump": jump,
+                })
+                .to_string(),
+            ),
+            Err(e) => {
+                let jump = guard.jump_status(now);
+                (
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "ok": false,
+                        "error": e.to_string(),
+                        "jump": jump,
+                    })
+                    .to_string(),
+                )
+            }
+        }
+    };
+    json_resp(status_code, payload).into_response()
+}
+
+async fn handle_jump_trigger(
+    State(state): State<HotDeployState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
+        return unauth.into_response();
+    }
+    let (status_code, payload) = {
+        let now = state.shared.now_us();
+        let mut guard = state
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match guard.trigger_jump(now, true) {
+            Ok(policy) => {
+                let jump = guard.jump_status(now);
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "ok": true,
+                        "policy": policy,
+                        "jump": jump,
+                    })
+                    .to_string(),
+                )
+            }
+            Err(e) => {
+                let jump = guard.jump_status(now);
+                (
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "ok": false,
+                        "error": e.to_string(),
+                        "jump": jump,
+                    })
+                    .to_string(),
+                )
+            }
+        }
+    };
+    json_resp(status_code, payload).into_response()
 }
 
 async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse {
