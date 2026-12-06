@@ -70,9 +70,9 @@ struct Args {
     #[arg(long, env = "DOSO_HARDWARE_CONFIG")]
     hardware_config: Option<PathBuf>,
 
-    /// Maximum allowed absolute leg joint angle (rad), matching Dart `THUNDER_JOINT_LIMIT_RAD`.
-    #[arg(long, env = "THUNDER_JOINT_LIMIT_RAD", default_value_t = doso_safety::DEFAULT_MAX_LEG_JOINT_RAD)]
-    joint_limit_rad: f64,
+    /// Legacy CLI flag retained as a no-op for systemd/env backwards compatibility.
+    #[arg(long, env = "THUNDER_JOINT_LIMIT_RAD", hide = true)]
+    _joint_limit_rad: Option<f64>,
 
     /// Explicitly allow physical motor enable & CAN TX (`false` = 100% read-only / benchtop safe!).
     #[arg(long, env = "THUNDER_ALLOW_MOTOR_ENABLE", default_value_t = false)]
@@ -652,7 +652,6 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         hal,
         SafetyConfig {
             allow_motor_enable: args.allow_motor_enable,
-            max_leg_joint_rad: args.joint_limit_rad,
             ..SafetyConfig::default()
         },
     );

@@ -160,6 +160,11 @@ impl Default for ImuState {
     }
 }
 
+pub const ROBSTRIDE_FAULT_UNDERVOLTAGE: u32 = 1 << 2;
+pub const ROBSTRIDE_FAULT_OVERVOLTAGE: u32 = 1 << 3;
+pub const ROBSTRIDE_FAULT_BUS_VOLTAGE_MASK: u32 =
+    ROBSTRIDE_FAULT_UNDERVOLTAGE | ROBSTRIDE_FAULT_OVERVOLTAGE;
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct JointFeedback {
     pub q: f64,
@@ -168,6 +173,8 @@ pub struct JointFeedback {
     pub temp_c: f32,
     pub status_code: u8,
     pub error_bits: u8,
+    #[serde(default)]
+    pub fault_bits: u32,
     pub vbus_v: f32,
     pub last_seen_us: u64,
     pub online: bool,
@@ -182,6 +189,7 @@ impl Default for JointFeedback {
             temp_c: 25.0,
             status_code: 0,
             error_bits: 0,
+            fault_bits: 0,
             vbus_v: 48.0,
             last_seen_us: 0,
             online: false,

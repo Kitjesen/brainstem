@@ -123,9 +123,15 @@ class TestBrainstemPackagers(unittest.TestCase):
             for fname in (
                 "doso-brainstem-v0.0.99-linux-arm64.tar.gz",
                 "doso-policy-flat_w5-v0.0.99.tar.gz",
-                "doso-policy-stairs_cts_v39-v0.0.99.tar.gz",
+                "doso-policy-thunder_locomotion_v0_0_8b_m1500-v0.0.99.tar.gz",
+                "doso-policy-thunder_climb_v2_7c_m1751-v0.0.99.tar.gz",
+                "doso-policy-thunder_handstand_v3_0_2001_exactsym_wkd16_rl12-v0.0.99.tar.gz",
+                "doso-policy-thunder_jump_v0_0_17-v0.0.99.tar.gz",
+                "doso-policy-thunder_runjump_v0_0_18-v0.0.99.tar.gz",
+                "doso-policy-thunder_elbow_v0_2_5_m3501-v0.0.99.tar.gz",
                 "doso-policy-height_th3f11-v0.0.99.tar.gz",
-                "doso-policy-recovery_v89-v0.0.99.tar.gz",
+                "doso-policy-thunder_backflip_v5_gyro-v0.0.99.tar.gz",
+                "doso-policy-recovery_v0_0_2_m2501-v0.0.99.tar.gz",
             ):
                 self.assertTrue((dist_dir / fname).is_file(), f"missing {fname}")
             sums = (dist_dir / "SHA256SUMS.txt").read_text(encoding="utf-8")

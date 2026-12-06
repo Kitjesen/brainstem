@@ -26,6 +26,19 @@ from datetime import datetime, timezone
 TEXT_EXTENSIONS = {".json", ".yaml", ".yml", ".txt", ".md", ".env", ".sh", ".py", ".conf", ".service", ".rules"}
 FIXED_MTIME = 1700000000  # deterministic tar mtime for reproducible checksums
 
+ACTIVE_POLICY_PACKAGES = (
+    "flat_w5",
+    "thunder_locomotion_v0_0_8b_m1500",
+    "thunder_climb_v2_7c_m1751",
+    "thunder_handstand_v3_0_2001_exactsym_wkd16_rl12",
+    "thunder_jump_v0_0_17",
+    "thunder_runjump_v0_0_18",
+    "thunder_elbow_v0_2_5_m3501",
+    "height_th3f11",
+    "thunder_backflip_v5_gyro",
+    "recovery_v0_0_2_m2501",
+)
+
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -236,26 +249,24 @@ def main() -> int:
     gestures_tar_path = out_dir / gestures_tar_name
     gestures_tar_sha = write_tar_gz(gestures_tar_path, gesture_entries)
 
-    # 3. 4 canonical RL policy packages tarball
+    # 3. Canonical 10 active RL policy packages tarball
     models_root = repo_root / "models"
     model_rel_paths = [
         "operator_modes.json",
         "thunder_flat_w5_model89999_static_b1_arm64.onnx",
-        "thunder_cts_moe_v39_model61128_static_b1_arm64.onnx",
         "height/height_th3f11_policy.onnx",
-        "recovery/model.json",
-        "recovery/policy_estimator_actor.onnx",
         "profiles/flat_w5_model89999_kp80_policy_zero_20260929.json",
-        "profiles/cts_v39_model61128_inherited_pd_20261023.json",
-        "packages/flat_w5/policy.yaml",
-        "packages/flat_w5/golden.json",
-        "packages/stairs_cts_v39/policy.yaml",
-        "packages/stairs_cts_v39/golden.json",
-        "packages/height_th3f11/policy.yaml",
-        "packages/height_th3f11/golden.json",
-        "packages/recovery_v89/policy.yaml",
-        "packages/recovery_v89/golden.json",
     ]
+    for pkg_name in ACTIVE_POLICY_PACKAGES:
+        model_rel_paths.extend(
+            [
+                f"packages/{pkg_name}/policy.yaml",
+                f"packages/{pkg_name}/golden.json",
+            ]
+        )
+        if (models_root / "packages" / pkg_name / "model.onnx").is_file():
+            model_rel_paths.append(f"packages/{pkg_name}/model.onnx")
+
     model_entries: list[tuple[str, bytes, int]] = []
     for rel in model_rel_paths:
         p = models_root / rel
@@ -269,7 +280,7 @@ def main() -> int:
     # 3b. Optional standalone Channel B `policy_package` tarballs (self-contained root policy.yaml + model.onnx + golden.json + SHA256SUMS)
     policy_tar_records: list[tuple[str, pathlib.Path, str]] = []
     if args.policy_packages:
-        for pkg_name in ("flat_w5", "stairs_cts_v39", "height_th3f11", "recovery_v89"):
+        for pkg_name in ACTIVE_POLICY_PACKAGES:
             pkg_dir = models_root / "packages" / pkg_name
             pkg_entries = build_standalone_policy_entries(pkg_dir)
             pkg_tar_name = f"doso-policy-{pkg_name}-{tag}.tar.gz"
@@ -306,7 +317,7 @@ def main() -> int:
 |---|---|---|
 | `{bs_tar_name}` | `bin/doso-brainstem`, `bin/doso-cli`, `data/gestures/{{index,library}}.json`, `manifest.json`, `release.json`, `SHA256SUMS` | `{bs_tar_sha}` |
 | `{gestures_tar_name}` | 35 onboard gestures (`data/gestures/{{index,library}}.json`, LF) | `{gestures_tar_sha}` |
-| `{models_tar_name}` | 4 RL policy packages (`flat_w5`, `stairs_cts_v39`, `height_th3f11` [`0.15~0.44m`, `vx 1.5 / vy 0.6 / yaw 1.0`], `recovery_v89`) | `{models_tar_sha}` |
+| `{models_tar_name}` | 10 active RL policy packages (`flat_w5`, `thunder_locomotion_v0_0_8b_m1500` [default], `thunder_climb_v2_7c_m1751`, `thunder_handstand_v3_0_2001_exactsym_wkd16_rl12`, `thunder_jump_v0_0_17`, `thunder_runjump_v0_0_18`, `thunder_elbow_v0_2_5_m3501`, `height_th3f11`, `thunder_backflip_v5_gyro`, `recovery_v0_0_2_m2501`) | `{models_tar_sha}` |
 {policy_notes_rows}| `SHA256SUMS.txt` | Top-level archive checksums | — |
 
 ### Embedded Binary Checksums

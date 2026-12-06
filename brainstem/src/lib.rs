@@ -13,16 +13,26 @@ use tracing::{info, warn};
 
 use crate::hot_deploy::{PersistedSlotBindings, SLOT_BINDINGS_FILE};
 
-/// Preloads the 4 canonical Thunder baseline policy packages (`flat_w5`, `stairs_cts_v39`,
-/// `height_th3f11`, `recovery_v89`), any extra hot-persisted packages found in `packages_dir`,
-/// and restores persisted slot bindings (if `.doso_slots.json` is present).
+/// Preloads the 10 active Thunder policy packages (`flat`, `stairs`, `platform`, `handstand`,
+/// `broadjump`, `runjump`, `elbow`, `height`, `backflip`, `recovery`), any extra hot-persisted
+/// packages found in `packages_dir`, and restores persisted slot bindings (if `.doso_slots.json` is present).
 pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result<()> {
     let slot_defaults = [
         ("flat_w5", Some("flat")),
-        ("stairs_cts_v39", Some("stairs")),
+        ("thunder_locomotion_v0_0_8b_m1500", Some("stairs")),
+        ("thunder_climb_v2_7c_m1751", Some("platform")),
+        (
+            "thunder_handstand_v3_0_2001_exactsym_wkd16_rl12",
+            Some("handstand"),
+        ),
+        ("thunder_jump_v0_0_17", Some("broadjump")),
+        ("thunder_runjump_v0_0_18", Some("runjump")),
+        ("thunder_elbow_v0_2_5_m3501", Some("elbow")),
         ("height_th3f11", Some("height")),
-        ("recovery_v89", None),
+        ("thunder_backflip_v5_gyro", Some("backflip")),
+        ("recovery_v0_0_2_m2501", Some("recovery")),
     ];
+    let legacy_compat_dirs = [("stairs_cts_v39", "stairs"), ("recovery_v89", "recovery")];
     for (dir_name, slot) in slot_defaults {
         let pkg_path = packages_dir.join(dir_name);
         if pkg_path.join("policy.yaml").is_file() {
@@ -40,19 +50,45 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
             );
         }
     }
+    for (dir_name, slot) in legacy_compat_dirs {
+        if engine.policies.slots().contains_key(slot) {
+            continue;
+        }
+        let pkg_path = packages_dir.join(dir_name);
+        if pkg_path.join("policy.yaml").is_file() {
+            let pkg = LoadedPolicyPackage::load_from_dir(&pkg_path).with_context(|| {
+                format!("failed loading fallback package {}", pkg_path.display())
+            })?;
+            let r = engine.register_policy(pkg, Some(slot))?;
+            info!(
+                policy = %r.name,
+                slot = slot,
+                warmup_us = r.warmup_last_us,
+                golden_steps = r.golden_steps_checked,
+                golden_max_err = %format!("{:.2e}", r.golden_max_abs_err),
+                "preloaded fallback compatibility policy package"
+            );
+        }
+    }
+    let bound_recovery = engine.policies.slots().get("recovery").cloned();
     if let Ok(entries) = std::fs::read_dir(packages_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            // Skip hidden staging/backup dirs (e.g. `.foo.prev`, `.foo.tmp.*`) and baseline dirs.
-            if fname.starts_with('.')
-                || slot_defaults.iter().any(|(d, _)| *d == fname)
-                || !p.join("policy.yaml").is_file()
-            {
-                continue;
-            }
+        let mut extra_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                    return false;
+                };
+                // Skip hidden staging/backup dirs (e.g. `.foo.prev`, `.foo.tmp.*`),
+                // canonical 10 baseline dirs, and legacy compatibility fixture dirs.
+                !fname.starts_with('.')
+                    && !slot_defaults.iter().any(|(d, _)| *d == fname)
+                    && !legacy_compat_dirs.iter().any(|(d, _)| *d == fname)
+                    && p.join("policy.yaml").is_file()
+            })
+            .collect();
+        extra_dirs.sort();
+        for p in extra_dirs {
             match LoadedPolicyPackage::load_from_dir(&p) {
                 Ok(pkg) => {
                     let r = engine.register_policy(pkg, None)?;
@@ -64,6 +100,9 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
             }
         }
     }
+    if let Some(rec_policy) = bound_recovery {
+        engine.recovery.set_policy(rec_policy, true);
+    }
 
     // Restore persisted hot-deploy slot bindings & active profile across restarts.
     let slots_file = packages_dir.join(SLOT_BINDINGS_FILE);
@@ -74,8 +113,15 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
         {
             Some(saved) => {
                 for (slot, target) in saved.slots {
-                    if let Err(err) = engine.policies.bind_slot(&slot, &target) {
-                        warn!(slot = %slot, target = %target, error = %err, "skipped stale persisted slot binding");
+                    match engine.policies.bind_slot(&slot, &target) {
+                        Ok(()) => {
+                            if slot == "recovery" {
+                                engine.recovery.set_policy(target.clone(), true);
+                            }
+                        }
+                        Err(err) => {
+                            warn!(slot = %slot, target = %target, error = %err, "skipped stale persisted slot binding");
+                        }
                     }
                 }
                 if !saved.previous_slots.is_empty() {
@@ -93,7 +139,9 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
         }
     }
 
-    if engine.policies.slots().contains_key("flat") {
+    if engine.policies.slots().contains_key("stairs") {
+        let _ = engine.switch_profile("stairs");
+    } else if engine.policies.slots().contains_key("flat") {
         let _ = engine.switch_profile("flat");
     }
     Ok(())
@@ -215,7 +263,7 @@ mod tests {
     use doso_safety::SafetyConfig;
 
     #[test]
-    fn preload_packages_binds_height_slot_to_th3f11_without_legacy_v2() {
+    fn preload_packages_binds_all_ten_slots_and_defaults_to_stairs() {
         let packages_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -225,9 +273,35 @@ mod tests {
             BrainEngine::new(Box::new(BenchNullHal::new(false)), SafetyConfig::default());
         preload_packages(&mut engine, &packages_dir).expect("preload_packages must succeed");
 
+        let expected_slots = [
+            ("flat", "flat_w5_model89999_kp80_policy_zero_20260929"),
+            ("stairs", "thunder_locomotion_v0_0_8b_m1500"),
+            ("platform", "thunder_climb_v2_7c_m1751"),
+            (
+                "handstand",
+                "thunder_handstand_v3_0_2001_exactsym_wkd16_rl12",
+            ),
+            ("broadjump", "thunder_jump_v0_0_17"),
+            ("runjump", "thunder_runjump_v0_0_18"),
+            ("elbow", "thunder_elbow_v0_2_5_m3501"),
+            ("height", "height_th3f11"),
+            ("backflip", "thunder_backflip_v5_gyro"),
+            ("recovery", "thunder_recovery_v0_0_2_m2501"),
+        ];
+        for (slot, expected_name) in expected_slots {
+            assert_eq!(
+                engine.policies.slots().get(slot).map(String::as_str),
+                Some(expected_name),
+                "slot '{slot}' mismatch"
+            );
+        }
         assert_eq!(
-            engine.policies.slots().get("height").map(String::as_str),
-            Some("height_th3f11")
+            engine.policies.active_name(),
+            "thunder_locomotion_v0_0_8b_m1500"
+        );
+        assert_eq!(
+            engine.recovery.policy_name(),
+            Some("thunder_recovery_v0_0_2_m2501")
         );
         assert!(
             !engine
@@ -236,6 +310,14 @@ mod tests {
                 .iter()
                 .any(|n| n == "single_frame_height_v2"),
             "legacy single_frame_height_v2 must be removed"
+        );
+        assert!(
+            !engine
+                .policies
+                .locomotion_names()
+                .iter()
+                .any(|n| n == "cts_v39_model61128_inherited_pd_20261023"),
+            "legacy stairs_cts_v39 fixture must be excluded when stairs v0.0.8b is present"
         );
 
         engine.switch_profile("height").expect("switch to height");

@@ -159,10 +159,10 @@ async fn single_process_rust_brainstem_e2e_and_sub_second_hot_deploy() {
     }
 
     let prof = client.motion().profile().await.unwrap();
-    let baseline_flat_name = prof.current.clone();
-    assert!(
-        baseline_flat_name.starts_with("flat_w5"),
-        "unexpected baseline flat profile: {baseline_flat_name}"
+    assert_eq!(
+        prof.current, "thunder_locomotion_v0_0_8b_m1500",
+        "unexpected default stairs profile: {}",
+        prof.current
     );
 
     // Switch to `height` slot and verify set_body_height(0.42)
@@ -177,10 +177,15 @@ async fn single_process_rust_brainstem_e2e_and_sub_second_hot_deploy() {
 
     // Switch back to `flat` and verify Recovery session lifecycle
     client.motion().switch_profile("flat", None).await.unwrap();
+    let baseline_flat_name = client.motion().profile().await.unwrap().current;
+    assert!(
+        baseline_flat_name.starts_with("flat_w5"),
+        "unexpected baseline flat profile: {baseline_flat_name}"
+    );
     let rec0 = client.motion().recovery_status().await.unwrap();
     assert_eq!(
         rec0.availability, 2,
-        "recovery_v89 must be AVAILABLE when Grounded"
+        "thunder_recovery_v0_0_2_m2501 must be AVAILABLE when Grounded"
     );
     let rec_entered = client
         .motion()
@@ -482,10 +487,7 @@ async fn hot_deploy_persists_across_restart_health_gate_and_bearer_auth() {
     assert_eq!(health["brainstem_ready"], true);
     assert_eq!(health["strategy_ready"], true);
     assert_eq!(health["can_read_only"], true);
-    assert!(health["active_profile"]
-        .as_str()
-        .unwrap_or("")
-        .starts_with("flat_w5"));
+    assert_eq!(health["active_profile"], "thunder_locomotion_v0_0_8b_m1500");
     assert!(health["uptime_s"].as_u64().is_some());
     assert_eq!(health["motor_output_enabled"], false);
     assert_eq!(health["cms_state"], "grounded");
@@ -1234,6 +1236,12 @@ async fn hot_deploy_activate_refused_when_motors_enabled_or_standing_before_muta
     );
     preload_packages(&mut engine, &src_pkgs).expect("preload baseline packages");
     let baseline_active = engine.policies.active_name().to_string();
+    let baseline_flat = engine
+        .policies
+        .slots()
+        .get("flat")
+        .cloned()
+        .expect("flat slot bound");
 
     let shared = Arc::new(SharedBrain {
         engine: Mutex::new(engine),
@@ -1304,7 +1312,7 @@ async fn hot_deploy_activate_refused_when_motors_enabled_or_standing_before_muta
         assert_eq!(guard.policies.active_name(), baseline_active);
         assert_eq!(
             guard.policies.slots().get("flat").map(String::as_str),
-            Some(baseline_active.as_str())
+            Some(baseline_flat.as_str())
         );
     }
 

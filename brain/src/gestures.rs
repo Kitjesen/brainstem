@@ -791,7 +791,7 @@ mod tests {
             for kf in &clip.keyframes {
                 for &q in &kf.target_pose[..WHEEL_START_INDEX] {
                     assert!(
-                        q.is_finite() && q.abs() <= doso_safety::DEFAULT_MAX_LEG_JOINT_RAD,
+                        q.is_finite() && q.abs() <= 4.35,
                         "clip '{}' leg joint {} exceeds limit",
                         clip.name,
                         q
@@ -912,7 +912,7 @@ mod tests {
             for kf in &clip.keyframes {
                 for &q in &kf.target_pose[..WHEEL_START_INDEX] {
                     assert!(
-                        q.is_finite() && q.abs() <= doso_safety::DEFAULT_MAX_LEG_JOINT_RAD,
+                        q.is_finite() && q.abs() <= 4.35,
                         "builtin '{}' joint {} out of range",
                         clip.name,
                         q

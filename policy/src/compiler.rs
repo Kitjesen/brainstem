@@ -641,6 +641,10 @@ impl CompiledPolicyGraph {
         self.motion_yaw0_inv = None;
     }
 
+    pub fn seed_previous_target(&mut self, pos: JointVec16) {
+        self.previous_target = pos;
+    }
+
     pub fn packed_input(&self, idx: usize) -> &[f32] {
         &self.channels[idx].packed_tensor
     }
@@ -701,13 +705,22 @@ impl CompiledPolicyGraph {
         // Permute from policy joint order -> canonical Thunder hardware joint order.
         let mut raw_hw = [0.0_f64; NUM_JOINTS];
         for (p_idx, &v) in raw_slice.iter().enumerate() {
-            let vf = v as f64;
+            let mut vf = v as f64;
             if !vf.is_finite() {
                 bail!("ONNX output[{p_idx}] is non-finite ({vf})");
             }
+            if vf.abs() > 1_000.0 {
+                bail!("ONNX output[{p_idx}]={vf} diverged past ±1000.0");
+            }
             if let Some(max_guard) = self.manifest.action_decode.max_abs_raw_guard {
                 if vf.abs() > max_guard {
-                    bail!("ONNX output[{p_idx}]={vf} exceeds guard ±{max_guard}");
+                    tracing::warn!(
+                        joint = p_idx,
+                        raw = vf,
+                        guard = max_guard,
+                        "ONNX raw output exceeded guard; clamping instead of aborting policy step"
+                    );
+                    vf = vf.clamp(-max_guard, max_guard);
                 }
             }
             let hw_idx = joint_map[p_idx];
@@ -1193,5 +1206,72 @@ capabilities:
             g_still[0] > 0.075,
             "drift lock did not converge: {g_still:?}"
         );
+    }
+
+    struct FixedRawBackend(f32);
+
+    impl InferenceBackend for FixedRawBackend {
+        fn backend_name(&self) -> &'static str {
+            "fixed-raw-mock"
+        }
+
+        fn infer_into(
+            &mut self,
+            _inputs: &[(&str, &[f32])],
+            outputs: &mut [Vec<f32>],
+        ) -> Result<()> {
+            outputs[0].clear();
+            outputs[0].resize(NUM_JOINTS, self.0);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn finite_raw_spike_clamps_to_guard_while_nan_and_blowup_error() {
+        let yaml = r#"
+schema_version: 2
+name: raw_guard_clamp_unit
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: "mock.onnx"
+inputs:
+  - tensor: obs
+    obs: [gravity]
+action_decode:
+  scale_per_group: [0.15, 0.5, 0.5, 5.0]
+  max_abs_raw_guard: 12.0
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+"#;
+        let m = PolicyManifest::from_yaml_str(yaml).unwrap();
+
+        // Finite spike (15.0 / -15.0) clamps cleanly to ±12.0 instead of aborting control
+        let mut g_pos = CompiledPolicyGraph::new(m.clone());
+        let out_pos = g_pos
+            .step(&PolicyEvalContext::default(), &mut FixedRawBackend(15.0))
+            .expect("finite raw spike above max_abs_raw_guard must clamp cleanly");
+        assert!(out_pos.raw_action.iter().all(|&v| (v - 12.0).abs() < 1e-9));
+
+        let mut g_neg = CompiledPolicyGraph::new(m.clone());
+        let out_neg = g_neg
+            .step(&PolicyEvalContext::default(), &mut FixedRawBackend(-18.0))
+            .expect("negative finite raw spike must clamp cleanly");
+        assert!(out_neg.raw_action.iter().all(|&v| (v + 12.0).abs() < 1e-9));
+
+        // NaN and >1000 blowup must still abort
+        let mut g_nan = CompiledPolicyGraph::new(m.clone());
+        assert!(g_nan
+            .step(
+                &PolicyEvalContext::default(),
+                &mut FixedRawBackend(f32::NAN)
+            )
+            .is_err());
+
+        let mut g_blowup = CompiledPolicyGraph::new(m);
+        assert!(g_blowup
+            .step(&PolicyEvalContext::default(), &mut FixedRawBackend(1500.0))
+            .is_err());
     }
 }

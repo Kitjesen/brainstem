@@ -1,0 +1,159 @@
+schema_version: 2
+name: thunder_jump_v0_0_17
+description: Thunder V5 (49.15 kg) v0.0.17 Half-Load ([45,65,65] Nm) + 200Hz Dynamic
+  Kp/Kd Cat-Paw Cushion Jump (<=1,550W, mu>=0.28)
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model:
+  file: model.onnx
+  sha256: a2c618551a73cab754cc0140589cdfef5642109481d08dbddf12bc26818e291d
+  step_dt_s: 0.02
+kinematics:
+  standing_pose:
+  - -0.12
+  - -0.93
+  - 1.96
+  - 0.12
+  - 0.93
+  - -1.96
+  - 0.12
+  - 0.93
+  - -1.96
+  - -0.12
+  - -0.93
+  - 1.96
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  sitting_pose:
+  - -0.05
+  - -1.35
+  - 2.55
+  - 0.05
+  - 1.35
+  - -2.55
+  - 0.05
+  - 1.35
+  - -2.55
+  - -0.05
+  - -1.35
+  - 2.55
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  stand_up_counts: 150
+  sit_down_counts: 150
+inputs:
+- tensor: obs
+  history:
+    length: 5
+    layout: term_major
+    order: oldest_first
+    padding: repeat_first
+  clip: null
+  obs:
+  - gravity
+  - source: gyro_rad_s
+    scale: 1.0
+  - source: joint_pos_rel
+    subset: legs12
+    scale: 1.0
+  - source: joint_vel
+    scale_per_group:
+    - 1.0
+    - 1.0
+    - 1.0
+    - 1.0
+  - last_action
+  tail_obs:
+  - cmd_joystick_jump
+outputs:
+  action_tensor: actions
+action_decode:
+  scale_per_group:
+  - 0.15
+  - 0.5
+  - 0.5
+  - 5.0
+  raw_clip:
+  - -6.0
+  - 6.0
+  max_abs_raw_guard: 12.0
+  lower_limits:
+  - -0.95
+  - -4.0
+  - -0.4
+  - -0.95
+  - -0.4
+  - -3.85
+  - -0.95
+  - -0.4
+  - -3.85
+  - -0.95
+  - -4.0
+  - -0.4
+  - -35.0
+  - -35.0
+  - -35.0
+  - -35.0
+  upper_limits:
+  - 0.95
+  - 0.4
+  - 3.85
+  - 0.95
+  - 4.0
+  - 0.4
+  - 0.95
+  - 4.0
+  - 0.4
+  - 0.95
+  - 0.4
+  - 3.85
+  - 35.0
+  - 35.0
+  - 35.0
+  - 35.0
+  force_zero_wheel_on_stop: false
+  zero_command_wheel_history: false
+gains:
+  kp:
+    hip: 90.0
+    thigh: 90.0
+    calf: 90.0
+  kd:
+    hip: 6.93
+    thigh: 6.93
+    calf: 6.93
+    wheel: 1.0
+  stand_kd:
+    hip: 8.0
+    thigh: 8.0
+    calf: 8.0
+    wheel: 5.0
+command_limits:
+  vx_max: 0.66
+  vy_max: 0.4
+  yaw_max: 1.0
+  forward_min: 0.0
+  lateral_min: 0.0
+  yaw_min: 0.0
+capabilities:
+  joystick_jump:
+    duration_s: 1.6
+    max_dx_m: 0.66
+    max_dy_m: 0.4
+    cooldown_s: 1.5
+    entry_settle_ticks: 25
+    min_upright_cos: 0.9
+    max_abs_roll_gy: 0.22
+    rolling_cruise: false
+    dynamic_landing_impedance: true
+    axis_torque_caps_nm:
+    - 45.0
+    - 65.0
+    - 65.0
+    regen_power_cap_w: 1550.0
+    regen_joint_cap_w: 480.0

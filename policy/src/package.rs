@@ -189,6 +189,10 @@ impl LoadedPolicyPackage {
     pub fn reset(&mut self) {
         self.graph.reset();
     }
+
+    pub fn seed_previous_target(&mut self, pos: JointVec16) {
+        self.graph.seed_previous_target(pos);
+    }
 }
 
 /// Zero-risk Shadow Mode evaluator: runs a candidate policy against live proprioception

@@ -1,0 +1,48 @@
+schema_version: 2
+name: thunder_elbow_v0_2_5_m3501
+description: "Thunder V5 (49.15 kg) All-Elbow (>>) 0.43m 8-Terrain Blind Locomotion v0.2.5 m3501 (kd=1.0, T_sym=1.61%/S_sym=3.77%, 0-fall L7/L9 up+down+40deg slope+flat, IR v8 bmm MatMul ONNX)"
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model:
+  file: "model.onnx"
+  sha256: "56a01ba7b7412479b0e9863218eb809ff63332cbfdf62ce26c3a90732f94cec9"
+  step_dt_s: 0.02
+kinematics:
+  standing_pose: [-0.12, -0.89, 1.76, 0.12, 0.89, -1.76, 0.12, 1.92, -4.44, -0.12, -1.92, 4.44, 0.0, 0.0, 0.0, 0.0]
+inputs:
+  - tensor: obs
+    history:
+      length: 10
+      layout: frame_major
+      order: oldest_first
+      padding: repeat_first
+    clip: [-100.0, 100.0]
+    obs:
+      - ang_vel
+      - gravity
+      - cmd_vel
+      - dof_pos_12
+      - dof_vel_16
+      - last_action
+outputs:
+  action_tensor: actions
+action_decode:
+  scale_per_group: [0.125, 0.25, 0.25, 5.0]
+  raw_clip: [-100.0, 100.0]
+  max_abs_raw_guard: 25.0
+  lower_limits: [-0.41, -3.14, 0.0, -0.41, -3.14, -3.14, -0.41, -3.14, -6.28, -0.41, -3.14, 0.0, -37.699112, -37.699112, -37.699112, -37.699112]
+  upper_limits: [0.41, 3.14, 3.14, 0.41, 3.14, 0.0, 0.41, 3.14, 0.0, 0.41, 3.14, 6.28, 37.699112, 37.699112, 37.699112, 37.699112]
+  force_zero_wheel_on_stop: false
+  zero_command_wheel_history: false
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+  stand_kd: { hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 5.0 }
+command_limits:
+  vx_max: 1.0
+  vy_max: 0.8
+  yaw_max: 1.5
+  forward_min: 0.0
+  lateral_min: 0.0
+  yaw_min: 0.0

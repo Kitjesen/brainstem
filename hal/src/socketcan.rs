@@ -16,10 +16,11 @@ use crate::robostride::{
 use crate::traits::CanBusFrame;
 
 pub const WHEEL_CAN_TIMEOUT_US: u32 = 500_000;
-pub const JOINT_STALE_TIMEOUT_US: u64 = 200_000;
-/// Periodic Vbus sweep cadence at idle/normal control (once at boot, then every 2s, or 1s below 46V).
+pub const JOINT_STALE_TIMEOUT_US: u64 = 350_000;
+const TYPE21_FAULT_HOLD_US: u64 = 500_000;
+/// Periodic Vbus sweep cadence at idle/normal control (once at boot, then every 2s, or 200ms below 46V).
 pub const VBUS_POLL_INTERVAL_US: u64 = 2_000_000;
-pub const VBUS_LOW_POLL_INTERVAL_US: u64 = 1_000_000;
+pub const VBUS_LOW_POLL_INTERVAL_US: u64 = 200_000;
 /// Jump-only continuous Vbus sweep interval (0 = enqueue next motor each 200 Hz tick, 12.5 Hz/motor = 200 Hz bus sample).
 pub const VBUS_HIGH_RATE_POLL_INTERVAL_US: u64 = 0;
 pub const VBUS_LOW_POLL_THRESHOLD_V: f32 = 46.0;
@@ -238,6 +239,8 @@ pub struct SocketCanCore {
     vbus_sweep_remaining: usize,
     vbus_next_sweep_us: u64,
     vbus_high_rate: bool,
+    offline_report_next_us: [u64; NUM_JOINTS],
+    fault_last_seen_us: [u64; NUM_JOINTS],
     seq: u64,
     imu: ImuState,
     joints: [JointFeedback; NUM_JOINTS],
@@ -258,6 +261,8 @@ impl SocketCanCore {
             vbus_sweep_remaining: NUM_JOINTS,
             vbus_next_sweep_us: 0,
             vbus_high_rate: false,
+            offline_report_next_us: [0; NUM_JOINTS],
+            fault_last_seen_us: [0; NUM_JOINTS],
             seq: 0,
             imu: ImuState::default(),
             joints: [JointFeedback::default(); NUM_JOINTS],
@@ -362,8 +367,17 @@ impl SocketCanCore {
                     slot.temp_c = m.temperature_c;
                     slot.status_code = m.status_code;
                     slot.error_bits = m.error_bits;
+                    if m.error_bits == 0
+                        && (m.status_code == 0 || m.status_code == 2)
+                        && slot.fault_bits != 0
+                        && now_us.saturating_sub(self.fault_last_seen_us[flat_idx])
+                            > TYPE21_FAULT_HOLD_US
+                    {
+                        slot.fault_bits = 0;
+                    }
                     slot.last_seen_us = now_us;
                     slot.online = true;
+                    self.offline_report_next_us[flat_idx] = 0;
                     if m.status_code == 0 {
                         self.pending_disable_mask &= !(1u16 << flat_idx);
                         self.disable_pending = self.pending_disable_mask != 0;
@@ -410,9 +424,12 @@ impl SocketCanCore {
                             "RobStride Type-21 fault/warning frame"
                         );
                     }
+                    slot.fault_bits = fault_bits;
                     slot.error_bits = folded;
+                    self.fault_last_seen_us[flat_idx] = if fault_bits != 0 { now_us } else { 0 };
                     slot.last_seen_us = now_us;
                     slot.online = true;
+                    self.offline_report_next_us[flat_idx] = 0;
                 }
             }
             RsDecodedState::DeviceId(_) | RsDecodedState::Param { .. } => {}
@@ -480,6 +497,19 @@ impl SocketCanCore {
                         on_tx(CanBusFrame { leg, frame });
                     }
                 }
+                // Auto-recover active reporting for at most 1 previously-seen joint that went stale
+                for idx in 0..NUM_JOINTS {
+                    let j = &self.joints[idx];
+                    if j.last_seen_us > 0 && !j.online && now_us >= self.offline_report_next_us[idx]
+                    {
+                        self.offline_report_next_us[idx] = now_us.saturating_add(500_000);
+                        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+                        if let Ok(frame) = RsEvent::set_reporting(can_id, true).encode() {
+                            on_tx(CanBusFrame { leg, frame });
+                        }
+                        break;
+                    }
+                }
             }
         }
 
@@ -516,6 +546,13 @@ impl SocketCanCore {
     pub fn disable_motors(&mut self, clear_errors: bool) -> Result<Vec<CanBusFrame>> {
         self.motors_enabled = false;
         self.disable_clear_errors = clear_errors;
+        if clear_errors {
+            for j in &mut self.joints {
+                j.error_bits = 0;
+                j.fault_bits = 0;
+            }
+            self.fault_last_seen_us = [0; NUM_JOINTS];
+        }
         if !self.tx_enabled {
             self.disable_pending = false;
             self.pending_disable_mask = 0;
@@ -1212,13 +1249,25 @@ mod linux_hal {
                         libc::MSG_DONTWAIT,
                     )
                 };
-                let sent = if rc > 0 {
-                    (rc as usize).min(batch_len)
+                let (sent, errno) = if rc > 0 {
+                    ((rc as usize).min(batch_len), None)
                 } else {
-                    0
+                    (0, Some(std::io::Error::last_os_error()))
                 };
                 self.tx_frames += sent as u64;
-                self.tx_dropped += (batch_len - sent) as u64;
+                let dropped = batch_len - sent;
+                self.tx_dropped += dropped as u64;
+                if dropped > 0
+                    && (self.tx_dropped == dropped as u64 || self.tx_dropped.is_multiple_of(50))
+                {
+                    tracing::warn!(
+                        ?leg,
+                        dropped,
+                        total_dropped = self.tx_dropped,
+                        errno = ?errno,
+                        "SocketCAN sendmmsg dropped TX frames"
+                    );
+                }
             }
         }
 
@@ -1535,5 +1584,111 @@ mod tests {
         let mut before_2s = 0;
         core.sample_proprio_step(last_us + VBUS_POLL_INTERVAL_US - 10_000, |_| before_2s += 1);
         assert_eq!(before_2s, 0);
+    }
+
+    #[test]
+    fn low_vbus_polls_at_200ms_and_offline_joint_triggers_reporting_recovery() {
+        let (mut core, _) = SocketCanCore::new(true).unwrap();
+
+        // Bring all 16 motors online with low bus voltage (< 46.0V)
+        for idx in 0..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            core.ingest_rx_frame(
+                leg,
+                RsDataFrame {
+                    mode: 0x18,
+                    data2: can_id as u16,
+                    can_id: DEFAULT_HOST_ID,
+                    data1: [0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x2C],
+                }
+                .to_can_frame(),
+                10_000,
+            );
+        }
+        let mut vbus_bytes = [0u8; 8];
+        vbus_bytes[0..2].copy_from_slice(&(RsKey::Vbus as u16).to_le_bytes());
+        vbus_bytes[4..8].copy_from_slice(&44.0_f32.to_le_bytes());
+        core.ingest_rx_frame(
+            LegId::Fr,
+            RsDataFrame {
+                mode: 0x11,
+                data2: 1,
+                can_id: DEFAULT_HOST_ID,
+                data1: vbus_bytes,
+            }
+            .to_can_frame(),
+            10_000,
+        );
+
+        // Drain initial 16-motor boot vbus sweep while keeping heartbeats alive
+        for step in 0..16u64 {
+            let ts = 15_000 + step * 5_000;
+            for idx in 0..NUM_JOINTS {
+                let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+                core.ingest_rx_frame(
+                    leg,
+                    RsDataFrame {
+                        mode: 0x18,
+                        data2: can_id as u16,
+                        can_id: DEFAULT_HOST_ID,
+                        data1: [0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x2C],
+                    }
+                    .to_can_frame(),
+                    ts,
+                );
+            }
+            core.sample_proprio_step(ts, |_| {});
+        }
+        let boot_end_us = 15_000 + 15 * 5_000;
+
+        // Before 200ms: no vbus poll
+        let mut early = 0;
+        core.sample_proprio_step(boot_end_us + VBUS_LOW_POLL_INTERVAL_US - 10_000, |_| {
+            early += 1
+        });
+        assert_eq!(early, 0);
+
+        // At 200ms: next low-vbus sweep begins
+        let mut at_200ms = Vec::new();
+        core.sample_proprio_step(boot_end_us + VBUS_LOW_POLL_INTERVAL_US, |f| {
+            at_200ms.push(f)
+        });
+        assert_eq!(at_200ms.len(), 1);
+        assert_eq!(at_200ms[0].frame, RsEvent::get_vbus(1).encode().unwrap());
+
+        // Refresh 15 joints past 350ms gap while joint 0 (FR hip) stays silent -> triggers set_reporting recovery
+        let stale_check_us =
+            boot_end_us + VBUS_LOW_POLL_INTERVAL_US + JOINT_STALE_TIMEOUT_US + 1_000;
+        for idx in 1..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            core.ingest_rx_frame(
+                leg,
+                RsDataFrame {
+                    mode: 0x18,
+                    data2: can_id as u16,
+                    can_id: DEFAULT_HOST_ID,
+                    data1: [0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x2C],
+                }
+                .to_can_frame(),
+                stale_check_us,
+            );
+        }
+        // Finish any remaining vbus steps first so only recovery is observed cleanly, or assert recovery frame present
+        let mut maint = Vec::new();
+        let p = core.sample_proprio_step(stale_check_us, |f| maint.push(f));
+        assert!(!p.joints[0].online);
+        let expected_rec = RsEvent::set_reporting(1, true).encode().unwrap();
+        assert!(
+            maint
+                .iter()
+                .any(|f| f.leg == LegId::Fr && f.frame == expected_rec),
+            "stale joint 0 must emit set_reporting recovery frame"
+        );
+        // Throttled for 500ms: immediate next tick does not spam recovery
+        let mut maint2 = Vec::new();
+        core.sample_proprio_step(stale_check_us + 5_000, |f| maint2.push(f));
+        assert!(!maint2
+            .iter()
+            .any(|f| f.leg == LegId::Fr && f.frame == expected_rec));
     }
 }

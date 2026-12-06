@@ -39,7 +39,7 @@ const STAND_UP_SETTLE_TIMEOUT_TICKS: usize = 100; // 2.0s @ 50Hz
 
 /// Two-tier 14S battery protection:
 /// - Tier 1 (`44.5V` default, hysteresis release `45.2V`): early low-battery alert for audio/HUD.
-/// - Tier 2 (`43.0V` default, 1.0s debounce): graceful SitDown -> motor disable -> stand lockout
+/// - Tier 2 (`43.0V` default, 3.0s debounce): graceful SitDown -> motor disable -> stand lockout
 ///   before BMS undervoltage cutoff can drop power mid-stand.
 pub const DEFAULT_LOW_VOLTAGE_WARN_V: f32 = 44.5;
 pub const DEFAULT_LOW_VOLTAGE_WARN_CLEAR_V: f32 = 45.2;
@@ -47,8 +47,26 @@ pub const DEFAULT_LOW_VOLTAGE_CRITICAL_V: f32 = 43.0;
 pub const DEFAULT_LOW_VOLTAGE_LOCKOUT_RELEASE_V: f32 = 44.2;
 const LOW_VOLTAGE_WARN_DEBOUNCE_TICKS: usize = 100; // 2.0s continuous @ 50Hz
 const LOW_VOLTAGE_CLEAR_DEBOUNCE_TICKS: usize = 75; // 1.5s continuous @ 50Hz
-const LOW_VOLTAGE_DEBOUNCE_TICKS: usize = 50; // 1.0s continuous @ 50Hz
+const LOW_VOLTAGE_DEBOUNCE_TICKS: usize = 150; // 3.0s continuous @ 50Hz
 const LOW_VOLTAGE_SIT_TIMEOUT_TICKS: usize = 650; // 13.0s @ 50Hz (allows All-Elbow->X flip + X SitDown)
+const REMOTE_LOSS_MAX_BRAKE_TICKS: usize = 125; // 2.5s active wheel braking before SitDown @ 50Hz
+const REMOTE_LOSS_SIT_TIMEOUT_TICKS: usize = 650; // 13.0s max SitDown wait on RF loss @ 50Hz
+const REMOTE_LOSS_HANDSTAND_LAND_UPRIGHT_COS: f64 = 0.85;
+const REMOTE_LOSS_HANDSTAND_LAND_TIMEOUT_TICKS: usize = 200; // 4.0s @ 50Hz
+
+/// Global 200Hz regenerative braking limits (voltage-derated above 53.5V for 14S packs).
+const DEFAULT_WALK_REGEN_POWER_CAP_W: f64 = 900.0;
+const DEFAULT_WALK_REGEN_JOINT_CAP_W: f64 = 300.0;
+const DAMP_REGEN_POWER_CAP_W: f64 = 600.0;
+const DAMP_REGEN_JOINT_CAP_W: f64 = 200.0;
+const REGEN_VBUS_DERATE_START_V: f64 = 53.5;
+const REGEN_VBUS_DERATE_END_V: f64 = 58.0;
+const REGEN_VBUS_DERATE_MIN_SCALE: f64 = 0.25;
+
+/// Asymmetric braking slew rates for locomotion velocity commands (accelerations remain instant).
+const WALK_CMD_MAX_DECEL_VX_MPS2: f64 = 3.5;
+const WALK_CMD_MAX_DECEL_VY_MPS2: f64 = 2.5;
+const WALK_CMD_MAX_DECEL_YAW_RPS2: f64 = 5.0;
 
 /// Level-ground & stationary safety interlock thresholds for 4-wheel StanceFlip (MuJoCo verified <=4.0 deg).
 const STANCE_FLIP_MAX_TILT_SIN: f64 = 0.075; // ~4.3 deg max pitch/roll gravity projection
@@ -302,8 +320,11 @@ impl Default for BroadjumpState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 enum MitDispatchMode {
-    Normal { tilt_guard: doso_safety::TiltGuard },
+    Normal {
+        leg_bounds: Option<([f64; NUM_JOINTS], [f64; NUM_JOINTS])>,
+    },
     ProtectiveDamp,
     Gesture,
 }
@@ -379,7 +400,6 @@ enum TransitionTask {
         wheel_q_des: [f64; 4],
         wheel_virtual_kp: f64,
         wheel_kd: [f64; 4],
-        max_abs_gy: f64,
         landing_min_upright_cos: f64,
         last_tick_us: u64,
         gyro_gravity: [f64; 3],
@@ -427,6 +447,7 @@ pub struct BrainEngine {
     speed_mode: SpeedMode,
     transition_task: Option<TransitionTask>,
     walk_cmd: WalkCommand,
+    ramped_walk_cmd: WalkCommand,
     handstand_cmd: bool,
     handstand_ramped_yaw: f64,
     force_wheel_stop: bool,
@@ -463,6 +484,8 @@ pub struct BrainEngine {
     low_voltage_ticks: usize,
     low_voltage_shutdown_ticks: Option<usize>,
     low_voltage_stand_lockout: bool,
+    remote_loss_shutdown_ticks: Option<usize>,
+    remote_loss_settle_ticks: usize,
     jump_armed_until_us: u64,
     jump_stable_ticks: usize,
     last_jump_completed_us: Option<u64>,
@@ -495,6 +518,7 @@ impl BrainEngine {
             speed_mode: SpeedMode::Normal,
             transition_task: None,
             walk_cmd: WalkCommand::default(),
+            ramped_walk_cmd: WalkCommand::default(),
             handstand_cmd: false,
             handstand_ramped_yaw: 0.0,
             force_wheel_stop: false,
@@ -530,6 +554,8 @@ impl BrainEngine {
             low_voltage_ticks: 0,
             low_voltage_shutdown_ticks: None,
             low_voltage_stand_lockout: false,
+            remote_loss_shutdown_ticks: None,
+            remote_loss_settle_ticks: 0,
             jump_armed_until_us: 0,
             jump_stable_ticks: 0,
             last_jump_completed_us: None,
@@ -558,7 +584,7 @@ impl BrainEngine {
         if let Some(s) = slot {
             self.policies.bind_slot(s, &report.name)?;
         } else if has_jump {
-            self.policies.bind_slot("jump", &report.name)?;
+            self.policies.bind_slot("backflip", &report.name)?;
         }
         self.sync_height_spec();
         Ok(report)
@@ -789,6 +815,7 @@ impl BrainEngine {
                     self.height.target_m = dock_height_m;
                 }
                 self.pending_walk_stand_up = None;
+                self.ramped_walk_cmd = WalkCommand::default();
                 self.fsm = FsmState::Transitioning;
                 let (infer_kp, infer_kd) = self.active_infer_gains();
                 let entry_pose = self.last_commanded_pose.discard_wheels();
@@ -837,6 +864,9 @@ impl BrainEngine {
             bail!("Policy rollback requires Grounded state and disabled motors");
         }
         let prev = self.policies.rollback_slot(slot)?;
+        if slot == "recovery" {
+            self.recovery.set_policy(prev.clone(), true);
+        }
         self.sync_height_spec();
         Ok(prev)
     }
@@ -1006,7 +1036,6 @@ impl BrainEngine {
                 self.latest_proprio.imu.online
             );
         }
-        let limit_rad = self.safety.config().max_leg_joint_rad;
         for (i, j) in self.latest_proprio.joints.iter().enumerate() {
             if j.status_code == 1 || j.status_code == 3 {
                 bail!(
@@ -1014,23 +1043,15 @@ impl BrainEngine {
                     j.status_code
                 );
             }
-            if j.error_bits != 0 {
+            if j.error_bits != 0 || j.fault_bits != 0 {
                 bail!(
-                    "EnableMotors refused: joint {i} active error_bits=0x{:02x}",
-                    j.error_bits
+                    "EnableMotors refused: joint {i} active error_bits=0x{:02x} fault_bits=0x{:08x}",
+                    j.error_bits,
+                    j.fault_bits
                 );
             }
-            if !j.dq.is_finite() || !j.tau.is_finite() {
-                bail!("EnableMotors refused: joint {i} non-finite velocity/torque");
-            }
-            if i < WHEEL_START_INDEX {
-                let (lo, hi) = doso_safety::leg_joint_safety_bounds(i, limit_rad);
-                if !j.q.is_finite() || j.q < lo || j.q > hi {
-                    bail!(
-                        "EnableMotors refused: leg joint {i} position {:.3} rad outside [{lo:.2}, {hi:.2}] rad",
-                        j.q
-                    );
-                }
+            if !j.q.is_finite() || !j.dq.is_finite() || !j.tau.is_finite() {
+                bail!("EnableMotors refused: joint {i} non-finite position/velocity/torque");
             }
         }
         Ok(())
@@ -1046,6 +1067,8 @@ impl BrainEngine {
         self.validate_enable_proprio()?;
         self.safety.enable_motors(self.hal.as_mut())?;
         self.grounded_hold_pose = None;
+        self.remote_loss_shutdown_ticks = None;
+        self.remote_loss_settle_ticks = 0;
         tracing::info!(
             online_mask = format_args!("0x{:04x}", self.latest_proprio.online_mask()),
             "Motors enabled in Grounded state"
@@ -1072,6 +1095,7 @@ impl BrainEngine {
         self.hal.set_vbus_high_rate(false);
         self.arbiter.force_revoke();
         self.walk_cmd = WalkCommand::default();
+        self.ramped_walk_cmd = WalkCommand::default();
         self.handstand_cmd = false;
         self.handstand_ramped_yaw = 0.0;
         self.force_wheel_stop = false;
@@ -1079,6 +1103,8 @@ impl BrainEngine {
         self.pending_walk_stand_up = None;
         self.low_voltage_ticks = 0;
         self.low_voltage_shutdown_ticks = None;
+        self.remote_loss_shutdown_ticks = None;
+        self.remote_loss_settle_ticks = 0;
         self.grounded_hold_pose = None;
         self.last_active_mit = None;
         if self.fsm != FsmState::External && self.fsm != FsmState::Recovery {
@@ -1097,6 +1123,7 @@ impl BrainEngine {
         self.hal.set_vbus_high_rate(false);
         self.arbiter.force_revoke();
         self.walk_cmd = WalkCommand::default();
+        self.ramped_walk_cmd = WalkCommand::default();
         self.handstand_cmd = false;
         self.handstand_ramped_yaw = 0.0;
         self.force_wheel_stop = false;
@@ -1104,6 +1131,8 @@ impl BrainEngine {
         self.pending_walk_stand_up = None;
         self.low_voltage_ticks = 0;
         self.low_voltage_shutdown_ticks = None;
+        self.remote_loss_shutdown_ticks = None;
+        self.remote_loss_settle_ticks = 0;
         self.grounded_hold_pose = None;
         self.last_active_mit = None;
         self.recovery.force_abort();
@@ -1214,6 +1243,7 @@ impl BrainEngine {
         pending_stance_flip_to: Option<String>,
     ) {
         self.walk_cmd = WalkCommand::default();
+        self.ramped_walk_cmd = WalkCommand::default();
         self.handstand_cmd = false;
         self.handstand_ramped_yaw = 0.0;
         self.cancel_broadjump("stand_up");
@@ -1264,6 +1294,7 @@ impl BrainEngine {
         pending_sit_down: bool,
     ) {
         self.walk_cmd = WalkCommand::default();
+        self.ramped_walk_cmd = WalkCommand::default();
         self.handstand_cmd = false;
         self.handstand_ramped_yaw = 0.0;
         self.cancel_broadjump("stance_flip");
@@ -1405,6 +1436,7 @@ impl BrainEngine {
 
     fn begin_sit_down_from(&mut self, start: JointVec16, target: JointVec16, total: usize) {
         self.walk_cmd = WalkCommand::default();
+        self.ramped_walk_cmd = WalkCommand::default();
         self.handstand_cmd = false;
         self.handstand_ramped_yaw = 0.0;
         self.cancel_broadjump("sit_down");
@@ -1583,6 +1615,8 @@ impl BrainEngine {
         self.recovery.force_abort();
         self.external = ExternalSessionState::default();
         self.pending_walk_stand_up = None;
+        self.remote_loss_shutdown_ticks = None;
+        self.remote_loss_settle_ticks = 0;
         self.arbiter.force_revoke();
         self.walk_cmd = WalkCommand::default();
         self.force_wheel_stop = false;
@@ -1606,6 +1640,8 @@ impl BrainEngine {
         self.recovery.force_abort();
         self.external = ExternalSessionState::default();
         self.pending_walk_stand_up = None;
+        self.remote_loss_shutdown_ticks = None;
+        self.remote_loss_settle_ticks = 0;
         if self.fsm == FsmState::Damping
             || (self.fsm == FsmState::Grounded && !self.safety.motor_output_enabled())
         {
@@ -1613,6 +1649,7 @@ impl BrainEngine {
         }
         self.arbiter.force_revoke();
         self.walk_cmd = WalkCommand::default();
+        self.ramped_walk_cmd = WalkCommand::default();
         self.handstand_cmd = false;
         self.handstand_ramped_yaw = 0.0;
         self.force_wheel_stop = false;
@@ -1644,8 +1681,11 @@ impl BrainEngine {
         self.recovery.force_abort();
         self.external = ExternalSessionState::default();
         self.pending_walk_stand_up = None;
+        self.remote_loss_shutdown_ticks = None;
+        self.remote_loss_settle_ticks = 0;
         self.arbiter.force_revoke();
         self.walk_cmd = WalkCommand::default();
+        self.ramped_walk_cmd = WalkCommand::default();
         self.handstand_cmd = false;
         self.handstand_ramped_yaw = 0.0;
         self.force_wheel_stop = false;
@@ -1734,12 +1774,22 @@ impl BrainEngine {
     }
 
     fn tick_low_voltage_protection(&mut self, proprio: &ProprioFrame) {
-        let min_vbus = proprio
-            .joints
-            .iter()
-            .filter(|j| j.online && j.vbus_v.is_finite() && j.vbus_v > 1.0)
-            .map(|j| j.vbus_v)
-            .fold(None::<f32>, |acc, v| Some(acc.map_or(v, |cur| cur.min(v))));
+        let mut vbus_samples = [0.0_f32; NUM_JOINTS];
+        let mut n = 0usize;
+        for j in &proprio.joints {
+            if j.online && j.vbus_v.is_finite() && j.vbus_v > 1.0 {
+                vbus_samples[n] = j.vbus_v;
+                n += 1;
+            }
+        }
+        vbus_samples[..n].sort_by(f32::total_cmp);
+        let pack_vbus = if n == 0 {
+            None
+        } else if n >= 4 {
+            Some(vbus_samples[n / 2])
+        } else {
+            Some(vbus_samples[0])
+        };
 
         // Finish any active graceful low-voltage SitDown -> Grounded -> disable sequence first.
         if let Some(elapsed) = self.low_voltage_shutdown_ticks.as_mut() {
@@ -1751,7 +1801,7 @@ impl BrainEngine {
                 self.low_voltage_shutdown_ticks = None;
                 self.low_voltage_ticks = 0;
             } else if *elapsed >= self.low_voltage_cfg.sit_timeout_ticks {
-                tracing::error!("Low voltage: Grounded timeout (8s), force disabling motors");
+                tracing::error!("Low voltage: Grounded timeout (13s), force disabling motors");
                 let _ = self.disable_motors(false);
                 self.low_voltage_shutdown_ticks = None;
                 self.low_voltage_ticks = 0;
@@ -1761,7 +1811,7 @@ impl BrainEngine {
             return;
         }
 
-        let Some(v) = min_vbus else {
+        let Some(v) = pack_vbus else {
             self.low_voltage_ticks = 0;
             self.low_voltage_warn_ticks = 0;
             self.low_voltage_clear_ticks = 0;
@@ -1861,6 +1911,65 @@ impl BrainEngine {
         }
     }
 
+    fn tick_remote_loss_shutdown(&mut self, proprio: &ProprioFrame) {
+        let Some(elapsed) = self.remote_loss_shutdown_ticks.as_mut() else {
+            return;
+        };
+        if self.fsm == FsmState::Grounded || !self.safety.motor_output_enabled() {
+            if self.safety.motor_output_enabled() {
+                tracing::warn!("YunZhuo signal-loss shutdown reached Grounded; disabling motors");
+                let _ = self.disable_motors(false);
+            }
+            self.remote_loss_shutdown_ticks = None;
+            self.remote_loss_settle_ticks = 0;
+            self.prev_yunzhuo_h = None;
+            self.yunzhuo_h_saw_low = false;
+            return;
+        }
+        if *elapsed >= REMOTE_LOSS_SIT_TIMEOUT_TICKS {
+            tracing::error!("YunZhuo signal-loss SitDown timeout (13s); force disabling motors");
+            let _ = self.disable_motors(false);
+            self.remote_loss_shutdown_ticks = None;
+            self.remote_loss_settle_ticks = 0;
+            self.prev_yunzhuo_h = None;
+            self.yunzhuo_h_saw_low = false;
+            return;
+        }
+        *elapsed += 1;
+        let elapsed_now = *elapsed;
+
+        if self.fsm == FsmState::Walking {
+            self.walk_cmd = WalkCommand::default();
+            self.handstand_cmd = false;
+            let has_handstand = self.active_handstand_spec().is_some();
+            let waiting_handstand_land = has_handstand
+                && (-proprio.imu.projected_gravity[2]) < REMOTE_LOSS_HANDSTAND_LAND_UPRIGHT_COS
+                && elapsed_now < REMOTE_LOSS_HANDSTAND_LAND_TIMEOUT_TICKS;
+            if waiting_handstand_land {
+                self.remote_loss_settle_ticks = 0;
+                return;
+            }
+            if Self::is_walk_settle_stationary(proprio) {
+                self.remote_loss_settle_ticks = self.remote_loss_settle_ticks.saturating_add(1);
+            } else {
+                self.remote_loss_settle_ticks = 0;
+            }
+            let max_brake_ticks = if has_handstand {
+                REMOTE_LOSS_HANDSTAND_LAND_TIMEOUT_TICKS + REMOTE_LOSS_MAX_BRAKE_TICKS
+            } else {
+                REMOTE_LOSS_MAX_BRAKE_TICKS
+            };
+            if (self.remote_loss_settle_ticks >= STAND_UP_SETTLE_REQUIRED_TICKS
+                || elapsed_now >= max_brake_ticks)
+                && self.sit_down().is_err()
+            {
+                self.enter_damp();
+            }
+        } else if self.fsm == FsmState::Standing && self.sit_down().is_err() {
+            self.enter_damp();
+        }
+    }
+
     fn is_proprio_stationary(proprio: &ProprioFrame) -> bool {
         for j in &proprio.joints[..WHEEL_START_INDEX] {
             if !j.dq.is_finite() || j.dq.abs() > DAMP_LEG_VEL_THRESH_RAD_S {
@@ -1883,34 +1992,26 @@ impl BrainEngine {
         &mut self,
         proprio: &ProprioFrame,
         now_us: u64,
-        enforce_tilt: bool,
         leg_bounds: Option<(&[f64; NUM_JOINTS], &[f64; NUM_JOINTS])>,
         cmd: &MitCmd16,
     ) -> std::result::Result<(), doso_safety::SafetyTripReason> {
-        let guard = if enforce_tilt {
-            doso_safety::TiltGuard::Upright
-        } else {
-            doso_safety::TiltGuard::Disabled
-        };
-        self.dispatch_mit_checked_with_tilt(proprio, now_us, guard, leg_bounds, cmd)
-    }
-
-    fn dispatch_mit_checked_with_tilt(
-        &mut self,
-        proprio: &ProprioFrame,
-        now_us: u64,
-        tilt_guard: doso_safety::TiltGuard,
-        leg_bounds: Option<(&[f64; NUM_JOINTS], &[f64; NUM_JOINTS])>,
-        cmd: &MitCmd16,
-    ) -> std::result::Result<(), doso_safety::SafetyTripReason> {
-        // Software 200Hz regenerative braking limiter for Broadjump (guarantees P_regen <= 1,050 W total
-        // and <= 350 W/motor so a full 53 V 14S LiPo never trips RS04 60 V hardware overVoltage).
-        let effective_cmd =
-            if self.fsm == FsmState::Walking && self.active_joystick_jump_spec().is_some() {
-                Self::apply_broadjump_regen_limiter(cmd, proprio, 1_050.0, 350.0)
+        // Software 200Hz dynamic-impedance + half-load torque + regen guard:
+        // uses explicit JoystickJumpSpec for broadjump/runjump, or global voltage-derated walking regen cap.
+        let effective_cmd = if self.fsm == FsmState::Walking {
+            if let Some(spec) = self.active_joystick_jump_spec() {
+                let bj_active = self.broadjump.active_step.is_some();
+                let bj_phase = if let Some(step) = self.broadjump.active_step {
+                    (step as f64 / self.broadjump.total_steps.max(1) as f64).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                Self::apply_broadjump_hw_guard(cmd, proprio, spec, bj_active, bj_phase, leg_bounds)
             } else {
-                *cmd
-            };
+                Self::apply_walking_regen_guard(cmd, proprio, leg_bounds)
+            }
+        } else {
+            *cmd
+        };
         if self.is_broadjump_active() {
             let trace_step = self.broadjump.active_step.unwrap_or(0) as u16;
             let in_blend = self.broadjump.pending_delay_ticks > 0;
@@ -1923,22 +2024,27 @@ impl BrainEngine {
             });
             self.record_jump_trace_sample(now_us, proprio, trace_step, in_blend, trace_q_des);
         }
-        let res = self.safety.filter_and_dispatch_with_tilt(
+        let res = self.safety.filter_and_dispatch(
             self.hal.as_mut(),
             proprio,
             now_us,
-            tilt_guard,
             leg_bounds,
             &effective_cmd,
         );
         match res {
             Ok(()) => {
-                // Store raw policy cmd so 200Hz sub-ticks re-evaluate regen limiter with fresh proprio.
-                self.last_active_mit = Some((*cmd, MitDispatchMode::Normal { tilt_guard }));
+                // Store raw policy cmd so 200Hz sub-ticks re-evaluate regen limiter and bounds with fresh proprio.
+                self.last_active_mit = Some((
+                    *cmd,
+                    MitDispatchMode::Normal {
+                        leg_bounds: leg_bounds.map(|(lo, hi)| (*lo, *hi)),
+                    },
+                ));
             }
             Err(reason) => {
                 self.arbiter.force_revoke();
                 self.walk_cmd = WalkCommand::default();
+                self.ramped_walk_cmd = WalkCommand::default();
                 self.handstand_cmd = false;
                 self.handstand_ramped_yaw = 0.0;
                 self.force_wheel_stop = false;
@@ -1981,9 +2087,13 @@ impl BrainEngine {
         now_us: u64,
         cmd: &MitCmd16,
     ) -> std::result::Result<(), doso_safety::SafetyTripReason> {
-        let res = self
-            .safety
-            .dispatch_protective_damp(self.hal.as_mut(), proprio, now_us, cmd);
+        let effective_cmd = Self::apply_damp_regen_guard(cmd, proprio);
+        let res = self.safety.dispatch_protective_damp(
+            self.hal.as_mut(),
+            proprio,
+            now_us,
+            &effective_cmd,
+        );
         match res {
             Ok(()) => {
                 self.last_active_mit = Some((*cmd, MitDispatchMode::ProtectiveDamp));
@@ -1995,6 +2105,9 @@ impl BrainEngine {
                 );
                 self.arbiter.force_revoke();
                 self.walk_cmd = WalkCommand::default();
+                self.ramped_walk_cmd = WalkCommand::default();
+                self.handstand_cmd = false;
+                self.handstand_ramped_yaw = 0.0;
                 self.force_wheel_stop = false;
                 self.transition_task = None;
                 self.grounded_hold_pose = None;
@@ -2082,6 +2195,7 @@ impl BrainEngine {
                 }
                 self.walk_entry_pose = self.last_commanded_pose.discard_wheels();
                 self.walk_entry_frame = 0;
+                self.ramped_walk_cmd = WalkCommand::default();
                 self.handstand_ramped_yaw = 0.0;
             } else {
                 // Body-height policy is already running continuously in Standing: keep raw action
@@ -2249,10 +2363,7 @@ impl BrainEngine {
         let lim = self.active_command_limits();
         let hs_spec = self.active_handstand_spec();
         let bj_spec = self.active_joystick_jump_spec();
-        let (vx_max, vy_max) = match self.speed_mode {
-            SpeedMode::Normal => (lim.vx_max, lim.vy_max),
-            SpeedMode::High => (2.5, 2.5),
-        };
+        let (vx_max, vy_max) = self.effective_xy_limits(lim, self.speed_mode);
         let yaw_max = self.effective_yaw_limit(lim, self.speed_mode, self.handstand_cmd);
         let pad_vx = if pad.active {
             shape_signed_command(pad.ly, 0.10, lim.forward_min, vx_max)
@@ -2273,7 +2384,8 @@ impl BrainEngine {
             && (pad.lx.abs() > 0.10
                 || pad.ly.abs() > 0.10
                 || pad.rx.abs() > 0.10
-                || pad.ry.abs() > 0.10);
+                || pad.ry.abs() > 0.10
+                || pad_yaw.abs() > 0.0);
         self.latest_remote_snapshot = RemoteStickSnapshot {
             active: pad.active,
             stick_active,
@@ -2294,10 +2406,25 @@ impl BrainEngine {
 
         // Physical remote preemption & rising-edge closed-loop actions (highest priority on real activity)
         if pad.active {
+            if pad.h_enabled == Some(true)
+                && self.remote_loss_shutdown_ticks.is_some()
+                && self.safety.motor_output_enabled()
+                && matches!(self.fsm, FsmState::Walking | FsmState::Standing)
+            {
+                self.remote_loss_shutdown_ticks = None;
+                self.remote_loss_settle_ticks = 0;
+                self.prev_yunzhuo_h = Some(true);
+                tracing::info!(
+                    fsm = ?self.fsm,
+                    "YunZhuo signal recovered during safe brake; resuming control"
+                );
+            }
             if let Some(h) = pad.h_enabled {
                 if !h {
                     self.yunzhuo_h_saw_low = true;
-                    if self.prev_yunzhuo_h == Some(true) {
+                    if self.prev_yunzhuo_h == Some(true)
+                        || self.remote_loss_shutdown_ticks.is_some()
+                    {
                         tracing::info!(
                             "YunZhuo H falling edge -> releasing control and disabling motors"
                         );
@@ -2463,6 +2590,7 @@ impl BrainEngine {
                         }
                         self.walk_entry_pose = self.last_commanded_pose.discard_wheels();
                         self.walk_entry_frame = 0;
+                        self.ramped_walk_cmd = WalkCommand::default();
                         self.handstand_ramped_yaw = 0.0;
                         self.force_wheel_stop = false;
                         self.handstand_cmd = true;
@@ -2515,27 +2643,37 @@ impl BrainEngine {
                 }
             }
         } else {
-            // Match legacy Dart `safeEnableRequests` + `hardStopDog`:
-            // losing an active YunZhuo link (>150ms watchdog or disconnect) while H was high
-            // hard-stops walking and revokes motor enable (requiring H low -> high on recovery).
+            // Losing an active YunZhuo link (>500ms watchdog or disconnect) while H was high:
+            // actively brake wheels and gracefully SitDown before disabling motors instead of dropping mid-walk.
             // Never disrupt an active gRPC session when an idle (H=false) receiver disconnects.
             if self.prev_yunzhuo_h == Some(true) {
-                tracing::warn!(
-                    fsm = ?self.fsm,
-                    "YunZhuo signal lost (>150ms) while H was active; hard-stopping and disabling motors"
-                );
-                if self.fsm == FsmState::Walking {
-                    self.walk_cmd = WalkCommand::default();
-                    self.force_wheel_stop = true;
-                }
                 self.arbiter.release_yunzhuo();
-                if let Err(err) = self.disable_motors(false) {
-                    tracing::warn!(error = %err, "YunZhuo loss disable_motors failed");
+                self.cancel_broadjump("remote_lost");
+                self.walk_cmd = WalkCommand::default();
+                self.handstand_cmd = false;
+                self.handstand_ramped_yaw = 0.0;
+                self.prev_yunzhuo_h = None;
+                self.yunzhuo_h_saw_low = false;
+                if self.fsm == FsmState::Grounded || !self.safety.motor_output_enabled() {
+                    tracing::warn!(
+                        fsm = ?self.fsm,
+                        "YunZhuo signal lost (>500ms) while Grounded/disabled; ensuring motors disabled"
+                    );
+                    if let Err(err) = self.disable_motors(false) {
+                        tracing::warn!(error = %err, "YunZhuo loss disable_motors failed");
+                    }
+                } else {
+                    tracing::warn!(
+                        fsm = ?self.fsm,
+                        "YunZhuo signal lost (>500ms) while H was active; braking to graceful SitDown before disabling motors"
+                    );
+                    self.remote_loss_shutdown_ticks = Some(0);
+                    self.remote_loss_settle_ticks = 0;
                 }
             } else if self.arbiter.owner() == ControlOwner::Yunzhuo {
                 tracing::warn!(
                     fsm = ?self.fsm,
-                    "Remote input lost (>150ms) while owning ControlArbiter; hard-stopping"
+                    "Remote input lost (>500ms) while owning ControlArbiter; hard-stopping"
                 );
                 if self.fsm == FsmState::Walking {
                     self.walk_cmd = WalkCommand::default();
@@ -2586,7 +2724,7 @@ impl BrainEngine {
             }
             if let Some(cmd) = self.external.latest_cmd {
                 let (pose, kp, kd) = Self::extract_cmd_vectors(&cmd);
-                let _ = self.dispatch_mit_checked(&proprio, now_us, false, None, &cmd);
+                let _ = self.dispatch_mit_checked(&proprio, now_us, None, &cmd);
                 if is_policy_tick {
                     self.last_commanded_pose = pose;
                     self.record_history(now_us, &proprio, prev_action, pose, kp, kd, Vec::new());
@@ -2619,8 +2757,7 @@ impl BrainEngine {
                             Ok(Some(cmd)) => {
                                 let (pose, kp, kd) = Self::extract_cmd_vectors(&cmd);
                                 self.last_commanded_pose = pose;
-                                let _ =
-                                    self.dispatch_mit_checked(&proprio, now_us, false, None, &cmd);
+                                let _ = self.dispatch_mit_checked(&proprio, now_us, None, &cmd);
                                 self.record_history(
                                     now_us,
                                     &proprio,
@@ -2749,7 +2886,7 @@ impl BrainEngine {
                 }) = &self.transition_task
                 {
                     let cmd = controller.build_mit_cmd(wheel_q_rel);
-                    let _ = self.dispatch_mit_checked(&proprio, now_us, true, None, &cmd);
+                    let _ = self.dispatch_mit_checked(&proprio, now_us, None, &cmd);
                     return;
                 }
                 if let Some(TransitionTask::MotionJump {
@@ -2759,7 +2896,6 @@ impl BrainEngine {
                     wheel_q_des,
                     wheel_virtual_kp,
                     wheel_kd,
-                    max_abs_gy,
                     peak_leg_tau_nm,
                     peak_wheel_tau_nm,
                     min_upright_cos,
@@ -2773,7 +2909,6 @@ impl BrainEngine {
                             let wheel_q_des = *wheel_q_des;
                             let wheel_virtual_kp = *wheel_virtual_kp;
                             let wheel_kd = *wheel_kd;
-                            let max_abs_gy = *max_abs_gy;
                             let metrics = (*peak_leg_tau_nm, *peak_wheel_tau_nm, *min_upright_cos);
                             for w in 0..4 {
                                 let kd_w = wheel_kd[w].max(1e-3);
@@ -2793,13 +2928,9 @@ impl BrainEngine {
                                 false,
                                 trace_q_des,
                             );
-                            if let Err(reason) = self.dispatch_mit_checked_with_tilt(
-                                &proprio,
-                                now_us,
-                                doso_safety::TiltGuard::MotionJumpEnvelope { max_abs_gy },
-                                None,
-                                &cmd,
-                            ) {
+                            if let Err(reason) =
+                                self.dispatch_mit_checked(&proprio, now_us, None, &cmd)
+                            {
                                 self.set_last_jump_summary(
                                     now_us,
                                     metrics,
@@ -2815,10 +2946,9 @@ impl BrainEngine {
                         MitDispatchMode::ProtectiveDamp => {
                             let _ = self.dispatch_protective_damp_checked(&proprio, now_us, &cmd);
                         }
-                        MitDispatchMode::Normal { tilt_guard } => {
-                            let _ = self.dispatch_mit_checked_with_tilt(
-                                &proprio, now_us, tilt_guard, None, &cmd,
-                            );
+                        MitDispatchMode::Normal { leg_bounds } => {
+                            let b_ref = leg_bounds.as_ref().map(|(lo, hi)| (lo, hi));
+                            let _ = self.dispatch_mit_checked(&proprio, now_us, b_ref, &cmd);
                         }
                         MitDispatchMode::Gesture => {
                             let _ = self.dispatch_gesture_checked(&proprio, now_us, &cmd);
@@ -2831,6 +2961,7 @@ impl BrainEngine {
 
         // 3. 50Hz Built-in FSM transitions & Locomotion
         self.tick_low_voltage_protection(&proprio);
+        self.tick_remote_loss_shutdown(&proprio);
         self.update_jump_stable_ticks(&proprio);
         let rising_fast = matches!(
             self.transition_task,
@@ -2869,7 +3000,7 @@ impl BrainEngine {
                     if let Some(hold) = self.grounded_hold_pose {
                         self.last_commanded_pose = hold;
                         let cmd = MitCmd16::from_action_and_gains(&hold, &stand_kp, &stand_kd);
-                        let _ = self.dispatch_mit_checked(&proprio, now_us, false, None, &cmd);
+                        let _ = self.dispatch_mit_checked(&proprio, now_us, None, &cmd);
                         self.record_history(
                             now_us,
                             &proprio,
@@ -2926,7 +3057,7 @@ impl BrainEngine {
                             self.last_commanded_pose = pose;
                             let cmd = MitCmd16::from_action_and_gains(&pose, &stand_kp, &stand_kd);
                             if self
-                                .dispatch_mit_checked(&proprio, now_us, false, None, &cmd)
+                                .dispatch_mit_checked(&proprio, now_us, None, &cmd)
                                 .is_ok()
                             {
                                 self.maybe_log_trace10(&proprio, &pose, &stand_kp, &stand_kd);
@@ -3023,7 +3154,7 @@ impl BrainEngine {
                             let (pose_vec, kp_vec, kd_vec) = Self::extract_cmd_vectors(&cmd);
                             self.last_commanded_pose = pose_vec;
                             if self
-                                .dispatch_mit_checked(&proprio, now_us, true, None, &cmd)
+                                .dispatch_mit_checked(&proprio, now_us, None, &cmd)
                                 .is_ok()
                             {
                                 self.maybe_log_trace10(&proprio, &pose_vec, &kp_vec, &kd_vec);
@@ -3100,7 +3231,7 @@ impl BrainEngine {
                             self.last_commanded_pose = pose;
                             let cmd = MitCmd16::from_action_and_gains(&pose, &stand_kp, &stand_kd);
                             if self
-                                .dispatch_mit_checked(&proprio, now_us, false, None, &cmd)
+                                .dispatch_mit_checked(&proprio, now_us, None, &cmd)
                                 .is_ok()
                             {
                                 self.maybe_log_trace10(&proprio, &pose, &stand_kp, &stand_kd);
@@ -3274,20 +3405,27 @@ impl BrainEngine {
                                         bh_cmd,
                                         false,
                                     );
-                                    if let Ok(out) = pkg.step(&ctx) {
-                                        step_out = Some((out.target_action, bounds));
+                                    match pkg.step(&ctx) {
+                                        Ok(out) => step_out = Some((out.target_action, bounds)),
+                                        Err(err) => {
+                                            tracing::error!(
+                                                profile = pkg.graph.manifest().name.as_str(),
+                                                error = %err,
+                                                "ProfileSwitch policy inference failed; entering Damping"
+                                            );
+                                        }
                                     }
                                 }
                                 if let Some((raw_target, bounds)) = step_out {
-                                    let (pose, kp, kd) =
+                                    let (mut pose, kp, kd) =
                                         self.height.apply_handover(raw_target, infer_kp, infer_kd);
+                                    Self::clamp_pose_to_bounds(&mut pose, &bounds);
                                     self.last_commanded_pose = pose;
                                     let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
                                     if self
                                         .dispatch_mit_checked(
                                             &proprio,
                                             now_us,
-                                            true,
                                             Some((&bounds.0, &bounds.1)),
                                             &cmd,
                                         )
@@ -3431,10 +3569,11 @@ impl BrainEngine {
                                 self.last_commanded_pose = pose;
                                 let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
                                 if self
-                                    .dispatch_mit_checked(&proprio, now_us, true, None, &cmd)
+                                    .dispatch_mit_checked(&proprio, now_us, None, &cmd)
                                     .is_ok()
                                 {
                                     if *step >= *total {
+                                        self.ramped_walk_cmd = WalkCommand::default();
                                         self.fsm = FsmState::Standing;
                                         tracing::info!(
                                             profile = %target_profile,
@@ -3474,20 +3613,27 @@ impl BrainEngine {
                                     bh_cmd,
                                     false,
                                 );
-                                if let Ok(out) = pkg.step(&ctx) {
-                                    step_out = Some((out.target_action, bounds));
+                                match pkg.step(&ctx) {
+                                    Ok(out) => step_out = Some((out.target_action, bounds)),
+                                    Err(err) => {
+                                        tracing::error!(
+                                            profile = pkg.graph.manifest().name.as_str(),
+                                            error = %err,
+                                            "HeightRiseThenSit policy inference failed; entering Damping"
+                                        );
+                                    }
                                 }
                             }
                             if let Some((raw_target, bounds)) = step_out {
-                                let (pose, kp, kd) =
+                                let (mut pose, kp, kd) =
                                     self.height.apply_handover(raw_target, infer_kp, infer_kd);
+                                Self::clamp_pose_to_bounds(&mut pose, &bounds);
                                 self.last_commanded_pose = pose;
                                 let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
                                 if self
                                     .dispatch_mit_checked(
                                         &proprio,
                                         now_us,
-                                        true,
                                         Some((&bounds.0, &bounds.1)),
                                         &cmd,
                                     )
@@ -3564,7 +3710,6 @@ impl BrainEngine {
                             wheel_q_des,
                             wheel_virtual_kp,
                             wheel_kd,
-                            max_abs_gy,
                             landing_min_upright_cos,
                             gyro_gravity,
                             peak_leg_tau_nm,
@@ -3644,12 +3789,9 @@ impl BrainEngine {
                                             false,
                                             target_action.0,
                                         );
-                                        match self.dispatch_mit_checked_with_tilt(
+                                        match self.dispatch_mit_checked(
                                             &proprio,
                                             now_us,
-                                            doso_safety::TiltGuard::MotionJumpEnvelope {
-                                                max_abs_gy: *max_abs_gy,
-                                            },
                                             Some((&bounds.0, &bounds.1)),
                                             &cmd,
                                         ) {
@@ -3788,8 +3930,7 @@ impl BrainEngine {
                                     true,
                                     pose.0,
                                 );
-                                match self.dispatch_mit_checked(&proprio, now_us, true, None, &cmd)
-                                {
+                                match self.dispatch_mit_checked(&proprio, now_us, None, &cmd) {
                                     Ok(()) => {
                                         if *blend_step >= *blend_total {
                                             self.walk_cmd = WalkCommand::default();
@@ -3866,19 +4007,26 @@ impl BrainEngine {
                             bh_cmd,
                             false,
                         );
-                        if let Ok(out) = pkg.step(&ctx) {
-                            height_step = Some((out.target_action, bounds));
+                        match pkg.step(&ctx) {
+                            Ok(out) => height_step = Some((out.target_action, bounds)),
+                            Err(err) => {
+                                tracing::error!(
+                                    profile = pkg.graph.manifest().name.as_str(),
+                                    error = %err,
+                                    "Body-height policy inference failed in Standing; holding last pose"
+                                );
+                            }
                         }
                     }
                     if let Some((raw_target, bounds)) = height_step {
-                        let (pose, kp, kd) =
+                        let (mut pose, kp, kd) =
                             self.height.apply_handover(raw_target, infer_kp, infer_kd);
+                        Self::clamp_pose_to_bounds(&mut pose, &bounds);
                         self.last_commanded_pose = pose;
                         let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
                         let _ = self.dispatch_mit_checked(
                             &proprio,
                             now_us,
-                            true,
                             Some((&bounds.0, &bounds.1)),
                             &cmd,
                         );
@@ -3896,7 +4044,7 @@ impl BrainEngine {
                 }
                 let pose = self.last_commanded_pose;
                 let cmd = MitCmd16::from_action_and_gains(&pose, &stand_kp, &stand_kd);
-                let _ = self.dispatch_mit_checked(&proprio, now_us, true, None, &cmd);
+                let _ = self.dispatch_mit_checked(&proprio, now_us, None, &cmd);
                 self.record_history(
                     now_us,
                     &proprio,
@@ -3956,17 +4104,18 @@ impl BrainEngine {
                     return;
                 }
 
+                let step_dt = self
+                    .policies
+                    .active()
+                    .map(|p| p.graph.manifest().model.step_dt_s)
+                    .unwrap_or(0.02);
                 let mut walk_cmd = self.walk_cmd;
-                if let Some(hs) = self.active_handstand_spec() {
+                let hs_spec = self.active_handstand_spec();
+                if let Some(hs) = hs_spec {
                     let lim = self.active_command_limits();
                     let cap = self.effective_yaw_limit(lim, self.speed_mode, self.handstand_cmd);
                     walk_cmd.yaw = walk_cmd.yaw.clamp(-cap, cap);
                     if hs.yaw_ramp_s > 0.0 {
-                        let step_dt = self
-                            .policies
-                            .active()
-                            .map(|p| p.graph.manifest().model.step_dt_s)
-                            .unwrap_or(0.02);
                         let max_step = (cap / hs.yaw_ramp_s) * step_dt;
                         self.handstand_ramped_yaw +=
                             (walk_cmd.yaw - self.handstand_ramped_yaw).clamp(-max_step, max_step);
@@ -3980,12 +4129,35 @@ impl BrainEngine {
                 } else {
                     self.handstand_ramped_yaw = 0.0;
                 }
+                if self.force_wheel_stop {
+                    self.ramped_walk_cmd = WalkCommand::default();
+                } else {
+                    self.ramped_walk_cmd.vx = Self::slew_limit_decel(
+                        self.ramped_walk_cmd.vx,
+                        walk_cmd.vx,
+                        WALK_CMD_MAX_DECEL_VX_MPS2 * step_dt,
+                    );
+                    self.ramped_walk_cmd.vy = Self::slew_limit_decel(
+                        self.ramped_walk_cmd.vy,
+                        walk_cmd.vy,
+                        WALK_CMD_MAX_DECEL_VY_MPS2 * step_dt,
+                    );
+                    self.ramped_walk_cmd.yaw = if hs_spec.is_some() {
+                        walk_cmd.yaw
+                    } else {
+                        Self::slew_limit_decel(
+                            self.ramped_walk_cmd.yaw,
+                            walk_cmd.yaw,
+                            WALK_CMD_MAX_DECEL_YAW_RPS2 * step_dt,
+                        )
+                    };
+                }
+                let policy_walk_cmd = self.ramped_walk_cmd;
                 let handstand_val = if self.handstand_cmd { 1.0 } else { 0.0 };
                 let bj_cmd_vec = self.advance_broadjump_tick(now_us);
                 let entry_pose = self.walk_entry_pose;
                 let entry_frame = self.walk_entry_frame;
                 let force_wheel_stop = self.force_wheel_stop;
-                let walk_tilt_guard = self.active_walking_tilt_guard();
                 let mut bounds_opt: Option<([f64; NUM_JOINTS], [f64; NUM_JOINTS])> = None;
                 let mut target_opt: Option<JointVec16> = None;
                 let mut obs_vec: Vec<f64> = Vec::new();
@@ -4001,37 +4173,49 @@ impl BrainEngine {
                     bounds_opt = Some((lower, upper));
                     let ctx = PolicyEvalContext::from_proprio(
                         &proprio,
-                        walk_cmd,
+                        policy_walk_cmd,
                         bh_cmd,
                         force_wheel_stop,
                     )
                     .with_handstand_cmd(handstand_val)
                     .with_joystick_jump_cmd(bj_cmd_vec);
-                    if let Ok(out) = pkg.step(&ctx) {
-                        obs_vec = pkg.graph.packed_input_f64(0).to_vec();
-                        let mut blended =
-                            blend_walk_entry(&entry_pose, &out.target_action, entry_frame, 25);
-                        if let Some(max_delta) = max_leg_delta {
-                            for i in 0..WHEEL_START_INDEX {
-                                let prev = self.last_commanded_pose.0[i];
-                                blended.0[i] =
-                                    prev + (blended.0[i] - prev).clamp(-max_delta, max_delta);
+                    match pkg.step(&ctx) {
+                        Ok(out) => {
+                            obs_vec = pkg.graph.packed_input_f64(0).to_vec();
+                            let mut blended =
+                                blend_walk_entry(&entry_pose, &out.target_action, entry_frame, 25);
+                            if let Some(max_delta) = max_leg_delta {
+                                for i in 0..WHEEL_START_INDEX {
+                                    let prev = self.last_commanded_pose.0[i];
+                                    blended.0[i] =
+                                        prev + (blended.0[i] - prev).clamp(-max_delta, max_delta);
+                                }
                             }
+                            for i in 0..NUM_JOINTS {
+                                blended.0[i] = blended.0[i].clamp(lower[i], upper[i]);
+                            }
+                            if force_wheel_stop {
+                                blended = blended.discard_wheels();
+                            }
+                            target_opt = Some(blended);
+                            self.walk_entry_frame = self.walk_entry_frame.saturating_add(1);
                         }
-                        for i in 0..NUM_JOINTS {
-                            blended.0[i] = blended.0[i].clamp(lower[i], upper[i]);
+                        Err(err) => {
+                            tracing::error!(
+                                profile = pkg.graph.manifest().name.as_str(),
+                                error = %err,
+                                "Walking policy inference failed; entering Damping"
+                            );
                         }
-                        if force_wheel_stop {
-                            blended = blended.discard_wheels();
-                        }
-                        target_opt = Some(blended);
-                        self.walk_entry_frame = self.walk_entry_frame.saturating_add(1);
                     }
                 }
 
                 if let Some(blended) = target_opt {
                     let (mut pose, kp, kd) =
                         self.height.apply_handover(blended, infer_kp, infer_kd);
+                    if let Some(ref b) = bounds_opt {
+                        Self::clamp_pose_to_bounds(&mut pose, b);
+                    }
                     if force_wheel_stop {
                         pose = pose.discard_wheels();
                     }
@@ -4039,13 +4223,7 @@ impl BrainEngine {
                     let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
                     let b_ref = bounds_opt.as_ref().map(|(l, u)| (l, u));
                     if self
-                        .dispatch_mit_checked_with_tilt(
-                            &proprio,
-                            now_us,
-                            walk_tilt_guard,
-                            b_ref,
-                            &cmd,
-                        )
+                        .dispatch_mit_checked(&proprio, now_us, b_ref, &cmd)
                         .is_ok()
                     {
                         self.maybe_log_trace10(&proprio, &pose, &kp, &kd);
@@ -4142,6 +4320,12 @@ impl BrainEngine {
         self.history_seq = self.history_seq.wrapping_add(1);
     }
 
+    fn clamp_pose_to_bounds(pose: &mut JointVec16, bounds: &JointBounds) {
+        for ((p, &lo), &hi) in pose.0.iter_mut().zip(bounds.0.iter()).zip(bounds.1.iter()) {
+            *p = p.clamp(lo, hi);
+        }
+    }
+
     fn extract_cmd_vectors(cmd: &MitCmd16) -> (JointVec16, JointVec16, JointVec16) {
         let pose = JointVec16(std::array::from_fn(|i| {
             if i < WHEEL_START_INDEX {
@@ -4161,6 +4345,12 @@ impl BrainEngine {
             .and_then(|p| p.graph.manifest().capabilities.handstand)
     }
 
+    pub fn active_climb_spec(&self) -> Option<doso_policy::ClimbSpec> {
+        self.policies
+            .active()
+            .and_then(|p| p.graph.manifest().capabilities.climb)
+    }
+
     pub fn active_joystick_jump_spec(&self) -> Option<JoystickJumpSpec> {
         self.policies
             .active()
@@ -4171,12 +4361,73 @@ impl BrainEngine {
         self.broadjump.active_step.is_some() || self.broadjump.pending_delay_ticks > 0
     }
 
-    fn apply_broadjump_regen_limiter(
+    fn broadjump_soft_factor(active: bool, phase: f64) -> f64 {
+        if !active || !(0.34..0.74).contains(&phase) {
+            return 0.0;
+        }
+        if phase < 0.42 {
+            let u = ((phase - 0.34) / 0.08).clamp(0.0, 1.0);
+            return 0.5 * (1.0 - (std::f64::consts::PI * u).cos());
+        }
+        if phase <= 0.58 {
+            return 1.0;
+        }
+        let u = ((phase - 0.58) / 0.16).clamp(0.0, 1.0);
+        0.5 * (1.0 + (std::f64::consts::PI * u).cos())
+    }
+
+    fn slew_limit_decel(prev: f64, target: f64, max_step: f64) -> f64 {
+        if prev.abs() > 1e-6 && (target * prev < 0.0 || target.abs() < prev.abs()) {
+            let next = prev + (target - prev).clamp(-max_step, max_step);
+            if target == 0.0 && next.abs() < 1e-9 {
+                0.0
+            } else {
+                next
+            }
+        } else {
+            target
+        }
+    }
+
+    fn vbus_regen_scale(proprio: &ProprioFrame) -> f64 {
+        let mut vbus_peak = 0.0_f64;
+        for j in &proprio.joints {
+            if j.online && j.vbus_v.is_finite() {
+                let v = f64::from(j.vbus_v);
+                if (20.0..=70.0).contains(&v) {
+                    vbus_peak = vbus_peak.max(v);
+                }
+            }
+        }
+        if vbus_peak <= REGEN_VBUS_DERATE_START_V {
+            return 1.0;
+        }
+        let span = (REGEN_VBUS_DERATE_END_V - REGEN_VBUS_DERATE_START_V).max(1e-3);
+        let u = ((vbus_peak - REGEN_VBUS_DERATE_START_V) / span).clamp(0.0, 1.0);
+        (1.0 - u * (1.0 - REGEN_VBUS_DERATE_MIN_SCALE)).clamp(REGEN_VBUS_DERATE_MIN_SCALE, 1.0)
+    }
+
+    fn apply_walking_regen_guard(
         cmd: &MitCmd16,
         proprio: &ProprioFrame,
-        p_cap_w: f64,
-        p_jnt_cap_w: f64,
+        leg_bounds: Option<(&[f64; NUM_JOINTS], &[f64; NUM_JOINTS])>,
     ) -> MitCmd16 {
+        let spec = JoystickJumpSpec {
+            dynamic_landing_impedance: false,
+            axis_torque_caps_nm: None,
+            motor_power_cap_w: None,
+            regen_power_cap_w: DEFAULT_WALK_REGEN_POWER_CAP_W,
+            regen_joint_cap_w: DEFAULT_WALK_REGEN_JOINT_CAP_W,
+            ..JoystickJumpSpec::default()
+        };
+        Self::apply_broadjump_hw_guard(cmd, proprio, spec, false, 0.0, leg_bounds)
+    }
+
+    fn apply_damp_regen_guard(cmd: &MitCmd16, proprio: &ProprioFrame) -> MitCmd16 {
+        let mut out = *cmd;
+        let vbus_scale = Self::vbus_regen_scale(proprio);
+        let p_cap_w = DAMP_REGEN_POWER_CAP_W * vbus_scale;
+        let p_jnt_cap_w = DAMP_REGEN_JOINT_CAP_W * vbus_scale;
         let mut tau = [0.0_f64; NUM_JOINTS];
         let mut p_neg = [0.0_f64; NUM_JOINTS];
         let mut p_tot = 0.0_f64;
@@ -4185,9 +4436,9 @@ impl BrainEngine {
             let j = &proprio.joints[i];
             let q = if j.q.is_finite() { j.q } else { 0.0 };
             let dq = if j.dq.is_finite() { j.dq } else { 0.0 };
-            let t = &cmd.0[i];
+            let t = &out.0[i];
             let tau_i = if i < WHEEL_START_INDEX {
-                (t.kp * (t.q - q) - t.kd * dq).clamp(-120.0, 120.0)
+                t.kp * (t.q - q) - t.kd * dq
             } else {
                 (t.kd * (t.dq - dq)).clamp(-17.0, 17.0)
             };
@@ -4200,7 +4451,7 @@ impl BrainEngine {
             }
         }
         if p_tot <= p_cap_w && p_max <= p_jnt_cap_w {
-            return *cmd;
+            return out;
         }
         let mut scale = [1.0_f64; NUM_JOINTS];
         let mut p_after_j = 0.0_f64;
@@ -4218,7 +4469,6 @@ impl BrainEngine {
                 }
             }
         }
-        let mut out = *cmd;
         for i in 0..NUM_JOINTS {
             if p_neg[i] <= 0.0 || scale[i] >= 1.0 - 1e-9 {
                 continue;
@@ -4227,15 +4477,180 @@ impl BrainEngine {
             let q = if j.q.is_finite() { j.q } else { 0.0 };
             let dq = if j.dq.is_finite() { j.dq } else { 0.0 };
             let tau_safe = tau[i] * scale[i];
-            if i < WHEEL_START_INDEX {
-                if out.0[i].kp > 1e-3 {
-                    out.0[i].q = q + (tau_safe + out.0[i].kd * dq) / out.0[i].kp;
+            if out.0[i].kp <= 1e-3 && out.0[i].dq.abs() < 1e-6 {
+                if dq.abs() > 1e-3 {
+                    let kd_safe = (tau_safe.abs() / dq.abs()).clamp(0.0, out.0[i].kd);
+                    if kd_safe.is_finite() {
+                        out.0[i].kd = kd_safe;
+                    }
                 }
-            } else if out.0[i].kd > 1e-3 {
-                out.0[i].dq = dq + tau_safe / out.0[i].kd;
+            } else if i < WHEEL_START_INDEX && out.0[i].kp > 1e-3 {
+                out.0[i].q = (q + (tau_safe + out.0[i].kd * dq) / out.0[i].kp).clamp(-12.57, 12.57);
+            } else if i >= WHEEL_START_INDEX && out.0[i].kd > 1e-3 {
+                out.0[i].dq = (dq + tau_safe / out.0[i].kd).clamp(-44.0, 44.0);
             }
         }
         out
+    }
+
+    fn apply_broadjump_hw_guard(
+        cmd: &MitCmd16,
+        proprio: &ProprioFrame,
+        spec: JoystickJumpSpec,
+        bj_active: bool,
+        bj_phase: f64,
+        leg_bounds: Option<(&[f64; NUM_JOINTS], &[f64; NUM_JOINTS])>,
+    ) -> MitCmd16 {
+        let mut out = *cmd;
+        if spec.dynamic_landing_impedance {
+            let soft = Self::broadjump_soft_factor(bj_active, bj_phase);
+            if soft > 1e-6 {
+                for i in 0..WHEEL_START_INDEX {
+                    let is_hip = (i % 3) == 0;
+                    let kp_drop = if is_hip { 90.0 - 68.0 } else { 90.0 - 44.0 };
+                    let kd_boost = if is_hip { 8.5 - 6.93 } else { 9.8 - 6.93 };
+                    out.0[i].kp = (out.0[i].kp - soft * kp_drop).clamp(30.0, 120.0);
+                    out.0[i].kd = (out.0[i].kd + soft * kd_boost).clamp(2.0, 15.0);
+                }
+            }
+        }
+        let has_axis_caps = spec.axis_torque_caps_nm.is_some();
+        let axis_caps = spec.axis_torque_caps_nm.unwrap_or([120.0, 120.0, 120.0]);
+        let vbus_scale = Self::vbus_regen_scale(proprio);
+        let p_cap_w = spec.regen_power_cap_w * vbus_scale;
+        let p_jnt_cap_w = spec.regen_joint_cap_w * vbus_scale;
+        let mut tau = [0.0_f64; NUM_JOINTS];
+        let mut torque_clipped = [false; NUM_JOINTS];
+        let mut any_torque_clipped = false;
+        let mut p_neg = [0.0_f64; NUM_JOINTS];
+        let mut p_pos = [0.0_f64; NUM_JOINTS];
+        let mut p_tot = 0.0_f64;
+        let mut p_max = 0.0_f64;
+        let mut p_pos_tot = 0.0_f64;
+        for i in 0..NUM_JOINTS {
+            let j = &proprio.joints[i];
+            let q = if j.q.is_finite() { j.q } else { 0.0 };
+            let dq = if j.dq.is_finite() { j.dq } else { 0.0 };
+            let t = &out.0[i];
+            let tau_i = if i < WHEEL_START_INDEX {
+                let cap_i = axis_caps[i % 3];
+                let raw = t.kp * (t.q - q) - t.kd * dq;
+                if has_axis_caps && raw.abs() > cap_i + 1e-9 {
+                    torque_clipped[i] = true;
+                    any_torque_clipped = true;
+                }
+                raw.clamp(-cap_i, cap_i)
+            } else {
+                (t.kd * (t.dq - dq)).clamp(-17.0, 17.0)
+            };
+            let pn = (-tau_i * dq).max(0.0);
+            let pp = (tau_i * dq).max(0.0);
+            tau[i] = tau_i;
+            p_neg[i] = pn;
+            p_pos[i] = pp;
+            p_tot += pn;
+            p_pos_tot += pp;
+            if pn > p_max {
+                p_max = pn;
+            }
+        }
+        let motor_over = spec.motor_power_cap_w.is_some_and(|cap| p_pos_tot > cap);
+        if !any_torque_clipped && !motor_over && p_tot <= p_cap_w && p_max <= p_jnt_cap_w {
+            return out;
+        }
+        let mut scale = [1.0_f64; NUM_JOINTS];
+        let mut p_after_j = 0.0_f64;
+        for i in 0..NUM_JOINTS {
+            if p_neg[i] > p_jnt_cap_w {
+                scale[i] = (p_jnt_cap_w / p_neg[i]).clamp(0.0, 1.0);
+            }
+            p_after_j += p_neg[i] * scale[i];
+        }
+        if p_after_j > p_cap_w && p_after_j > 1e-6 {
+            let g = (p_cap_w / p_after_j).clamp(0.0, 1.0);
+            for i in 0..NUM_JOINTS {
+                if p_neg[i] > 0.0 {
+                    scale[i] *= g;
+                }
+            }
+        }
+        if let Some(p_mot_cap) = spec.motor_power_cap_w {
+            if p_pos_tot > p_mot_cap && p_pos_tot > 1e-6 {
+                let g_mot = (p_mot_cap / p_pos_tot).clamp(0.0, 1.0);
+                for i in 0..NUM_JOINTS {
+                    if p_pos[i] > 0.0 {
+                        scale[i] *= g_mot;
+                    }
+                }
+            }
+        }
+        for i in 0..NUM_JOINTS {
+            let power_scaled = (p_neg[i] > 0.0 || p_pos[i] > 0.0) && scale[i] < 1.0 - 1e-9;
+            if !torque_clipped[i] && !power_scaled {
+                continue;
+            }
+            let j = &proprio.joints[i];
+            let q = if j.q.is_finite() { j.q } else { 0.0 };
+            let dq = if j.dq.is_finite() { j.dq } else { 0.0 };
+            let tau_safe = tau[i] * scale[i];
+            if i < WHEEL_START_INDEX {
+                if out.0[i].kp > 1e-3 {
+                    let mut q_new = q + (tau_safe + out.0[i].kd * dq) / out.0[i].kp;
+                    if let Some((low, high)) = leg_bounds {
+                        let q_clamped = q_new.clamp(low[i], high[i]);
+                        if p_neg[i] > 0.0 && (q_clamped - q_new).abs() > 1e-9 && dq.abs() > 1e-3 {
+                            // Exact MIT torque recovery on regen joints when q_des saturates against leg_bounds:
+                            // solve kp*(q_clamped - q) - kd_new*dq = tau_safe -> kd_new = (tau_spring - tau_safe) / dq.
+                            let tau_spring = out.0[i].kp * (q_clamped - q);
+                            let kd_exact = (tau_spring - tau_safe) / dq;
+                            if kd_exact.is_finite() {
+                                out.0[i].kd = kd_exact.clamp(0.0, out.0[i].kd);
+                            }
+                        }
+                        q_new = q_clamped;
+                    } else {
+                        q_new = q_new.clamp(-12.57, 12.57);
+                    }
+                    out.0[i].q = q_new;
+                }
+            } else if out.0[i].kd > 1e-3 {
+                let (dq_lo, dq_hi) = leg_bounds
+                    .map(|(low, high)| (low[i].max(-44.0), high[i].min(44.0)))
+                    .unwrap_or((-44.0, 44.0));
+                let dq_new = dq + tau_safe / out.0[i].kd;
+                let dq_clamped = if dq_lo <= dq_hi {
+                    dq_new.clamp(dq_lo, dq_hi)
+                } else {
+                    dq_new.clamp(-44.0, 44.0)
+                };
+                if p_neg[i] > 0.0
+                    && (dq_clamped - dq_new).abs() > 1e-9
+                    && (dq_clamped - dq).abs() > 1e-3
+                {
+                    let kd_exact = tau_safe / (dq_clamped - dq);
+                    if kd_exact.is_finite() {
+                        out.0[i].kd = kd_exact.clamp(0.0, out.0[i].kd);
+                    }
+                }
+                out.0[i].dq = dq_clamped;
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn apply_broadjump_regen_limiter(
+        cmd: &MitCmd16,
+        proprio: &ProprioFrame,
+        p_cap_w: f64,
+        p_jnt_cap_w: f64,
+    ) -> MitCmd16 {
+        let spec = JoystickJumpSpec {
+            regen_power_cap_w: p_cap_w,
+            regen_joint_cap_w: p_jnt_cap_w,
+            ..JoystickJumpSpec::default()
+        };
+        Self::apply_broadjump_hw_guard(cmd, proprio, spec, false, 0.0, None)
     }
 
     fn finalize_broadjump_trace(&mut self, outcome: &str) {
@@ -4283,6 +4698,12 @@ impl BrainEngine {
         let mut y = if dy.is_finite() { dy } else { 0.0 };
         let mx = spec.max_dx_m.max(0.0);
         let my = spec.max_dy_m.max(0.0);
+        // Rolling-cruise mid-run leap policies (`runjump`):
+        // x is forward cruise speed [0, mx] (no reverse leap), y is lateral lane shift [-min(my,0.20), +min(my,0.20)].
+        if spec.is_rolling_cruise() {
+            let ym = my.min(0.20);
+            return (x.clamp(0.0, mx), y.clamp(-ym, ym));
+        }
         if mx <= 1e-6 {
             x = 0.0;
         }
@@ -4409,7 +4830,16 @@ impl BrainEngine {
             .unwrap_or(0.02)
             .max(1e-3);
         let total_steps = (spec.duration_s / step_dt).round().max(1.0) as usize;
-        let (clamped_dx, clamped_dy) = Self::clamp_broadjump_xy(spec, dx, dy);
+        let effective_dx = if spec.is_rolling_cruise()
+            && dx.is_finite()
+            && dx.abs() <= 1e-6
+            && self.walk_cmd.vx > 0.0
+        {
+            self.walk_cmd.vx
+        } else {
+            dx
+        };
+        let (clamped_dx, clamped_dy) = Self::clamp_broadjump_xy(spec, effective_dx, dy);
 
         let delay_ticks = if self.fsm == FsmState::Standing {
             if let Some(pkg) = self.policies.active_mut() {
@@ -4417,6 +4847,7 @@ impl BrainEngine {
             }
             self.walk_entry_pose = self.last_commanded_pose.discard_wheels();
             self.walk_entry_frame = 0;
+            self.ramped_walk_cmd = WalkCommand::default();
             self.force_wheel_stop = false;
             self.fsm = FsmState::Walking;
             spec.entry_settle_ticks
@@ -4453,19 +4884,30 @@ impl BrainEngine {
     }
 
     fn advance_broadjump_tick(&mut self, now_us: u64) -> [f64; 5] {
-        if self.active_joystick_jump_spec().is_none() {
+        let Some(spec) = self.active_joystick_jump_spec() else {
             return [0.0; 5];
-        }
+        };
+        let idle_cmd = if spec.is_rolling_cruise() {
+            [
+                self.walk_cmd.vx.clamp(0.0, spec.max_dx_m),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ]
+        } else {
+            [0.0; 5]
+        };
         if self.broadjump.pending_delay_ticks > 0 {
             self.broadjump.pending_delay_ticks -= 1;
             if self.broadjump.pending_delay_ticks == 0 {
                 self.broadjump.active_step = Some(0);
                 self.broadjump.last_outcome = "running".to_string();
             }
-            return [0.0; 5];
+            return idle_cmd;
         }
         let Some(step) = self.broadjump.active_step else {
-            return [0.0; 5];
+            return idle_cmd;
         };
         let total = self.broadjump.total_steps.max(1);
         if step >= total {
@@ -4477,7 +4919,7 @@ impl BrainEngine {
                 dy = format_args!("{:.3}", self.broadjump.cmd_dy),
                 "Joystick broadjump completed; returned to idle stand"
             );
-            return [0.0; 5];
+            return idle_cmd;
         }
         let phase = (step as f64 / total as f64).clamp(0.0, 1.0);
         let cmd = [
@@ -4502,17 +4944,6 @@ impl BrainEngine {
             self.broadjump.active_step = Some(next_step);
         }
         cmd
-    }
-
-    fn active_walking_tilt_guard(&self) -> doso_safety::TiltGuard {
-        match self.active_handstand_spec() {
-            Some(hs) => doso_safety::TiltGuard::HandstandEnvelope {
-                max_abs_gy: hs.max_abs_gravity_y,
-                min_gx: hs.min_gravity_x,
-                max_gz: hs.max_gravity_z,
-            },
-            None => doso_safety::TiltGuard::Upright,
-        }
     }
 
     pub fn handstand_enabled(&self) -> bool {
@@ -4558,11 +4989,13 @@ impl BrainEngine {
     }
 
     fn jump_policy_entry(&self) -> Option<(String, &MotionJumpSpec, [f64; NUM_JOINTS])> {
-        if let Some(name) = self.policies.slots().get("jump") {
-            if let Some(pkg) = self.policies.get(name) {
-                let manifest = pkg.graph.manifest();
-                if let Some(mj) = &manifest.capabilities.motion_jump {
-                    return Some((name.clone(), mj, manifest.kinematics.standing_pose));
+        for slot in ["backflip", "jump"] {
+            if let Some(name) = self.policies.slots().get(slot) {
+                if let Some(pkg) = self.policies.get(name) {
+                    let manifest = pkg.graph.manifest();
+                    if let Some(mj) = &manifest.capabilities.motion_jump {
+                        return Some((name.clone(), mj, manifest.kinematics.standing_pose));
+                    }
                 }
             }
         }
@@ -4653,7 +5086,7 @@ impl BrainEngine {
                 vbus_min = vbus_min.min(j.vbus_v);
                 vbus_max = vbus_max.max(j.vbus_v);
             }
-            if j.error_bits != 0 {
+            if j.error_bits != 0 || j.fault_bits != 0 {
                 fault_mask |= 1_u16 << i;
             }
             let qi = if j.q.is_finite() { j.q as f32 } else { 0.0 };
@@ -4865,10 +5298,9 @@ impl BrainEngine {
             {
                 reasons.push("joint_stale".to_string());
             }
-            if p.joints
-                .iter()
-                .any(|j| j.error_bits != 0 || j.status_code == 1 || j.status_code == 3)
-            {
+            if p.joints.iter().any(|j| {
+                j.error_bits != 0 || j.fault_bits != 0 || j.status_code == 1 || j.status_code == 3
+            }) {
                 reasons.push("motor_error_or_status".to_string());
             }
             if !max_temp.is_finite() || max_temp > JUMP_MAX_TEMP_C {
@@ -5136,7 +5568,6 @@ impl BrainEngine {
             wheel_q_des: [0.0; 4],
             wheel_virtual_kp: mj.wheel_virtual_kp,
             wheel_kd,
-            max_abs_gy: mj.max_abs_gravity_y,
             landing_min_upright_cos: mj.landing_min_upright_cos,
             last_tick_us: now_us,
             gyro_gravity: init_gyro_gravity,
@@ -5163,12 +5594,27 @@ impl BrainEngine {
             .unwrap_or_default()
     }
 
+    fn effective_xy_limits(&self, lim: CommandLimitsSpec, mode: SpeedMode) -> (f64, f64) {
+        // Body-height and JoystickJump policies are bound to their own trained velocity envelope;
+        // never inflate their command_limits above policy bounds under global SpeedMode::High.
+        if self.height.supported || self.active_joystick_jump_spec().is_some() {
+            return (lim.vx_max, lim.vy_max);
+        }
+        match mode {
+            SpeedMode::Normal => (lim.vx_max, lim.vy_max),
+            SpeedMode::High => (lim.vx_max.max(2.5), lim.vy_max.max(2.5)),
+        }
+    }
+
     fn effective_yaw_limit(
         &self,
         lim: CommandLimitsSpec,
         mode: SpeedMode,
         handstand_active: bool,
     ) -> f64 {
+        if self.height.supported || self.active_joystick_jump_spec().is_some() {
+            return lim.yaw_max;
+        }
         let base = match mode {
             SpeedMode::Normal => lim.yaw_max,
             SpeedMode::High => lim.yaw_max.max(2.5),
@@ -5211,10 +5657,7 @@ impl BrainEngine {
 
     fn clamp_walk_for_mode(&self, cmd: WalkCommand, mode: SpeedMode) -> WalkCommand {
         let lim = self.active_command_limits();
-        let (vx_lim, vy_lim) = match mode {
-            SpeedMode::Normal => (lim.vx_max, lim.vy_max),
-            SpeedMode::High => (2.5, 2.5),
-        };
+        let (vx_lim, vy_lim) = self.effective_xy_limits(lim, mode);
         let yaw_lim = self.effective_yaw_limit(lim, mode, self.handstand_cmd);
         let clean = |v: f64| {
             if v == 0.0 {
@@ -5909,6 +6352,9 @@ command_limits:
   vx_max: 1.2
   vy_max: 0.5
   yaw_max: 9.5
+  forward_min: 0.0
+  lateral_min: 0.0
+  yaw_min: 0.0
 capabilities:
   handstand:
     max_abs_gravity_y: 0.65
@@ -6006,6 +6452,176 @@ capabilities:
         // 4. Damp resets ramped yaw immediately to 0.
         engine.enter_damp();
         assert_eq!(engine.handstand_ramped_yaw, 0.0);
+    }
+
+    #[test]
+    fn handstand_v3_0_yunzhuo_full_right_stick_reaches_full_t2_and_pose_d_yaw() {
+        let yaml = r#"
+schema_version: 2
+name: thunder_handstand_v3_0_yz_mock
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model:
+  file: mock.onnx
+  step_dt_s: 0.02
+kinematics:
+  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
+inputs:
+  - tensor: obs
+    history:
+      length: 10
+      layout: frame_major
+      order: oldest_first
+      padding: repeat_first
+    obs:
+      - ang_vel
+      - gravity
+      - { source: velocity_cmd, scale_per_axis: [1.0, 1.0, 0.25] }
+      - cmd_handstand
+      - dof_pos_12
+      - dof_vel_16
+      - last_action
+outputs:
+  action_tensor: actions
+action_decode:
+  scale_per_group: [0.25, 0.5, 0.5, 8.0]
+  leg_rate_limit_rad_s: 12.0
+  lower_limits: [-0.39, -3.0, 0.02, -0.39, -0.6, -3.0, -0.39, -0.7, -3.0, -0.39, -3.0, 0.02, -35.0, -35.0, -35.0, -35.0]
+  upper_limits: [0.39, 0.6, 3.0, 0.39, 3.0, -0.02, 0.39, 3.0, -0.02, 0.39, 0.7, 3.0, 35.0, 35.0, 35.0, 35.0]
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.6 }
+  stand_kd: { hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 5.0 }
+command_limits:
+  vx_max: 1.2
+  vy_max: 0.5
+  yaw_max: 9.5
+  forward_min: 0.0
+  lateral_min: 0.0
+  yaw_min: 0.0
+capabilities:
+  handstand:
+    max_abs_gravity_y: 0.65
+    min_gravity_x: -0.55
+    max_gravity_z: 0.45
+    right_stick_yaw_gain: 1.25
+"#;
+        let pkg = LoadedPolicyPackage::load_and_verify(
+            yaml,
+            b"mock",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+        let hal = Box::new(BenchNullHal::new(true));
+        let mut engine = BrainEngine::new(
+            hal,
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine.register_policy(pkg, Some("handstand")).unwrap();
+        engine.switch_profile("handstand").unwrap();
+        engine.enable_motors().unwrap();
+        engine.stand_up().unwrap();
+        drive_to_completion(&mut engine, 20_000, 200);
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        let mut machine = doso_hal::YunZhuoModeStateMachine::new();
+        let mut now_us = 5_000_000u64;
+        let mut yz = doso_hal::YunZhuoState {
+            healthy: true,
+            h: true,
+            ..Default::default()
+        };
+
+        // Arm direction with centered sticks and centered knob.
+        let mut p = engine.hal.sample_proprio(now_us);
+        p.imu.projected_gravity = [0.0, 0.0, -1.0];
+        let snap0 = machine.update(&yz, now_us);
+        assert!(snap0.direction_armed);
+        assert_eq!(snap0.pad.h_enabled, Some(true));
+        engine.step_with_inputs(p, snap0.pad, now_us, true);
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        // 1. Physical stick within 10% deadzone (|rx_raw| = 0.08 -> pad.rx = -0.08) stays Standing at 0 yaw.
+        now_us += 20_000;
+        yz.right_stick = [-0.08, 0.0];
+        let mut p1 = engine.hal.sample_proprio(now_us);
+        p1.imu.projected_gravity = [0.0, 0.0, -1.0];
+        let snap1 = machine.update(&yz, now_us);
+        assert!((snap1.pad.rx + 0.08).abs() < 1e-6);
+        engine.step_with_inputs(p1, snap1.pad, now_us, true);
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert_eq!(engine.walk_command().yaw, 0.0);
+
+        // 2. Physical 15% stick deflection (pad.rx = -0.15) wakes Walking proportionally.
+        now_us += 20_000;
+        yz.right_stick = [-0.15, 0.0];
+        let mut p2 = engine.hal.sample_proprio(now_us);
+        p2.imu.projected_gravity = [0.0, 0.0, -1.0];
+        let snap2 = machine.update(&yz, now_us);
+        assert!((snap2.pad.rx + 0.15).abs() < 1e-6);
+        engine.step_with_inputs(p2, snap2.pad, now_us, true);
+        assert_eq!(engine.fsm, FsmState::Walking);
+        let expected_15pct = 9.5 * (0.15 - 0.10) / 0.90;
+        assert!(
+            (engine.walk_command().yaw - expected_15pct).abs() < 1e-6,
+            "15% physical stick should command {expected_15pct}, got {}",
+            engine.walk_command().yaw
+        );
+
+        // 3. Full right stick with centered knob (pad.rx = -1.0) hits full T2 9.5 rad/s and keeps 0.35s ramp.
+        now_us += 20_000;
+        yz.right_stick = [-1.0, 0.0];
+        let mut p3 = engine.hal.sample_proprio(now_us);
+        p3.imu.projected_gravity = [0.0, 0.0, -1.0];
+        let snap3 = machine.update(&yz, now_us);
+        assert!((snap3.pad.rx + 1.0).abs() < 1e-6);
+        engine.step_with_inputs(p3, snap3.pad, now_us, true);
+        assert!(!engine.handstand_enabled());
+        assert!(
+            (engine.walk_command().yaw - 9.5).abs() < 1e-6,
+            "YunZhuo full right stick with centered knob must reach T2 9.5 rad/s, got {}",
+            engine.walk_command().yaw
+        );
+        let ramped_obs_yaw = engine.latest_history().unwrap().observation[540 - 54 + 8] / 0.25;
+        assert!(
+            ramped_obs_yaw > 0.5 && ramped_obs_yaw < 2.0,
+            "0.35s wz power ramp should stay active during ramp-up, got {ramped_obs_yaw}"
+        );
+
+        // 4. R2 toggle -> Pose D' (handstand=1) with full right stick alone (pad.rx = -1.0) hits full 11.875 rad/s.
+        now_us += 20_000;
+        yz.r2 = true;
+        let mut p4 = engine.hal.sample_proprio(now_us);
+        p4.imu.projected_gravity = [0.99, 0.02, 0.02];
+        let snap4 = machine.update(&yz, now_us);
+        assert!(snap4.pad.r2);
+        engine.step_with_inputs(p4, snap4.pad, now_us, true);
+        assert!(engine.handstand_enabled());
+        assert!(
+            (engine.walk_command().yaw - 11.875).abs() < 1e-6,
+            "YunZhuo full right stick with centered knob must reach Pose D' 11.875 rad/s, got {}",
+            engine.walk_command().yaw
+        );
+
+        // 5. Adding knob on top (still clamped to -1.0) remains safely clamped to 11.875 rad/s.
+        now_us += 20_000;
+        yz.r2 = false;
+        yz.knob = -1.0;
+        let mut p5 = engine.hal.sample_proprio(now_us);
+        p5.imu.projected_gravity = [0.99, 0.02, 0.02];
+        let snap5 = machine.update(&yz, now_us);
+        assert!((snap5.pad.rx + 1.0).abs() < 1e-6);
+        engine.step_with_inputs(p5, snap5.pad, now_us, true);
+        assert!(
+            (engine.walk_command().yaw - 11.875).abs() < 1e-6,
+            "Right stick + knob must stay clamped at 11.875 rad/s, got {}",
+            engine.walk_command().yaw
+        );
     }
 
     fn jump_test_yaml() -> &'static str {
@@ -6118,7 +6734,7 @@ capabilities:
             Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
         )
         .unwrap();
-        // Also tests auto-binding "jump" slot when slot == None
+        // Also tests auto-binding "backflip" slot when slot == None
         engine.register_policy(pkg, None).unwrap();
     }
 
@@ -6400,7 +7016,7 @@ capabilities:
 
     #[test]
     fn motion_jump_lateral_roll_and_non_upright_landing_fail_safe_to_damp() {
-        // 1. Severe lateral roll mid-flip soft-trips to Damping
+        // 1. Mid-flip lateral roll does NOT trip SafetyGate (keeps Transitioning until post-landing check)
         let mut engine = standing_engine("flat_w5");
         register_mock_jump(&mut engine);
         let mut now_us = settle_standing_with_jump(&mut engine, 100_000);
@@ -6411,11 +7027,8 @@ capabilities:
         let mut rolled = standing_proprio(now_us, 50.4, 30.0);
         rolled.imu.projected_gravity = [0.0, 0.85, 0.0];
         engine.step_with_inputs(rolled, doso_core::RemotePadState::default(), now_us, true);
-        assert_eq!(engine.fsm, FsmState::Damping);
-        assert!(engine
-            .jump_status(now_us)
-            .last_outcome
-            .starts_with("safety_trip:"));
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        assert!(engine.safety.latched_fault().is_none());
 
         // 2. Finishing all policy steps non-upright enters Damping instead of snapping to Standing
         let mut engine2 = standing_engine("flat_w5");
@@ -6984,5 +7597,1803 @@ capabilities:
             "expected rotated gyro_gravity near [-1,0,0] even when imu_pg is frozen, got [{gx}, {}, {gz}]",
             packed[13]
         );
+    }
+
+    #[test]
+    fn broadjump_hw_guard_dynamic_impedance_half_load_and_bounds() {
+        let mut p = standing_proprio(1_000_000, 52.0, 35.0);
+        let mut cmd = doso_core::MitCmd16::default();
+        for i in 0..WHEEL_START_INDEX {
+            cmd.0[i] = doso_core::MitTarget {
+                q: p.joints[i].q + 1.2,
+                dq: 0.0,
+                kp: 90.0,
+                kd: 6.93,
+                tau: 0.0,
+            };
+            p.joints[i].dq = -10.0;
+        }
+        let spec = doso_policy::JoystickJumpSpec {
+            dynamic_landing_impedance: true,
+            axis_torque_caps_nm: Some([45.0, 65.0, 65.0]),
+            regen_power_cap_w: 1_550.0,
+            regen_joint_cap_w: 480.0,
+            ..doso_policy::JoystickJumpSpec::default()
+        };
+        let low = [
+            -0.95, -4.0, -0.4, -0.95, -0.4, -3.85, -0.95, -0.4, -3.85, -0.95, -4.0, -0.4, -35.0,
+            -35.0, -35.0, -35.0,
+        ];
+        let high = [
+            0.95, 0.4, 3.85, 0.95, 4.0, 0.4, 0.95, 4.0, 0.4, 0.95, 0.4, 3.85, 35.0, 35.0, 35.0,
+            35.0,
+        ];
+
+        // 1a. Normal soft-landing window (phase = 0.48, mild dq=-1.5): exact dynamic Kp/Kd targets
+        let mut p_mild = standing_proprio(1_000_000, 52.0, 35.0);
+        let mut cmd_mild = doso_core::MitCmd16::default();
+        for i in 0..WHEEL_START_INDEX {
+            cmd_mild.0[i] = doso_core::MitTarget {
+                q: p_mild.joints[i].q + 0.10,
+                dq: 0.0,
+                kp: 90.0,
+                kd: 6.93,
+                tau: 0.0,
+            };
+            p_mild.joints[i].dq = -1.5;
+        }
+        let mild_land = BrainEngine::apply_broadjump_hw_guard(
+            &cmd_mild,
+            &p_mild,
+            spec,
+            true,
+            0.48,
+            Some((&low, &high)),
+        );
+        assert!((mild_land.0[0].kp - 68.0).abs() < 1e-6);
+        assert!((mild_land.0[0].kd - 8.5).abs() < 1e-6);
+        assert!((mild_land.0[1].kp - 44.0).abs() < 1e-6);
+        assert!((mild_land.0[1].kd - 9.8).abs() < 1e-6);
+
+        // 1b. Harsh landing window (phase = 0.48, dq=-10.0 saturating leg_bounds):
+        //     kd_exact recovery guarantees <=1550W total, <=480W/joint, <=[45,65,65] Nm, and inside leg_bounds
+        let safe_land =
+            BrainEngine::apply_broadjump_hw_guard(&cmd, &p, spec, true, 0.48, Some((&low, &high)));
+        assert!((safe_land.0[0].kp - 68.0).abs() < 1e-6);
+        assert!((safe_land.0[1].kp - 44.0).abs() < 1e-6);
+        assert!(safe_land.0[0].kd >= 0.0 && safe_land.0[0].kd <= 8.5 + 1e-6);
+        assert!(safe_land.0[1].kd >= 0.0 && safe_land.0[1].kd <= 9.8 + 1e-6);
+        let mut p_tot = 0.0;
+        let mut p_max = 0.0_f64;
+        for i in 0..WHEEL_START_INDEX {
+            assert!(
+                safe_land.0[i].q >= low[i] - 1e-9 && safe_land.0[i].q <= high[i] + 1e-9,
+                "joint {i} q={} out of leg bounds [{}, {}]",
+                safe_land.0[i].q,
+                low[i],
+                high[i]
+            );
+            let tau_i = safe_land.0[i].kp * (safe_land.0[i].q - p.joints[i].q)
+                - safe_land.0[i].kd * p.joints[i].dq;
+            let cap_i = [45.0, 65.0, 65.0][i % 3];
+            assert!(
+                tau_i.abs() <= cap_i + 1e-3,
+                "joint {i} tau {tau_i} > {cap_i}"
+            );
+            let pn = (-tau_i * p.joints[i].dq).max(0.0);
+            p_tot += pn;
+            p_max = p_max.max(pn);
+        }
+        assert!(p_tot <= 1_550.5, "total regen exceeded 1550W: {p_tot}");
+        assert!(p_max <= 480.5, "per-joint regen exceeded 480W: {p_max}");
+
+        // 2. Motoring takeoff (phase = 0.20): full Kp=90 + per-axis [45,65,65] Nm cap
+        let mut p_takeoff = standing_proprio(1_000_000, 52.0, 35.0);
+        for i in 0..WHEEL_START_INDEX {
+            p_takeoff.joints[i].dq = 4.0;
+        }
+        let safe_to = BrainEngine::apply_broadjump_hw_guard(
+            &cmd,
+            &p_takeoff,
+            spec,
+            true,
+            0.20,
+            Some((&low, &high)),
+        );
+        assert!((safe_to.0[1].kp - 90.0).abs() < 1e-6);
+        let tau_hip = safe_to.0[0].kp * (safe_to.0[0].q - p_takeoff.joints[0].q)
+            - safe_to.0[0].kd * p_takeoff.joints[0].dq;
+        let tau_calf = safe_to.0[2].kp * (safe_to.0[2].q - p_takeoff.joints[2].q)
+            - safe_to.0[2].kd * p_takeoff.joints[2].dq;
+        assert!(
+            (tau_hip - 45.0).abs() < 1e-2,
+            "expected hip 45Nm cap, got {tau_hip}"
+        );
+        assert!(
+            (tau_calf - 65.0).abs() < 1e-2,
+            "expected calf 65Nm cap, got {tau_calf}"
+        );
+
+        // 3. Motoring takeoff with battery current hard-lock (motor_power_cap_w = 1,400 W ≈ 35 A):
+        //    8 thigh/calf + 4 hip joints pushing at dq=4.0 -> raw P_pos = 2,800 W, must cap <= 1,400 W!
+        let spec_mot = doso_policy::JoystickJumpSpec {
+            motor_power_cap_w: Some(1_400.0),
+            ..spec
+        };
+        let safe_mot = BrainEngine::apply_broadjump_hw_guard(
+            &cmd,
+            &p_takeoff,
+            spec_mot,
+            true,
+            0.20,
+            Some((&low, &high)),
+        );
+        let mut p_pos_after = 0.0;
+        for i in 0..WHEEL_START_INDEX {
+            let tau_i = safe_mot.0[i].kp * (safe_mot.0[i].q - p_takeoff.joints[i].q)
+                - safe_mot.0[i].kd * p_takeoff.joints[i].dq;
+            p_pos_after += (tau_i * p_takeoff.joints[i].dq).max(0.0);
+        }
+        assert!(
+            p_pos_after <= 1_400.5,
+            "motoring power exceeded 1400W hard-lock: {p_pos_after}"
+        );
+        assert!(
+            p_pos_after >= 1_250.0,
+            "motoring hard-lock overly conservative: {p_pos_after}"
+        );
+    }
+
+    #[test]
+    fn runjump_slot_cruises_live_vx_leaps_instantly_and_coexists_with_broadjump() {
+        let yaml_bj = r#"
+schema_version: 2
+name: thunder_jump_v0_0_17_mock
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: "mock.onnx"
+kinematics:
+  stand_up_counts: 10
+  sit_down_counts: 10
+inputs:
+  - tensor: obs
+    history: { length: 5, layout: term_major, order: oldest_first, padding: repeat_first }
+    obs:
+      - gravity
+      - { source: gyro_rad_s, scale: 1.0 }
+      - { source: joint_pos_rel, subset: legs12, scale: 1.0 }
+      - { source: joint_vel, scale_per_group: [1.0, 1.0, 1.0, 1.0] }
+      - last_action
+    tail_obs: [cmd_joystick_jump]
+action_decode:
+  scale_per_group: [0.15, 0.5, 0.5, 5.0]
+  raw_clip: [-6.0, 6.0]
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+capabilities:
+  joystick_jump:
+    duration_s: 1.6
+    max_dx_m: 0.66
+    max_dy_m: 0.40
+    cooldown_s: 1.5
+    entry_settle_ticks: 5
+    dynamic_landing_impedance: true
+    axis_torque_caps_nm: [45.0, 65.0, 65.0]
+    regen_power_cap_w: 1550.0
+    regen_joint_cap_w: 480.0
+"#;
+        let yaml_rj = r#"
+schema_version: 2
+name: thunder_runjump_v0_0_18_mock
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: "mock.onnx"
+kinematics:
+  stand_up_counts: 10
+  sit_down_counts: 10
+inputs:
+  - tensor: obs
+    history: { length: 5, layout: term_major, order: oldest_first, padding: repeat_first }
+    obs:
+      - gravity
+      - { source: gyro_rad_s, scale: 1.0 }
+      - { source: joint_pos_rel, subset: legs12, scale: 1.0 }
+      - { source: joint_vel, scale_per_group: [1.0, 1.0, 1.0, 1.0] }
+      - last_action
+    tail_obs: [cmd_joystick_jump]
+action_decode:
+  scale_per_group: [0.15, 0.5, 0.5, 5.0]
+  raw_clip: [-6.0, 6.0]
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+command_limits:
+  vx_max: 2.0
+  vy_max: 0.4
+  yaw_max: 1.0
+capabilities:
+  joystick_jump:
+    duration_s: 1.6
+    max_dx_m: 2.0
+    max_dy_m: 0.20
+    cooldown_s: 1.2
+    entry_settle_ticks: 5
+    rolling_cruise: true
+    dynamic_landing_impedance: true
+    axis_torque_caps_nm: [45.0, 65.0, 65.0]
+    regen_power_cap_w: 1550.0
+    regen_joint_cap_w: 480.0
+"#;
+        let mut engine = BrainEngine::new(
+            Box::new(doso_hal::BenchNullHal::default()),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let pkg_bj = LoadedPolicyPackage::load_and_verify(
+            yaml_bj,
+            b"mock-bj",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+        let pkg_rj = LoadedPolicyPackage::load_and_verify(
+            yaml_rj,
+            b"mock-rj",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+        engine.register_policy(pkg_bj, Some("broadjump")).unwrap();
+        engine.register_policy(pkg_rj, Some("runjump")).unwrap();
+        assert_eq!(
+            engine.policies.slots().get("broadjump").map(String::as_str),
+            Some("thunder_jump_v0_0_17_mock")
+        );
+        assert_eq!(
+            engine.policies.slots().get("runjump").map(String::as_str),
+            Some("thunder_runjump_v0_0_18_mock")
+        );
+
+        engine.switch_profile("runjump").unwrap();
+        let mut now_us = 1_000_000;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 52.0, 35.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.enable_motors().unwrap();
+        engine.stand_up().unwrap();
+        now_us = drive_to_completion(&mut engine, now_us, 100);
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        // Push forward walk velocity -> enters Walking and feeds live vx=1.60 into obs[250] while active=0
+        engine
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: 1.6,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        assert_eq!(engine.fsm, FsmState::Walking);
+        for _ in 0..8 {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                standing_proprio(now_us, 52.0, 35.0),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+        }
+        let obs_cruise = &engine.latest_history().unwrap().observation;
+        assert!((obs_cruise[250] - 1.6).abs() < 1e-9);
+        assert_eq!(&obs_cruise[251..255], &[0.0, 0.0, 0.0, 0.0]);
+
+        // Trigger leap mid-run with dx=0.0 -> inherits live walk_cmd.vx=1.60 and fires with 0 settle ticks!
+        let st = engine.trigger_broadjump(0.0, 0.35, now_us).unwrap();
+        assert_eq!(st.pending_settle_ticks, 0);
+        assert!(st.active);
+        assert!((st.cmd_dx - 1.6).abs() < 1e-9);
+        assert!((st.cmd_dy - 0.20).abs() < 1e-9);
+
+        // Complete all 80 leap ticks, then verify next idle tick seamlessly resumes cruising at vx=1.60
+        for _ in 0..80 {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                standing_proprio(now_us, 52.0, 35.0),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+        }
+        assert!(!engine.is_broadjump_active());
+        now_us += 20_000;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 52.0, 35.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        let obs_post = &engine.latest_history().unwrap().observation;
+        assert!((obs_post[250] - 1.6).abs() < 1e-9);
+        assert_eq!(obs_post[252], 0.0);
+
+        // Negative forward speed must clamp to 0.0 (no reverse leap)
+        let st_neg = engine
+            .trigger_broadjump(-1.2, -0.5, now_us + 1_500_000)
+            .unwrap();
+        assert_eq!(st_neg.cmd_dx, 0.0);
+        assert!((st_neg.cmd_dy + 0.20).abs() < 1e-9);
+    }
+
+    #[test]
+    fn locomotion_v0_0_8b_full_speed_and_yunzhuo_full_right_stick_yaw() {
+        let yaml_v8b = r#"
+schema_version: 2
+name: thunder_locomotion_v0_0_8b_mock
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: { file: mock.onnx, step_dt_s: 0.02 }
+kinematics:
+  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
+inputs:
+  - tensor: obs
+    history: { length: 10, layout: frame_major, order: oldest_first, padding: repeat_first }
+    obs: [ang_vel, gravity, cmd_vel, dof_pos_12, dof_vel_16, last_action]
+outputs: { action_tensor: actions }
+action_decode: { scale_per_group: [0.125, 0.25, 0.25, 5.0] }
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+command_limits:
+  vx_max: 3.8
+  vy_max: 1.0
+  yaw_max: 1.7
+  forward_min: 0.0
+  lateral_min: 0.0
+  yaw_min: 0.0
+"#;
+        let yaml_bj = r#"
+schema_version: 2
+name: thunder_bj_speed_guard_mock
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: { file: mock.onnx, step_dt_s: 0.02 }
+kinematics:
+  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
+inputs:
+  - tensor: obs
+    history: { length: 5, layout: term_major, order: oldest_first, padding: repeat_first }
+    obs:
+      - gravity
+      - { source: gyro_rad_s, scale: 1.0 }
+      - { source: joint_pos_rel, subset: legs12, scale: 1.0 }
+      - { source: joint_vel, scale_per_group: [1.0, 1.0, 1.0, 1.0] }
+      - last_action
+    tail_obs: [cmd_joystick_jump]
+action_decode: { scale_per_group: [0.15, 0.5, 0.5, 5.0] }
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+command_limits:
+  vx_max: 0.66
+  vy_max: 0.4
+  yaw_max: 1.0
+  forward_min: 0.0
+  lateral_min: 0.0
+  yaw_min: 0.0
+capabilities:
+  joystick_jump:
+    duration_s: 1.6
+    max_dx_m: 0.66
+    max_dy_m: 0.4
+"#;
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let pkg_v8b = LoadedPolicyPackage::load_and_verify(
+            yaml_v8b,
+            b"mock-v8b",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+        let pkg_bj = LoadedPolicyPackage::load_and_verify(
+            yaml_bj,
+            b"mock-bj-guard",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+        engine.register_policy(pkg_v8b, Some("flat")).unwrap();
+        engine.register_policy(pkg_bj, Some("broadjump")).unwrap();
+        engine.switch_profile("flat").unwrap();
+        engine.enable_motors().unwrap();
+        engine.stand_up().unwrap();
+        let mut now_us = drive_to_completion(&mut engine, 20_000, 200);
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        let mut machine = doso_hal::YunZhuoModeStateMachine::new();
+        let mut yz = doso_hal::YunZhuoState {
+            healthy: true,
+            h: true,
+            ..Default::default()
+        };
+        now_us += 20_000;
+        let snap0 = machine.update(&yz, now_us);
+        engine.step_with_inputs(
+            standing_proprio(now_us, 50.4, 30.0),
+            snap0.pad,
+            now_us,
+            true,
+        );
+
+        // Full left & right sticks under Normal mode reach full 3.8 m/s & 1.7 rad/s directly
+        now_us += 20_000;
+        yz.left_stick = [0.0, 1.0];
+        yz.right_stick = [-1.0, 0.0];
+        let snap1 = machine.update(&yz, now_us);
+        engine.step_with_inputs(
+            standing_proprio(now_us, 50.4, 30.0),
+            snap1.pad,
+            now_us,
+            true,
+        );
+        assert_eq!(engine.fsm, FsmState::Walking);
+        assert!((engine.walk_command().vx - 3.8).abs() < 1e-6);
+        assert!((engine.walk_command().yaw - 1.7).abs() < 1e-6);
+
+        // SpeedMode::High preserves vx_max 3.8 m/s instead of capping down to 2.5 m/s
+        engine.set_speed_mode(super::SpeedMode::High);
+        now_us += 20_000;
+        let snap2 = machine.update(&yz, now_us);
+        engine.step_with_inputs(
+            standing_proprio(now_us, 50.4, 30.0),
+            snap2.pad,
+            now_us,
+            true,
+        );
+        assert!((engine.walk_command().vx - 3.8).abs() < 1e-6);
+        engine
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: 4.2,
+                vy: 0.5,
+                yaw: 1.5,
+            })
+            .unwrap();
+        assert!((engine.walk_command().vx - 3.8).abs() < 1e-6);
+
+        // Stop and switch to broadjump while YunZhuo stays healthy and SpeedMode::High remains active:
+        // joystick_jump xy limits MUST NOT inflate to 2.5!
+        yz.left_stick = [0.0, 0.0];
+        yz.right_stick = [0.0, 0.0];
+        now_us += 20_000;
+        let snap_stop = machine.update(&yz, now_us);
+        engine.step_with_inputs(
+            standing_proprio(now_us, 50.4, 30.0),
+            snap_stop.pad,
+            now_us,
+            true,
+        );
+        assert!(engine.walk_command().is_zero());
+        engine.switch_profile("broadjump").unwrap();
+        for _ in 0..80 {
+            now_us += 20_000;
+            let snap_wait = machine.update(&yz, now_us);
+            engine.step_with_inputs(
+                standing_proprio(now_us, 50.4, 30.0),
+                snap_wait.pad,
+                now_us,
+                true,
+            );
+            if engine.fsm == FsmState::Standing {
+                break;
+            }
+        }
+        assert_eq!(engine.fsm, FsmState::Standing);
+        engine
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: 2.0,
+                vy: -1.5,
+                yaw: 0.0,
+            })
+            .unwrap();
+        assert!((engine.walk_command().vx - 0.66).abs() < 1e-6);
+        assert!((engine.walk_command().vy + 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn climb_allows_steep_pitch_roll_and_inversion_without_tilt_trip() {
+        let yaml_climb = r#"
+schema_version: 2
+name: thunder_climb_v2_7c_mock
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: { file: mock.onnx, step_dt_s: 0.02 }
+kinematics:
+  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
+inputs:
+  - tensor: obs
+    history: { length: 10, layout: frame_major, order: oldest_first, padding: repeat_first }
+    obs: [ang_vel, gravity, cmd_vel, dof_pos_12, dof_vel_16, last_action]
+outputs: { action_tensor: actions }
+action_decode: { scale_per_group: [0.125, 0.25, 0.25, 5.0] }
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+capabilities:
+  climb:
+    max_abs_gravity_y: 0.55
+    max_gravity_z: 0.35
+"#;
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let pkg = LoadedPolicyPackage::load_and_verify(
+            yaml_climb,
+            b"mock-climb",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+        engine.register_policy(pkg, Some("climb")).unwrap();
+        engine.switch_profile("climb").unwrap();
+        engine.enable_motors().unwrap();
+        engine.stand_up().unwrap();
+        let mut now_us = drive_to_completion(&mut engine, 20_000, 200);
+        engine
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: 0.5,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+
+        for pg in [
+            [-0.996, 0.05, -0.087], // ~85 deg nose-up platform climb
+            [-0.985, 0.05, 0.174],  // ~100 deg steep nose-up pitch
+            [0.996, -0.05, -0.087], // ~85 deg nose-down descent
+            [0.0, 0.62, -0.78],     // lateral roll past legacy envelope
+            [0.0, 0.0, 0.85],       // upside-down gravity projection
+        ] {
+            now_us += 20_000;
+            let mut p = standing_proprio(now_us, 50.4, 30.0);
+            p.imu.projected_gravity = pg;
+            engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, true);
+            assert_eq!(engine.fsm, FsmState::Walking);
+            assert!(engine.safety.latched_fault().is_none());
+            assert!(engine.safety.motor_output_enabled());
+        }
+    }
+
+    #[test]
+    fn backflip_auto_slot_does_not_collide_with_locomotion_jump_slot() {
+        let yaml_bj = r#"
+schema_version: 2
+name: thunder_jump_loco_mock
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: { file: mock.onnx, step_dt_s: 0.02 }
+kinematics:
+  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
+inputs:
+  - tensor: obs
+    history: { length: 5, layout: term_major, order: oldest_first, padding: repeat_first }
+    obs:
+      - gravity
+      - { source: gyro_rad_s, scale: 1.0 }
+      - { source: joint_pos_rel, subset: legs12, scale: 1.0 }
+      - { source: joint_vel, scale_per_group: [1.0, 1.0, 1.0, 1.0] }
+      - last_action
+    tail_obs: [cmd_joystick_jump]
+action_decode: { scale_per_group: [0.15, 0.5, 0.5, 5.0] }
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+capabilities:
+  joystick_jump: { duration_s: 1.6, max_dx_m: 0.66, max_dy_m: 0.4 }
+"#;
+        let mut engine = standing_engine("flat_w5");
+        let pkg_bj = LoadedPolicyPackage::load_and_verify(
+            yaml_bj,
+            b"mock-loco-jump",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+        engine.register_policy(pkg_bj, Some("jump")).unwrap();
+        register_mock_jump(&mut engine);
+
+        assert_eq!(
+            engine.policies.slots().get("jump").map(String::as_str),
+            Some("thunder_jump_loco_mock")
+        );
+        assert_eq!(
+            engine.policies.slots().get("backflip").map(String::as_str),
+            Some("motion_jump_mock_v2")
+        );
+        assert_eq!(
+            engine.jump_policy_name().as_deref(),
+            Some("motion_jump_mock_v2")
+        );
+    }
+
+    #[test]
+    fn broadjump_200hz_subtick_preserves_leg_bounds_clamping() {
+        let lower = [
+            -0.95, -4.0, -0.4, -0.95, -0.4, -3.85, -0.95, -0.4, -3.85, -0.95, -4.0, -0.4, -35.0,
+            -35.0, -35.0, -35.0,
+        ];
+        let upper = [
+            0.95, 0.4, 3.85, 0.95, 4.0, 0.4, 0.95, 4.0, 0.4, 0.95, 0.4, 3.85, 35.0, 35.0, 35.0,
+            35.0,
+        ];
+        let yaml_bj = r#"
+schema_version: 2
+name: thunder_jump_200hz_bounds_mock
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: { file: mock.onnx, step_dt_s: 0.02 }
+kinematics:
+  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
+inputs:
+  - tensor: obs
+    history: { length: 5, layout: term_major, order: oldest_first, padding: repeat_first }
+    obs:
+      - gravity
+      - { source: gyro_rad_s, scale: 1.0 }
+      - { source: joint_pos_rel, subset: legs12, scale: 1.0 }
+      - { source: joint_vel, scale_per_group: [1.0, 1.0, 1.0, 1.0] }
+      - last_action
+    tail_obs: [cmd_joystick_jump]
+action_decode:
+  scale_per_group: [0.15, 0.5, 0.5, 5.0]
+  lower_limits: [-0.95, -4.0, -0.4, -0.95, -0.4, -3.85, -0.95, -0.4, -3.85, -0.95, -4.0, -0.4, -35.0, -35.0, -35.0, -35.0]
+  upper_limits: [0.95, 0.4, 3.85, 0.95, 4.0, 0.4, 0.95, 4.0, 0.4, 0.95, 0.4, 3.85, 35.0, 35.0, 35.0, 35.0]
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+capabilities:
+  joystick_jump:
+    duration_s: 1.6
+    max_dx_m: 0.66
+    max_dy_m: 0.4
+    entry_settle_ticks: 0
+    axis_torque_caps_nm: [45.0, 65.0, 65.0]
+    regen_power_cap_w: 1550.0
+    regen_joint_cap_w: 480.0
+"#;
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let pkg = LoadedPolicyPackage::load_and_verify(
+            yaml_bj,
+            b"mock-bj-200hz",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+        engine.register_policy(pkg, Some("broadjump")).unwrap();
+        engine.switch_profile("broadjump").unwrap();
+        engine.enable_motors().unwrap();
+        engine.stand_up().unwrap();
+        let mut now_us = drive_to_completion(&mut engine, 20_000, 200);
+        engine.trigger_broadjump(0.5, 0.0, now_us).unwrap();
+
+        // 50Hz tick records Normal { leg_bounds: Some((lower, upper)), .. }
+        now_us += 20_000;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 52.0, 35.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        assert!(matches!(
+            engine.last_active_mit,
+            Some((
+                _,
+                super::MitDispatchMode::Normal {
+                    leg_bounds: Some(_),
+                    ..
+                }
+            ))
+        ));
+
+        // 200Hz sub-tick with high joint speed near upper hip bound must clamp within [lower, upper]
+        let trace_before = engine.jump_trace.len();
+        now_us += 5_000;
+        let mut p_fast = standing_proprio(now_us, 52.0, 35.0);
+        p_fast.joints[0].q = 0.94;
+        p_fast.joints[0].dq = -12.0;
+        engine.step_with_inputs(p_fast, doso_core::RemotePadState::default(), now_us, false);
+        assert_eq!(engine.fsm, FsmState::Walking);
+        assert!(engine.safety.latched_fault().is_none());
+        assert_eq!(engine.jump_trace.len(), trace_before + 1);
+        let last_sample = engine.jump_trace.last().unwrap();
+        for i in 0..WHEEL_START_INDEX {
+            assert!(
+                last_sample.q_des[i] >= lower[i] - 1e-9 && last_sample.q_des[i] <= upper[i] + 1e-9,
+                "200Hz sub-tick leg {i} target {} out of bounds [{}, {}]",
+                last_sample.q_des[i],
+                lower[i],
+                upper[i]
+            );
+        }
+    }
+
+    #[test]
+    fn height_mode_speed_limits_are_independent_of_global_speed_mode() {
+        let pkg_dir = repo_root().join("models").join("packages");
+        let pkg_v8b =
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_locomotion_v0_0_8b_m1500"))
+                .unwrap();
+        let pkg_height = LoadedPolicyPackage::load_from_dir(pkg_dir.join("height_th3f11")).unwrap();
+        let pkg_bj =
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_jump_v0_0_17")).unwrap();
+        let pkg_rj =
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_runjump_v0_0_18")).unwrap();
+
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine.register_policy(pkg_v8b, Some("stairs")).unwrap();
+        engine.register_policy(pkg_height, Some("height")).unwrap();
+        engine.register_policy(pkg_bj, Some("broadjump")).unwrap();
+        engine.register_policy(pkg_rj, Some("runjump")).unwrap();
+        engine.switch_profile("stairs").unwrap();
+        engine.enable_motors().unwrap();
+        engine.stand_up().unwrap();
+        let mut now_us = drive_to_completion(&mut engine, 20_000, 200);
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        // Enable global SpeedMode::High and verify stairs reaches 3.8 m/s
+        engine.set_speed_mode(super::SpeedMode::High);
+        assert_eq!(engine.speed_mode(), super::SpeedMode::High);
+        engine
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: 4.5,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        assert!((engine.walk_command().vx - 3.8).abs() < 1e-6);
+
+        // Stop motion cleanly before switching to height_th3f11 while SpeedMode::High stays active
+        engine
+            .set_walk_velocity(doso_core::WalkCommand::default())
+            .unwrap();
+        engine.switch_profile("height").unwrap();
+        for _ in 0..50 {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                standing_proprio(now_us, 50.4, 30.0),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+            if engine.fsm == FsmState::Standing {
+                break;
+            }
+        }
+        assert_eq!(engine.speed_mode(), super::SpeedMode::High);
+
+        // gRPC / direct velocity command must clamp strictly to height_th3f11 bounds (1.5, 0.6, 1.0)
+        engine
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: 2.5,
+                vy: -2.0,
+                yaw: 2.0,
+            })
+            .unwrap();
+        assert!((engine.walk_command().vx - 1.5).abs() < 1e-6);
+        assert!((engine.walk_command().vy + 0.6).abs() < 1e-6);
+        assert!((engine.walk_command().yaw - 1.0).abs() < 1e-6);
+
+        // YunZhuo full stick under global SpeedMode::High must also clamp strictly to (1.5, -0.6, 1.0)
+        let mut machine = doso_hal::YunZhuoModeStateMachine::new();
+        let mut yz = doso_hal::YunZhuoState {
+            healthy: true,
+            h: true,
+            ..Default::default()
+        };
+        now_us += 20_000;
+        let s0 = machine.update(&yz, now_us);
+        engine.step_with_inputs(standing_proprio(now_us, 50.4, 30.0), s0.pad, now_us, true);
+        now_us += 20_000;
+        yz.left_stick = [1.0, 1.0];
+        yz.right_stick = [-1.0, 0.0];
+        let s1 = machine.update(&yz, now_us);
+        engine.step_with_inputs(standing_proprio(now_us, 50.4, 30.0), s1.pad, now_us, true);
+        assert!((engine.walk_command().vx - 1.5).abs() < 1e-6);
+        assert!((engine.walk_command().vy + 0.6).abs() < 1e-6);
+        assert!((engine.walk_command().yaw - 1.0).abs() < 1e-6);
+
+        // Zero sticks and step stationary frames before switching to broadjump / runjump
+        yz.left_stick = [0.0, 0.0];
+        yz.right_stick = [0.0, 0.0];
+        for _ in 0..20 {
+            now_us += 20_000;
+            let sw = machine.update(&yz, now_us);
+            engine.step_with_inputs(standing_proprio(now_us, 50.4, 30.0), sw.pad, now_us, true);
+        }
+
+        for (slot, exp_vx) in [("broadjump", 0.66_f64), ("runjump", 2.0_f64)] {
+            engine.switch_profile(slot).unwrap();
+            for _ in 0..100 {
+                now_us += 20_000;
+                let sw = machine.update(&yz, now_us);
+                engine.step_with_inputs(standing_proprio(now_us, 50.4, 30.0), sw.pad, now_us, true);
+                if engine.fsm == FsmState::Standing {
+                    break;
+                }
+            }
+            engine
+                .set_walk_velocity(doso_core::WalkCommand {
+                    vx: 3.0,
+                    vy: -2.0,
+                    yaw: 2.5,
+                })
+                .unwrap();
+            assert!(
+                (engine.walk_command().vx - exp_vx).abs() < 1e-6,
+                "{slot} vx expected {exp_vx}, got {}",
+                engine.walk_command().vx
+            );
+            assert!(
+                (engine.walk_command().vy + 0.4).abs() < 1e-6,
+                "{slot} vy expected -0.4, got {}",
+                engine.walk_command().vy
+            );
+            assert!(
+                (engine.walk_command().yaw - 1.0).abs() < 1e-6,
+                "{slot} yaw must remain capped at 1.0 under SpeedMode::High, got {}",
+                engine.walk_command().yaw
+            );
+            engine
+                .set_walk_velocity(doso_core::WalkCommand::default())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn recovery_v0_0_2_seeds_rate_limit_from_fallen_pose_and_enables_wheel_assist() {
+        let pkg_dir = repo_root().join("models").join("packages");
+        let rec_pkg =
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("recovery_v0_0_2_m2501")).unwrap();
+        let flat_pkg = LoadedPolicyPackage::load_from_dir(pkg_dir.join("flat_w5")).unwrap();
+
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine.register_policy(flat_pkg, Some("flat")).unwrap();
+        engine.register_policy(rec_pkg, Some("recovery")).unwrap();
+
+        let fallen_q: [f64; NUM_JOINTS] = [
+            -0.05, -1.35, 2.65, 0.05, 1.35, -2.65, 0.05, 1.35, -2.65, -0.05, -1.35, 2.65, 0.0, 0.0,
+            0.0, 0.0,
+        ];
+        let make_fallen_proprio = |ts_us: u64| {
+            let mut p = standing_proprio(ts_us, 50.4, 30.0);
+            p.imu.projected_gravity = [0.0, 0.0, 1.0];
+            for (i, &q) in fallen_q.iter().enumerate() {
+                p.joints[i].q = q;
+            }
+            p
+        };
+        let mut now_us = 20_000u64;
+        engine.step_with_inputs(
+            make_fallen_proprio(now_us),
+            doso_core::RemotePadState::default(),
+            now_us,
+            false,
+        );
+
+        let tok = engine
+            .recovery
+            .enter("test_rec_v002", true, now_us)
+            .unwrap();
+        engine.enable_motors().unwrap();
+        engine
+            .recovery
+            .enable(&tok, JointVec16(fallen_q), now_us)
+            .unwrap();
+        {
+            let rec_name = engine.recovery.policy_name().unwrap().to_owned();
+            let pkg = engine.policies.get_mut(&rec_name).unwrap();
+            engine
+                .recovery
+                .start(&tok, "test_rec_v002", pkg, now_us)
+                .unwrap();
+        }
+
+        // Tick 0 @ 50Hz: leg targets must slew from fallen_q (max delta <= 11.0 * 0.02 = 0.22 rad)
+        // and wheel targets must enable L2R assist in +-6.0 rad/s (not forced to zero).
+        now_us += 20_000;
+        engine.step_with_inputs(
+            make_fallen_proprio(now_us),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        let cmd_pose = engine.last_commanded_pose;
+        let max_leg_step = 11.0 * 0.02 + 1e-6;
+        for (i, (&cmd_q, &fq)) in cmd_pose
+            .0
+            .iter()
+            .zip(fallen_q.iter())
+            .take(WHEEL_START_INDEX)
+            .enumerate()
+        {
+            assert!(
+                (cmd_q - fq).abs() <= max_leg_step,
+                "tick-0 recovery leg {i} jumped from {fq} to {cmd_q} (delta {} > {max_leg_step})",
+                (cmd_q - fq).abs()
+            );
+        }
+        let max_wheel = cmd_pose.0[WHEEL_START_INDEX..]
+            .iter()
+            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        assert!(
+            max_wheel > 1e-3 && max_wheel <= 6.0 + 1e-6,
+            "expected non-zero L2R wheel assist within +-6.0 rad/s, got {:?}",
+            &cmd_pose.0[WHEEL_START_INDEX..]
+        );
+    }
+
+    #[test]
+    fn single_motor_stale_vbus_sag_ignored_by_pack_median() {
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let stand12: [f64; 12] = std::array::from_fn(|i| STANDING[i]);
+        engine
+            .register_policy(
+                make_mock_locomotion_pkg("mock_walk", &stand12),
+                Some("stairs"),
+            )
+            .unwrap();
+        engine.switch_profile("stairs").unwrap();
+
+        let mut now_us = 1_000_000u64;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 50.4, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.enable_motors().unwrap();
+        engine.stand_up().unwrap();
+        now_us = drive_to_completion(&mut engine, now_us, 200);
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        // One motor reporting 10.0V sag/stale packet must be ignored by pack median (other 15 at 50.4V).
+        for _ in 0..200 {
+            now_us += 20_000;
+            let mut p = standing_proprio(now_us, 50.4, 30.0);
+            p.joints[0].vbus_v = 10.0;
+            engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, true);
+        }
+        assert!(engine.safety.motor_output_enabled());
+        assert!(!engine.low_voltage_stand_lockout);
+        assert_eq!(engine.battery_alert, BatteryAlertLevel::Normal);
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        // True pack-wide drop below 43.0V for 155 ticks (> 3.0s debounce) must trip graceful SitDown.
+        for _ in 0..155 {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                standing_proprio(now_us, 41.5, 30.0),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+        }
+        assert!(engine.low_voltage_stand_lockout);
+        assert_eq!(engine.battery_alert, BatteryAlertLevel::Critical);
+        assert_ne!(engine.fsm, FsmState::Standing);
+    }
+
+    #[test]
+    fn broadjump_hw_guard_clamps_wheel_dq_within_rs02_44_rad_s() {
+        let now_us = 1_000_000u64;
+        let mut p = standing_proprio(now_us, 50.4, 30.0);
+        p.joints[12].dq = 43.5;
+
+        let mut cmd = doso_core::MitCmd16::default();
+        for (dst, &q) in cmd.0[..WHEEL_START_INDEX].iter_mut().zip(STANDING.iter()) {
+            dst.q = q;
+            dst.kp = 90.0;
+            dst.kd = 6.93;
+        }
+        cmd.0[12].dq = 50.0;
+        cmd.0[12].kd = 1.0;
+
+        let spec = super::JoystickJumpSpec {
+            motor_power_cap_w: Some(200.0),
+            ..super::JoystickJumpSpec::default()
+        };
+
+        let out_none = BrainEngine::apply_broadjump_hw_guard(&cmd, &p, spec, true, 0.5, None);
+        assert!(
+            out_none.0[12].dq.abs() <= 44.0 + 1e-9,
+            "unbounded fallback must clamp wheel dq within RS02 ±44.0 rad/s, got {}",
+            out_none.0[12].dq
+        );
+        assert!((out_none.0[12].dq - 44.0).abs() < 1e-9);
+
+        let low = [
+            -0.41, -3.0, -6.0, -0.41, -3.0, -6.0, -0.41, -3.0, -6.0, -0.41, -3.0, -6.0, -37.69,
+            -37.69, -37.69, -37.69,
+        ];
+        let high = [
+            0.41, 3.0, 6.0, 0.41, 3.0, 6.0, 0.41, 3.0, 6.0, 0.41, 3.0, 6.0, 37.69, 37.69, 37.69,
+            37.69,
+        ];
+        let out_bounded =
+            BrainEngine::apply_broadjump_hw_guard(&cmd, &p, spec, true, 0.5, Some((&low, &high)));
+        assert!((out_bounded.0[12].dq - 37.69).abs() < 1e-9);
+
+        // Both outputs must pass SafetyGate MIT range validation without HardwareLimitExceeded.
+        let mut hal = BenchNullHal::new(true);
+        let mut gate = doso_safety::SafetyGate::new(SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        });
+        gate.enable_motors(&mut hal).unwrap();
+        gate.filter_and_dispatch(&mut hal, &p, now_us, None, &out_none)
+            .unwrap();
+        gate.filter_and_dispatch(&mut hal, &p, now_us, Some((&low, &high)), &out_bounded)
+            .unwrap();
+    }
+
+    #[test]
+    fn height_handover_clamps_out_of_bound_entry_pose_without_profile_bound_trip() {
+        let make_pkg = |name: &str, hip_lim: f64, stand12: &[f64; 12]| {
+            let pose_str = format!(
+                "[{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 0.0, 0.0, 0.0, 0.0]",
+                stand12[0],
+                stand12[1],
+                stand12[2],
+                stand12[3],
+                stand12[4],
+                stand12[5],
+                stand12[6],
+                stand12[7],
+                stand12[8],
+                stand12[9],
+                stand12[10],
+                stand12[11],
+            );
+            let yaml = format!(
+                r#"
+schema_version: 2
+name: {name}
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: "mock.onnx"
+kinematics:
+  standing_pose: {pose_str}
+  stand_up_counts: 20
+  sit_down_counts: 20
+inputs:
+  - tensor: obs
+    history:
+      length: 1
+      layout: frame_major
+      order: oldest_first
+      padding: repeat_first
+    obs:
+      - ang_vel
+      - gravity
+      - cmd_vel
+      - dof_pos_12
+      - dof_vel_16
+      - last_action
+action_decode:
+  scale_per_group: [0.125, 0.25, 0.25, 5.0]
+  raw_clip: [-100.0, 100.0]
+  lower_limits: [-{hip_lim}, -3.14, -6.28, -{hip_lim}, -3.14, -6.28, -{hip_lim}, -3.14, -6.28, -{hip_lim}, -3.14, -6.28, -37.69, -37.69, -37.69, -37.69]
+  upper_limits: [{hip_lim}, 3.14, 6.28, {hip_lim}, 3.14, 6.28, {hip_lim}, 3.14, 6.28, {hip_lim}, 3.14, 6.28, 37.69, 37.69, 37.69, 37.69]
+gains:
+  kp: {{ hip: 90.0, thigh: 90.0, calf: 90.0 }}
+  kd: {{ hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }}
+  stand_kd: {{ hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 5.0 }}
+"#
+            );
+            LoadedPolicyPackage::load_and_verify(
+                &yaml,
+                b"mock",
+                None,
+                Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+            )
+            .unwrap()
+        };
+
+        let wide_pose: [f64; 12] = [
+            0.405, -0.55, 1.1, -0.405, -0.55, 1.1, 0.405, -0.55, 1.1, -0.405, -0.55, 1.1,
+        ];
+        let tight_pose: [f64; 12] = [
+            0.0, -0.55, 1.1, 0.0, -0.55, 1.1, 0.0, -0.55, 1.1, 0.0, -0.55, 1.1,
+        ];
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine
+            .register_policy(make_pkg("wide_walk", 0.41, &wide_pose), Some("stairs"))
+            .unwrap();
+        engine
+            .register_policy(make_pkg("tight_walk", 0.39, &tight_pose), Some("tight"))
+            .unwrap();
+        engine.switch_profile("stairs").unwrap();
+
+        let mut now_us = 1_000_000u64;
+        engine.step_with_inputs(
+            pose_proprio(now_us, &wide_pose),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.enable_motors().unwrap();
+        engine.stand_up().unwrap();
+        for _ in 0..100 {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                pose_proprio(now_us, &wide_pose),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+            if engine.fsm == FsmState::Standing {
+                break;
+            }
+        }
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        // Online switch from 0.405 hip pose into +/-0.39 tight bounds must clamp entry pose cleanly.
+        engine.switch_profile("tight").unwrap();
+        for _ in 0..(super::PROFILE_SWITCH_BLEND_FRAMES + 15) {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                pose_proprio(now_us, &wide_pose),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+        }
+        assert!(engine.safety.motor_output_enabled());
+        assert_eq!(engine.safety.latched_fault(), None);
+        assert_eq!(engine.fsm, FsmState::Standing);
+    }
+
+    #[test]
+    fn standing_extreme_angle_and_tilt_keep_running_while_stale_proprio_soft_damps() {
+        let stand12: [f64; 12] = std::array::from_fn(|i| STANDING[i]);
+        let make_standing = || -> (BrainEngine, u64) {
+            let mut engine = BrainEngine::new(
+                Box::new(BenchNullHal::new(true)),
+                SafetyConfig {
+                    allow_motor_enable: true,
+                    ..SafetyConfig::default()
+                },
+            );
+            engine
+                .register_policy(
+                    make_mock_locomotion_pkg("mock_walk", &stand12),
+                    Some("stairs"),
+                )
+                .unwrap();
+            engine.switch_profile("stairs").unwrap();
+            let mut now_us = 1_000_000u64;
+            engine.step_with_inputs(
+                standing_proprio(now_us, 50.4, 30.0),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+            engine.enable_motors().unwrap();
+            engine.stand_up().unwrap();
+            now_us = drive_to_completion(&mut engine, now_us, 200);
+            assert_eq!(engine.fsm, FsmState::Standing);
+            (engine, now_us)
+        };
+
+        // Case A: Standing extreme leg angles and arbitrary tilt do NOT trip or drop control.
+        {
+            let (mut engine, mut now_us) = make_standing();
+            for (q_leg, pg) in [(-4.50, [1.0, 0.0, 0.0]), (-6.00, [0.0, 0.0, 1.0])] {
+                now_us += 20_000;
+                let mut p = standing_proprio(now_us, 50.4, 30.0);
+                p.joints[1].q = q_leg;
+                p.imu.projected_gravity = pg;
+                engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, true);
+                assert_eq!(engine.fsm, FsmState::Standing);
+                assert!(engine.safety.motor_output_enabled());
+                assert_eq!(engine.safety.latched_fault(), None);
+            }
+        }
+
+        // Case B: Standing single-joint StaleProprioception triggers Kp=0 passive damping and holds cushion.
+        {
+            let (mut engine, mut now_us) = make_standing();
+            for _ in 0..5 {
+                now_us += 20_000;
+                let mut p = standing_proprio(now_us, 50.4, 30.0);
+                p.joints[3].online = false;
+                engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, true);
+                assert_eq!(engine.fsm, FsmState::Damping);
+                assert!(engine.safety.motor_output_enabled());
+                assert_eq!(
+                    engine.safety.latched_fault(),
+                    Some(doso_safety::SafetyTripReason::StaleProprioception)
+                );
+            }
+            for _ in 0..200 {
+                now_us += 20_000;
+                engine.step_with_inputs(
+                    standing_proprio(now_us, 50.4, 30.0),
+                    doso_core::RemotePadState::default(),
+                    now_us,
+                    true,
+                );
+                if engine.fsm == FsmState::Grounded && !engine.safety.motor_output_enabled() {
+                    break;
+                }
+            }
+            assert_eq!(engine.fsm, FsmState::Grounded);
+            assert!(!engine.safety.motor_output_enabled());
+        }
+    }
+
+    struct CaptureHal {
+        inner: BenchNullHal,
+        last_cmd: std::sync::Arc<std::sync::Mutex<doso_core::MitCmd16>>,
+    }
+
+    impl CaptureHal {
+        fn new(last_cmd: std::sync::Arc<std::sync::Mutex<doso_core::MitCmd16>>) -> Self {
+            Self {
+                inner: BenchNullHal::new(true),
+                last_cmd,
+            }
+        }
+    }
+
+    impl doso_hal::HalBackend for CaptureHal {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+
+        fn sample_proprio(&mut self, now_us: u64) -> doso_core::ProprioFrame {
+            self.inner.sample_proprio(now_us)
+        }
+
+        fn sample_remote(&mut self, now_us: u64) -> doso_core::RemotePadState {
+            self.inner.sample_remote(now_us)
+        }
+
+        fn set_tx_enabled(&mut self, enabled: bool) {
+            self.inner.set_tx_enabled(enabled);
+        }
+
+        fn tx_enabled(&self) -> bool {
+            self.inner.tx_enabled()
+        }
+
+        fn enable_motors(&mut self) -> anyhow::Result<()> {
+            self.inner.enable_motors()
+        }
+
+        fn disable_motors(&mut self, clear_errors: bool) -> anyhow::Result<()> {
+            self.inner.disable_motors(clear_errors)
+        }
+
+        fn send_mit_verified(&mut self, cmd: &doso_core::MitCmd16) -> anyhow::Result<()> {
+            *self.last_cmd.lock().unwrap() = *cmd;
+            self.inner.send_mit_verified(cmd)
+        }
+
+        fn diagnostics(&self) -> doso_hal::HalDiagnostics {
+            self.inner.diagnostics()
+        }
+    }
+
+    fn total_and_max_regen_w(cmd: &doso_core::MitCmd16, p: &doso_core::ProprioFrame) -> (f64, f64) {
+        let mut p_tot = 0.0_f64;
+        let mut p_max = 0.0_f64;
+        for i in 0..NUM_JOINTS {
+            let tau = if i < WHEEL_START_INDEX {
+                (cmd.0[i].kp * (cmd.0[i].q - p.joints[i].q) - cmd.0[i].kd * p.joints[i].dq)
+                    .clamp(-120.0, 120.0)
+            } else {
+                (cmd.0[i].kd * (cmd.0[i].dq - p.joints[i].dq)).clamp(-17.0, 17.0)
+            };
+            let pn = (-tau * p.joints[i].dq).max(0.0);
+            p_tot += pn;
+            p_max = p_max.max(pn);
+        }
+        (p_tot, p_max)
+    }
+
+    #[test]
+    fn walking_regen_limiter_caps_nominal_and_derates_at_high_vbus() {
+        use std::sync::{Arc, Mutex};
+
+        let captured = Arc::new(Mutex::new(doso_core::MitCmd16::default()));
+        let mut engine = BrainEngine::new(
+            Box::new(CaptureHal::new(captured.clone())),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let stand12: [f64; 12] = std::array::from_fn(|i| STANDING[i]);
+        engine
+            .register_policy(
+                make_mock_locomotion_pkg("mock_walk", &stand12),
+                Some("stairs"),
+            )
+            .unwrap();
+        engine.switch_profile("stairs").unwrap();
+        engine.enable_motors().unwrap();
+        engine.tick_200hz(10_000);
+        engine.fsm = FsmState::Walking;
+        engine.last_commanded_pose = JointVec16(STANDING);
+
+        let mut raw_cmd = doso_core::MitCmd16::default();
+        for (i, &q) in STANDING.iter().enumerate().take(WHEEL_START_INDEX) {
+            raw_cmd.0[i] = doso_core::MitTarget::leg_pd(q, 90.0, 6.93);
+        }
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            raw_cmd.0[w] = doso_core::MitTarget::wheel_vel(0.0, 5.0);
+        }
+
+        // At 50.4V with wheels braking from 38 rad/s (~2584W raw), limiter caps to <= 900W / <= 300W per joint.
+        let mut p_low = standing_proprio(20_000, 50.4, 30.0);
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            p_low.joints[w].dq = 38.0;
+        }
+        engine
+            .dispatch_mit_checked(&p_low, 20_000, None, &raw_cmd)
+            .unwrap();
+        let sent_low = *captured.lock().unwrap();
+        let (tot_low, max_low) = total_and_max_regen_w(&sent_low, &p_low);
+        assert!(tot_low <= 900.1, "expected <= 900W total, got {tot_low}");
+        assert!(max_low <= 300.1, "expected <= 300W joint, got {max_low}");
+        assert!(tot_low > 850.0, "budget under-utilized: {tot_low}");
+        assert_eq!(
+            engine.last_active_mit.unwrap().0,
+            raw_cmd,
+            "last_active_mit must preserve raw command without compounding attenuation"
+        );
+
+        // At 58.0V+, 200Hz non-policy tick re-evaluates raw last_active_mit down to 0.25x (<= 225W / <= 75W).
+        let mut p_high = standing_proprio(25_000, 58.0, 30.0);
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            p_high.joints[w].dq = 38.0;
+        }
+        engine.step_with_inputs(p_high, doso_core::RemotePadState::default(), 25_000, false);
+        let sent_high = *captured.lock().unwrap();
+        let (tot_high, max_high) = total_and_max_regen_w(&sent_high, &p_high);
+        assert!(
+            tot_high <= 225.1,
+            "expected <= 225W total at 58V, got {tot_high}"
+        );
+        assert!(
+            max_high <= 75.1,
+            "expected <= 75W joint at 58V, got {max_high}"
+        );
+        assert!(
+            tot_high > 200.0,
+            "high-vbus budget under-utilized: {tot_high}"
+        );
+    }
+
+    #[test]
+    fn protective_damp_regen_guard_scales_kd_purely_at_high_wheel_speed() {
+        use std::sync::{Arc, Mutex};
+
+        // Direct guard verification at low vs high wheel velocity.
+        let mut damp_cmd = doso_core::MitCmd16::default();
+        for (i, &q) in STANDING.iter().enumerate().take(WHEEL_START_INDEX) {
+            damp_cmd.0[i] = doso_core::MitTarget::leg_pd(q, 0.0, 8.0);
+        }
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            damp_cmd.0[w] = doso_core::MitTarget::wheel_vel(0.0, 3.0);
+        }
+        let mut p_slow = standing_proprio(10_000, 50.4, 30.0);
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            p_slow.joints[w].dq = 3.0;
+        }
+        let slow_out = BrainEngine::apply_damp_regen_guard(&damp_cmd, &p_slow);
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            assert!((slow_out.0[w].kd - 3.0).abs() < 1e-9);
+            assert_eq!(slow_out.0[w].dq, 0.0);
+            assert_eq!(slow_out.0[w].kp, 0.0);
+        }
+
+        // End-to-end ProtectiveDamp via CaptureHal after StaleProprioception soft-trip.
+        let captured = Arc::new(Mutex::new(doso_core::MitCmd16::default()));
+        let mut engine = BrainEngine::new(
+            Box::new(CaptureHal::new(captured.clone())),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let stand12: [f64; 12] = std::array::from_fn(|i| STANDING[i]);
+        engine
+            .register_policy(
+                make_mock_locomotion_pkg("mock_walk", &stand12),
+                Some("stairs"),
+            )
+            .unwrap();
+        engine.switch_profile("stairs").unwrap();
+        let mut now_us = 1_000_000u64;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 50.4, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.enable_motors().unwrap();
+        engine.stand_up().unwrap();
+        now_us = drive_to_completion(&mut engine, now_us, 200);
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        now_us += 20_000;
+        let mut p_trip = standing_proprio(now_us, 50.4, 30.0);
+        p_trip.joints[3].online = false;
+        engine.step_with_inputs(p_trip, doso_core::RemotePadState::default(), now_us, true);
+        assert_eq!(engine.fsm, FsmState::Damping);
+
+        now_us += 5_000;
+        let mut p_spin = standing_proprio(now_us, 50.4, 30.0);
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            p_spin.joints[w].dq = 38.0;
+        }
+        engine.step_with_inputs(p_spin, doso_core::RemotePadState::default(), now_us, false);
+        let sent = *captured.lock().unwrap();
+        let (tot, max_j) = total_and_max_regen_w(&sent, &p_spin);
+        assert!(tot <= 600.1, "expected <= 600W damp regen, got {tot}");
+        assert!(
+            max_j <= 200.1,
+            "expected <= 200W per-joint damp regen, got {max_j}"
+        );
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            assert_eq!(sent.0[w].kp, 0.0);
+            assert_eq!(sent.0[w].dq, 0.0, "pure kd scaling must keep wheel dq=0");
+            assert!(sent.0[w].kd > 0.0 && sent.0[w].kd < 3.0);
+        }
+    }
+
+    #[test]
+    fn walk_cmd_decel_slew_ramp_smooths_braking_without_delaying_startup() {
+        let yaml = r#"
+schema_version: 2
+name: walk_ramp_mock
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: "mock.onnx"
+kinematics:
+  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
+  stand_up_counts: 20
+  sit_down_counts: 20
+inputs:
+  - tensor: obs
+    history:
+      length: 1
+      layout: frame_major
+      order: oldest_first
+      padding: repeat_first
+    obs:
+      - ang_vel
+      - gravity
+      - cmd_vel
+      - dof_pos_12
+      - dof_vel_16
+      - last_action
+action_decode:
+  scale_per_group: [0.125, 0.25, 0.25, 5.0]
+  raw_clip: [-100.0, 100.0]
+  lower_limits: [-0.41, -3.14, 0.0, -0.41, -3.14, -3.14, -0.41, -3.14, -6.28, -0.41, -3.14, 0.0, -37.69, -37.69, -37.69, -37.69]
+  upper_limits: [0.41, 3.14, 3.14, 0.41, 3.14, 0.0, 0.41, 3.14, 0.0, 0.41, 3.14, 6.28, 37.69, 37.69, 37.69, 37.69]
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+command_limits:
+  vx_max: 3.8
+  vy_max: 1.0
+  yaw_max: 2.0
+"#;
+        let pkg = LoadedPolicyPackage::load_and_verify(
+            yaml,
+            b"mock",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine.register_policy(pkg, Some("stairs")).unwrap();
+        engine.switch_profile("stairs").unwrap();
+        let mut now_us = 1_000_000u64;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 50.4, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.enable_motors().unwrap();
+        engine.stand_up().unwrap();
+        now_us = drive_to_completion(&mut engine, now_us, 100);
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        // 1. Immediate acceleration: tick 1 feeds full (3.8, 1.0, 2.0) to policy.
+        engine
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: 3.8,
+                vy: 1.0,
+                yaw: 2.0,
+            })
+            .unwrap();
+        now_us += 20_000;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 50.4, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        let obs1 = &engine.latest_history().unwrap().observation;
+        assert!((obs1[6] - 3.8).abs() < 1e-6);
+        assert!((obs1[7] - 1.0).abs() < 1e-6);
+        assert!((obs1[8] - 2.0).abs() < 1e-6);
+
+        // 2. Smooth deceleration to zero: first tick steps down by 0.07 vx / 0.05 vy / 0.10 yaw.
+        engine
+            .set_walk_velocity(doso_core::WalkCommand::default())
+            .unwrap();
+        assert_eq!(engine.walk_command(), doso_core::WalkCommand::default());
+        now_us += 20_000;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 50.4, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        let obs2 = &engine.latest_history().unwrap().observation;
+        assert!((obs2[6] - 3.73).abs() < 1e-6, "got vx={}", obs2[6]);
+        assert!((obs2[7] - 0.95).abs() < 1e-6, "got vy={}", obs2[7]);
+        assert!((obs2[8] - 1.90).abs() < 1e-6, "got yaw={}", obs2[8]);
+
+        let mut prev_vx = obs2[6];
+        for _ in 0..55 {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                standing_proprio(now_us, 50.4, 30.0),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+            let cur_vx = engine.latest_history().unwrap().observation[6];
+            assert!(cur_vx <= prev_vx + 1e-9 && cur_vx >= -1e-9);
+            prev_vx = cur_vx;
+        }
+        assert!(
+            prev_vx.abs() < 1e-6,
+            "expected 0 after 1.1s decel, got {prev_vx}"
+        );
+
+        // 3. Sign reversal (+1.4 -> -0.7) ramps continuously rather than snapping negative in 1 tick.
+        engine
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: 1.4,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        now_us += 20_000;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 50.4, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        assert!((engine.latest_history().unwrap().observation[6] - 1.4).abs() < 1e-6);
+
+        engine
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: -0.7,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        now_us += 20_000;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 50.4, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        assert!((engine.latest_history().unwrap().observation[6] - 1.33).abs() < 1e-6);
+    }
+
+    #[test]
+    fn yunzhuo_remote_loss_in_handstand_lands_upright_before_sitting_down() {
+        let yaml = r#"
+schema_version: 2
+name: handstand_remote_loss_mock
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: "mock.onnx"
+kinematics:
+  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
+  stand_up_counts: 20
+  sit_down_counts: 20
+inputs:
+  - tensor: obs
+    history:
+      length: 10
+      layout: frame_major
+      order: oldest_first
+      padding: repeat_first
+    obs:
+      - ang_vel
+      - gravity
+      - { source: velocity_cmd, scale_per_axis: [1.0, 1.0, 0.25] }
+      - cmd_handstand
+      - dof_pos_12
+      - dof_vel_16
+      - last_action
+outputs:
+  action_tensor: actions
+action_decode:
+  scale_per_group: [0.25, 0.5, 0.5, 8.0]
+  lower_limits: [-0.39, -3.00, 0.02, -0.39, -0.60, -3.00, -0.39, -0.70, -3.00, -0.39, -3.00, 0.02, -35.0, -35.0, -35.0, -35.0]
+  upper_limits: [0.39, 0.60, 3.00, 0.39, 3.00, -0.02, 0.39, 3.00, -0.02, 0.39, 0.70, 3.00, 35.0, 35.0, 35.0, 35.0]
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+command_limits:
+  vx_max: 1.0
+  vy_max: 0.6
+  yaw_max: 7.5
+capabilities:
+  handstand:
+    max_abs_gravity_y: 0.65
+    min_gravity_x: -0.55
+    max_gravity_z: 0.45
+    right_stick_yaw_gain: 1.25
+"#;
+        let pkg = LoadedPolicyPackage::load_and_verify(
+            yaml,
+            b"mock",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine.register_policy(pkg, Some("flat")).unwrap();
+
+        let mut now_us = 100_000u64;
+        // Connect YunZhuo with H low -> high to arm signal-loss tracker, L1 stand up, R2 handstand=ON.
+        let h_low = doso_core::RemotePadState {
+            active: true,
+            h_enabled: Some(false),
+            ..Default::default()
+        };
+        engine.step_with_inputs(standing_proprio(now_us, 52.0, 30.0), h_low, now_us, true);
+        now_us += 20_000;
+        let mut pad = doso_core::RemotePadState {
+            active: true,
+            h_enabled: Some(true),
+            l1: true,
+            ..Default::default()
+        };
+        engine.step_with_inputs(standing_proprio(now_us, 52.0, 30.0), pad, now_us, true);
+        assert!(engine.safety.motor_output_enabled());
+
+        pad.l1 = false;
+        for _ in 0..30 {
+            now_us += 20_000;
+            engine.step_with_inputs(standing_proprio(now_us, 52.0, 30.0), pad, now_us, true);
+            if engine.fsm == FsmState::Standing {
+                break;
+            }
+        }
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        now_us += 20_000;
+        pad.r2 = true;
+        engine.step_with_inputs(standing_proprio(now_us, 52.0, 30.0), pad, now_us, true);
+        assert_eq!(engine.fsm, FsmState::Walking);
+        assert!(engine.handstand_enabled());
+
+        // Lose YunZhuo link while vertically inverted in Handstand (pg = [0.998, 0.0, -0.06]).
+        for _ in 0..60 {
+            now_us += 20_000;
+            let mut inv = standing_proprio(now_us, 52.0, 30.0);
+            inv.imu.projected_gravity = [0.998, 0.0, -0.06];
+            engine.step_with_inputs(inv, doso_core::RemotePadState::default(), now_us, true);
+            assert!(!engine.handstand_enabled());
+            assert_eq!(engine.walk_command(), doso_core::WalkCommand::default());
+            assert_eq!(
+                engine.fsm,
+                FsmState::Walking,
+                "must stay in Walking policy until robot lands on 4 wheels"
+            );
+            assert!(engine.safety.motor_output_enabled());
+        }
+
+        // Robot lowers back onto 4 wheels: settles cleanly, runs SitDown, and disables motors.
+        let mut saw_transition = false;
+        for _ in 0..250 {
+            now_us += 20_000;
+            let up = standing_proprio(now_us, 52.0, 30.0);
+            engine.step_with_inputs(up, doso_core::RemotePadState::default(), now_us, true);
+            if engine.fsm == FsmState::Transitioning {
+                saw_transition = true;
+            }
+            if engine.fsm == FsmState::Grounded && !engine.safety.motor_output_enabled() {
+                break;
+            }
+        }
+        assert!(
+            saw_transition,
+            "expected graceful SitDown transition after 4-wheel landing"
+        );
+        assert_eq!(engine.fsm, FsmState::Grounded);
+        assert!(!engine.safety.motor_output_enabled());
     }
 }

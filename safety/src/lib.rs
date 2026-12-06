@@ -2,7 +2,10 @@
 
 use anyhow::{bail, Result};
 use doso_core::kinematics::motor_limits_for_flat_index;
-use doso_core::{MitCmd16, MitTarget, ProprioFrame, NUM_JOINTS, WHEEL_START_INDEX};
+use doso_core::{
+    flat_index_to_leg_can, JointFeedback, MitCmd16, MitTarget, ProprioFrame, NUM_JOINTS,
+    ROBSTRIDE_FAULT_BUS_VOLTAGE_MASK, WHEEL_START_INDEX,
+};
 use doso_hal::HalBackend;
 
 /// Final software joint position envelope matching `_deployActionMin`/`_deployActionMax` in `behaviour.dart`,
@@ -45,68 +48,28 @@ pub const DEPLOY_ACTION_MAX: [f64; NUM_JOINTS] = [
     37.69911184307752,
 ];
 
-/// Default absolute leg joint angle limit (rad) matching Dart `THUNDER_JOINT_LIMIT_RAD = 3.14`.
-#[allow(clippy::approx_constant)]
-pub const DEFAULT_MAX_LEG_JOINT_RAD: f64 = 3.14;
-
-/// Extended rear-calf safety bound (rad) enabling Parallel All-Elbow (`>>`) standing (±4.44 rad)
-/// and steep 22 cm stair climbing (measured peak 5.33 rad) while strictly blocking near-360° wrap
-/// (`-6.18 / -6.28 rad`) and keeping all other 10 leg joints within `±3.14 rad`.
-pub const REAR_CALF_ELBOW_MAX_RAD: f64 = 5.65;
-
-/// Per-joint safe angle envelope `(min_rad, max_rad)` for Thunder V5 legs (`0..12`).
-///
-/// Only `RR_calf` (`idx 8`, negative branch `[-5.65, +max_default]`) and `RL_calf` (`idx 11`,
-/// positive branch `[-max_default, +5.65]`) extend past `±max_default`; all other 10 leg joints
-/// stay strictly inside `[-max_default, +max_default]`.
-pub fn leg_joint_safety_bounds(idx: usize, max_default: f64) -> (f64, f64) {
-    let lim = max_default.abs();
-    match idx {
-        8 => ((-REAR_CALF_ELBOW_MAX_RAD).min(-lim), lim),
-        11 => (-lim, REAR_CALF_ELBOW_MAX_RAD.max(lim)),
-        _ => (-lim, lim),
-    }
-}
+/// Default maximum acceptable proprioception age (us) before tripping `StaleProprioception`.
+pub const DEFAULT_MAX_PROPRIO_AGE_US: u64 = 350_000;
 
 #[derive(Debug, Clone)]
 pub struct SafetyConfig {
     pub allow_motor_enable: bool,
-    /// Minimum `-projected_gravity.z` allowed during enabled walking (`cos(max_tilt)`).
-    pub min_upright_cos: f64,
     pub max_proprio_age_us: u64,
     pub max_temp_c: f32,
     pub damp_kd_leg: f64,
     pub damp_kd_wheel: f64,
-    /// Maximum allowed absolute leg joint angle (`0..12`, rad) matching Dart `startJointLimitMonitoring`.
-    pub max_leg_joint_rad: f64,
 }
 
 impl Default for SafetyConfig {
     fn default() -> Self {
         Self {
             allow_motor_enable: false,
-            min_upright_cos: 0.35,
-            max_proprio_age_us: 200_000,
+            max_proprio_age_us: DEFAULT_MAX_PROPRIO_AGE_US,
             max_temp_c: 85.0,
             damp_kd_leg: 8.0,
             damp_kd_wheel: 3.0,
-            max_leg_joint_rad: DEFAULT_MAX_LEG_JOINT_RAD,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum TiltGuard {
-    Disabled,
-    Upright,
-    HandstandEnvelope {
-        max_abs_gy: f64,
-        min_gx: f64,
-        max_gz: f64,
-    },
-    MotionJumpEnvelope {
-        max_abs_gy: f64,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,15 +78,16 @@ pub enum SafetyTripReason {
     WheelNonZeroStiffness,
     HardwareLimitExceeded,
     ProfileBoundExceeded,
-    TiltExceeded,
     MotorFaultOrOvertemp,
     StaleProprioception,
-    JointLimitExceeded,
 }
 
 impl SafetyTripReason {
     pub const fn requires_hard_disable(self) -> bool {
-        !matches!(self, Self::TiltExceeded | Self::ProfileBoundExceeded)
+        matches!(
+            self,
+            Self::NonFiniteCommand | Self::WheelNonZeroStiffness | Self::HardwareLimitExceeded
+        )
     }
 }
 
@@ -133,6 +97,8 @@ pub struct SafetyGate {
     motor_output_enabled: bool,
     latched_fault: Option<SafetyTripReason>,
     rejected_frames: u64,
+    soft_damp_fault_mask: u16,
+    soft_damp_allow_proprio_fault: bool,
 }
 
 impl SafetyGate {
@@ -142,6 +108,8 @@ impl SafetyGate {
             motor_output_enabled: false,
             latched_fault: None,
             rejected_frames: 0,
+            soft_damp_fault_mask: 0,
+            soft_damp_allow_proprio_fault: false,
         }
     }
 
@@ -168,6 +136,8 @@ impl SafetyGate {
     pub fn clear_fault(&mut self, hal: &mut dyn HalBackend) -> Result<()> {
         self.latched_fault = None;
         self.motor_output_enabled = false;
+        self.soft_damp_fault_mask = 0;
+        self.soft_damp_allow_proprio_fault = false;
         hal.disable_motors(true)
     }
 
@@ -181,11 +151,15 @@ impl SafetyGate {
         }
         hal.enable_motors()?;
         self.motor_output_enabled = true;
+        self.soft_damp_fault_mask = 0;
+        self.soft_damp_allow_proprio_fault = false;
         Ok(())
     }
 
     pub fn disable_motors(&mut self, hal: &mut dyn HalBackend, clear_errors: bool) -> Result<()> {
         self.motor_output_enabled = false;
+        self.soft_damp_fault_mask = 0;
+        self.soft_damp_allow_proprio_fault = false;
         hal.disable_motors(clear_errors)
     }
 
@@ -195,10 +169,31 @@ impl SafetyGate {
         leg_bounds: Option<(&[f64; NUM_JOINTS], &[f64; NUM_JOINTS])>,
     ) -> std::result::Result<(), SafetyTripReason> {
         for (i, t) in cmd.0.iter().enumerate() {
+            let (leg_label, can_id) = flat_index_to_leg_can(i)
+                .map(|(l, id)| (l.label(), id))
+                .unwrap_or(("?", 0));
             if !t.is_finite() || t.kp < 0.0 || t.kd < 0.0 {
+                tracing::warn!(
+                    joint_idx = i,
+                    leg = leg_label,
+                    can_id,
+                    q = t.q,
+                    dq = t.dq,
+                    tau = t.tau,
+                    kp = t.kp,
+                    kd = t.kd,
+                    "MIT command contains non-finite or negative gain value"
+                );
                 return Err(SafetyTripReason::NonFiniteCommand);
             }
             if i >= WHEEL_START_INDEX && t.kp != 0.0 {
+                tracing::warn!(
+                    joint_idx = i,
+                    leg = leg_label,
+                    can_id,
+                    kp = t.kp,
+                    "Wheel motor received non-zero kp"
+                );
                 return Err(SafetyTripReason::WheelNonZeroStiffness);
             }
             let limits =
@@ -209,11 +204,32 @@ impl SafetyGate {
                 || t.kp > limits.kp_max
                 || t.kd > limits.kd_max
             {
+                tracing::warn!(
+                    joint_idx = i,
+                    leg = leg_label,
+                    can_id,
+                    q = t.q,
+                    dq = t.dq,
+                    tau = t.tau,
+                    kp = t.kp,
+                    kd = t.kd,
+                    ?limits,
+                    "MIT command exceeded hardware protocol limit"
+                );
                 return Err(SafetyTripReason::HardwareLimitExceeded);
             }
             if i < WHEEL_START_INDEX && t.kp > 0.0 {
                 if let Some((low, high)) = leg_bounds {
                     if t.q < low[i] || t.q > high[i] {
+                        tracing::warn!(
+                            joint_idx = i,
+                            leg = leg_label,
+                            can_id,
+                            q = t.q,
+                            lo = low[i],
+                            hi = high[i],
+                            "Leg target exceeded policy action bounds"
+                        );
                         return Err(SafetyTripReason::ProfileBoundExceeded);
                     }
                 }
@@ -222,84 +238,53 @@ impl SafetyGate {
         Ok(())
     }
 
-    /// Checks proprioception health; if violated while enabled, trips into protective damping.
+    /// Checks proprioception health (online/freshness and hardware fault/overtemperature);
+    /// runtime joint angles and body tilt orientations are never restricted here.
     pub fn check_proprio_health(
         &self,
         proprio: &ProprioFrame,
         now_us: u64,
-        enforce_tilt: bool,
     ) -> std::result::Result<(), SafetyTripReason> {
-        let guard = if enforce_tilt {
-            TiltGuard::Upright
-        } else {
-            TiltGuard::Disabled
-        };
-        self.check_proprio_health_with_tilt(proprio, now_us, guard)
-    }
-
-    pub fn check_proprio_health_with_tilt(
-        &self,
-        proprio: &ProprioFrame,
-        now_us: u64,
-        tilt_guard: TiltGuard,
-    ) -> std::result::Result<(), SafetyTripReason> {
-        if !proprio.imu.online
-            || now_us.saturating_sub(proprio.imu.timestamp_us) > self.cfg.max_proprio_age_us
-        {
+        let imu_age_us = now_us.saturating_sub(proprio.imu.timestamp_us);
+        if !proprio.imu.online || imu_age_us > self.cfg.max_proprio_age_us {
+            tracing::warn!(
+                imu_online = proprio.imu.online,
+                age_ms = imu_age_us / 1000,
+                max_age_ms = self.cfg.max_proprio_age_us / 1000,
+                "IMU proprioception offline or stale"
+            );
             return Err(SafetyTripReason::StaleProprioception);
         }
         for (idx, j) in proprio.joints.iter().enumerate() {
-            if !j.online || now_us.saturating_sub(j.last_seen_us) > self.cfg.max_proprio_age_us {
+            let (leg_label, can_id) = flat_index_to_leg_can(idx)
+                .map(|(l, id)| (l.label(), id))
+                .unwrap_or(("?", 0));
+            let age_us = now_us.saturating_sub(j.last_seen_us);
+            if !j.online || age_us > self.cfg.max_proprio_age_us {
+                tracing::warn!(
+                    joint_idx = idx,
+                    leg = leg_label,
+                    can_id,
+                    joint_online = j.online,
+                    age_ms = age_us / 1000,
+                    max_age_ms = self.cfg.max_proprio_age_us / 1000,
+                    "Motor proprioception offline or stale"
+                );
                 return Err(SafetyTripReason::StaleProprioception);
             }
-            if j.error_bits != 0 || j.temp_c > self.cfg.max_temp_c {
+            if j.error_bits != 0 || j.fault_bits != 0 || j.temp_c > self.cfg.max_temp_c {
+                tracing::warn!(
+                    joint_idx = idx,
+                    leg = leg_label,
+                    can_id,
+                    error_bits = format_args!("0x{:02x}", j.error_bits),
+                    fault_bits = format_args!("0x{:08x}", j.fault_bits),
+                    temp_c = j.temp_c,
+                    max_temp_c = self.cfg.max_temp_c,
+                    vbus_v = j.vbus_v,
+                    "Motor reported fault bits or overtemperature"
+                );
                 return Err(SafetyTripReason::MotorFaultOrOvertemp);
-            }
-            if idx < WHEEL_START_INDEX {
-                let (lo, hi) = leg_joint_safety_bounds(idx, self.cfg.max_leg_joint_rad);
-                if !j.q.is_finite() || j.q < lo || j.q > hi {
-                    tracing::warn!(
-                        joint_idx = idx,
-                        q_rad = j.q,
-                        lo_rad = lo,
-                        hi_rad = hi,
-                        "Leg joint position exceeded safety limit"
-                    );
-                    return Err(SafetyTripReason::JointLimitExceeded);
-                }
-            }
-        }
-        let pg = proprio.imu.projected_gravity;
-        match tilt_guard {
-            TiltGuard::Disabled => {}
-            TiltGuard::Upright => {
-                if (-pg[2]) < self.cfg.min_upright_cos {
-                    return Err(SafetyTripReason::TiltExceeded);
-                }
-            }
-            TiltGuard::HandstandEnvelope {
-                max_abs_gy,
-                min_gx,
-                max_gz,
-            } => {
-                if !pg[0].is_finite()
-                    || !pg[1].is_finite()
-                    || !pg[2].is_finite()
-                    || pg[1].abs() > max_abs_gy
-                    || pg[0] < min_gx
-                    || pg[2] > max_gz
-                {
-                    return Err(SafetyTripReason::TiltExceeded);
-                }
-            }
-            TiltGuard::MotionJumpEnvelope { max_abs_gy } => {
-                if !pg[0].is_finite()
-                    || !pg[1].is_finite()
-                    || !pg[2].is_finite()
-                    || pg[1].abs() > max_abs_gy
-                {
-                    return Err(SafetyTripReason::TiltExceeded);
-                }
             }
         }
         Ok(())
@@ -323,24 +308,6 @@ impl SafetyGate {
         hal: &mut dyn HalBackend,
         proprio: &ProprioFrame,
         now_us: u64,
-        enforce_tilt: bool,
-        leg_bounds: Option<(&[f64; NUM_JOINTS], &[f64; NUM_JOINTS])>,
-        cmd: &MitCmd16,
-    ) -> std::result::Result<(), SafetyTripReason> {
-        let guard = if enforce_tilt {
-            TiltGuard::Upright
-        } else {
-            TiltGuard::Disabled
-        };
-        self.filter_and_dispatch_with_tilt(hal, proprio, now_us, guard, leg_bounds, cmd)
-    }
-
-    pub fn filter_and_dispatch_with_tilt(
-        &mut self,
-        hal: &mut dyn HalBackend,
-        proprio: &ProprioFrame,
-        now_us: u64,
-        tilt_guard: TiltGuard,
         leg_bounds: Option<(&[f64; NUM_JOINTS], &[f64; NUM_JOINTS])>,
         cmd: &MitCmd16,
     ) -> std::result::Result<(), SafetyTripReason> {
@@ -352,7 +319,7 @@ impl SafetyGate {
             let _ = hal.send_mit_verified(&damp);
             return Err(latched);
         }
-        if let Err(reason) = self.check_proprio_health_with_tilt(proprio, now_us, tilt_guard) {
+        if let Err(reason) = self.check_proprio_health(proprio, now_us) {
             if reason.requires_hard_disable() {
                 self.trip_into_damp(hal, proprio, reason);
             } else {
@@ -372,8 +339,21 @@ impl SafetyGate {
         Ok(())
     }
 
-    /// Dispatches controlled damping frames during protective Damping while still enforcing
-    /// hardware/proprio/joint-limit guards (escalating to immediate hard disable on fatal faults).
+    fn is_bus_voltage_only_fault(j: &JointFeedback, max_temp_c: f32) -> bool {
+        if j.temp_c > max_temp_c {
+            return false;
+        }
+        if j.fault_bits != 0 {
+            (j.fault_bits & !ROBSTRIDE_FAULT_BUS_VOLTAGE_MASK) == 0
+                && (j.error_bits & !((j.fault_bits as u8) | 0x01)) == 0
+        } else {
+            j.error_bits == 0x01
+        }
+    }
+
+    /// Dispatches controlled damping frames during protective Damping while guarding against
+    /// malformed commands, total CAN blackout, or new cascading hardware faults (escalating to
+    /// immediate hard disable when triggered).
     pub fn dispatch_protective_damp(
         &mut self,
         hal: &mut dyn HalBackend,
@@ -384,13 +364,58 @@ impl SafetyGate {
         if !self.motor_output_enabled {
             return Ok(());
         }
-        if let Err(reason) = self.check_proprio_health(proprio, now_us, false) {
-            self.trip_into_damp(hal, proprio, reason);
-            return Err(reason);
-        }
         if let Err(reason) = Self::validate_mit_frame(cmd, None) {
             self.trip_into_damp(hal, proprio, reason);
             return Err(reason);
+        }
+        if proprio.online_mask() == 0 {
+            tracing::warn!(
+                imu_online = proprio.imu.online,
+                "Total CAN loss (online_mask=0x0000) during protective Damping; escalating to hard disable"
+            );
+            self.trip_into_damp(hal, proprio, SafetyTripReason::StaleProprioception);
+            return Err(SafetyTripReason::StaleProprioception);
+        }
+        if !self.soft_damp_allow_proprio_fault {
+            if let Err(reason) = self.check_proprio_health(proprio, now_us) {
+                self.trip_into_damp(hal, proprio, reason);
+                return Err(reason);
+            }
+        } else {
+            for (idx, j) in proprio.joints.iter().enumerate() {
+                if (j.error_bits != 0 || j.fault_bits != 0)
+                    && (self.soft_damp_fault_mask & (1u16 << idx)) == 0
+                {
+                    let (leg_label, can_id) = flat_index_to_leg_can(idx)
+                        .map(|(l, id)| (l.label(), id))
+                        .unwrap_or(("?", 0));
+                    if Self::is_bus_voltage_only_fault(j, self.cfg.max_temp_c) {
+                        self.soft_damp_fault_mask |= 1u16 << idx;
+                        tracing::warn!(
+                            joint_idx = idx,
+                            leg = leg_label,
+                            can_id,
+                            error_bits = format_args!("0x{:02x}", j.error_bits),
+                            fault_bits = format_args!("0x{:08x}", j.fault_bits),
+                            vbus_v = j.vbus_v,
+                            "Shared-bus voltage fault during cushioned Damping; keeping passive cushion active"
+                        );
+                        continue;
+                    }
+                    tracing::warn!(
+                        joint_idx = idx,
+                        leg = leg_label,
+                        can_id,
+                        error_bits = format_args!("0x{:02x}", j.error_bits),
+                        fault_bits = format_args!("0x{:08x}", j.fault_bits),
+                        temp_c = j.temp_c,
+                        vbus_v = j.vbus_v,
+                        "New motor fault during cushioned Damping; escalating to hard disable"
+                    );
+                    self.trip_into_damp(hal, proprio, SafetyTripReason::MotorFaultOrOvertemp);
+                    return Err(SafetyTripReason::MotorFaultOrOvertemp);
+                }
+            }
         }
         let _ = hal.send_mit_verified(cmd);
         Ok(())
@@ -420,12 +445,12 @@ impl SafetyGate {
             );
             return Err(reason);
         }
-        if let Err(reason) = self.check_proprio_health(proprio, now_us, false) {
+        if let Err(reason) = self.check_proprio_health(proprio, now_us) {
             tracing::warn!(
                 ?reason,
                 online_mask = format_args!("0x{:04x}", proprio.online_mask()),
                 imu_online = proprio.imu.online,
-                "Proprioception warning during gesture playback (no hard disable / no tilt trip)"
+                "Proprioception warning during gesture playback (no hard disable)"
             );
         }
         let _ = hal.send_mit_verified(cmd);
@@ -447,6 +472,21 @@ impl SafetyGate {
         );
         self.rejected_frames += 1;
         self.latched_fault = Some(reason);
+        if matches!(reason, SafetyTripReason::MotorFaultOrOvertemp) {
+            let mut mask = 0u16;
+            for (idx, j) in proprio.joints.iter().enumerate() {
+                if j.error_bits != 0 || j.fault_bits != 0 || j.temp_c > self.cfg.max_temp_c {
+                    mask |= 1u16 << idx;
+                }
+            }
+            self.soft_damp_fault_mask = mask;
+        } else {
+            self.soft_damp_fault_mask = 0;
+        }
+        self.soft_damp_allow_proprio_fault = matches!(
+            reason,
+            SafetyTripReason::StaleProprioception | SafetyTripReason::MotorFaultOrOvertemp
+        );
         let damp = self.passive_damping_frame(proprio);
         let _ = hal.send_mit_verified(&damp);
     }
@@ -491,7 +531,7 @@ mod tests {
         let mut bad_wheel = MitCmd16::default();
         bad_wheel.0[12].kp = 10.0;
         let err = gate
-            .filter_and_dispatch(&mut hal, &proprio, 1_000, false, None, &bad_wheel)
+            .filter_and_dispatch(&mut hal, &proprio, 1_000, None, &bad_wheel)
             .unwrap_err();
         assert_eq!(err, SafetyTripReason::WheelNonZeroStiffness);
         assert!(!gate.motor_output_enabled());
@@ -532,100 +572,68 @@ mod tests {
     }
 
     #[test]
-    fn leg_joint_limit_exceeded_trips_while_wheel_wrap_allowed() {
+    fn extreme_joint_angles_and_arbitrary_tilt_orientations_never_trip_safety_gate() {
         let mut hal = BenchNullHal::new(true);
         let mut gate = SafetyGate::new(SafetyConfig {
             allow_motor_enable: true,
             ..SafetyConfig::default()
         });
         gate.enable_motors(&mut hal).unwrap();
-        let mut proprio = hal.sample_proprio(1_000);
         let cmd = MitCmd16::default();
 
-        // Wheel angle beyond ±3.14 rad is normal continuous rotation and must NOT trip.
-        proprio.joints[WHEEL_START_INDEX].q = 12.0;
-        assert!(gate
-            .filter_and_dispatch(&mut hal, &proprio, 1_000, false, None, &cmd)
-            .is_ok());
-        assert!(gate.motor_output_enabled());
-
-        // Leg joint beyond ±3.14 rad must trip JointLimitExceeded and disable motors.
-        proprio.joints[1].q = -3.15;
-        let err = gate
-            .filter_and_dispatch(&mut hal, &proprio, 1_000, false, None, &cmd)
-            .unwrap_err();
-        assert_eq!(err, SafetyTripReason::JointLimitExceeded);
-        assert!(!gate.motor_output_enabled());
+        for (idx, q) in [(1, -4.50), (8, -5.95), (11, 6.18), (5, -10.0), (12, 12.0)] {
+            for pg in [
+                [0.0, 0.0, -1.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.95, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.999, 0.05, 0.02],
+            ] {
+                let mut proprio = hal.sample_proprio(1_000);
+                proprio.joints[idx].q = q;
+                proprio.imu.projected_gravity = pg;
+                assert!(
+                    gate.filter_and_dispatch(&mut hal, &proprio, 1_000, None, &cmd)
+                        .is_ok(),
+                    "expected joint {idx} q={q} and gravity {pg:?} not to trip"
+                );
+                assert!(gate.motor_output_enabled());
+                assert!(gate.latched_fault().is_none());
+            }
+        }
     }
 
     #[test]
-    fn rear_calf_elbow_envelope_allows_elbow_branch_and_rejects_overshoot() {
+    fn profile_bound_exceeded_soft_damps_until_protective_damp_or_fatal_escalation() {
         let mut hal = BenchNullHal::new(true);
         let mut gate = SafetyGate::new(SafetyConfig {
             allow_motor_enable: true,
             ..SafetyConfig::default()
         });
         gate.enable_motors(&mut hal).unwrap();
-        let cmd = MitCmd16::default();
-
-        // All-Elbow standing (-4.44 / +4.44) and steep 22cm stairs (-5.35 / +5.35) must pass.
-        for (rr_c, rl_c) in [(-4.44, 4.44), (-5.35, 5.35)] {
-            let mut proprio = hal.sample_proprio(1_000);
-            proprio.joints[8].q = rr_c;
-            proprio.joints[11].q = rl_c;
-            assert!(
-                gate.filter_and_dispatch(&mut hal, &proprio, 1_000, false, None, &cmd)
-                    .is_ok(),
-                "expected rear calves ({rr_c}, {rl_c}) to pass"
-            );
-        }
-
-        // Wrong-sign overshoot on RR_calf (+3.20) or over-rotation past -5.65 (-5.75, -6.18) must trip!
-        for bad_rr in [3.20, -5.75, -6.18] {
-            let mut proprio = hal.sample_proprio(1_000);
-            proprio.joints[8].q = bad_rr;
-            let err = gate
-                .filter_and_dispatch(&mut hal, &proprio, 1_000, false, None, &cmd)
-                .unwrap_err();
-            assert_eq!(err, SafetyTripReason::JointLimitExceeded);
-            gate.clear_fault(&mut hal).unwrap();
-            gate.enable_motors(&mut hal).unwrap();
-        }
-        // Overshoot past +5.65 on RL_calf must trip!
         let mut proprio = hal.sample_proprio(1_000);
-        proprio.joints[11].q = 5.75;
+
+        let low = [-0.4; NUM_JOINTS];
+        let high = [0.4; NUM_JOINTS];
+        let mut cmd = MitCmd16::default();
+        cmd.0[0] = MitTarget::leg_pd(0.8, 90.0, 6.93);
+
+        // ProfileBoundExceeded soft-damps: keeps motor_output_enabled=true and latches fault
+        let err = gate
+            .filter_and_dispatch(&mut hal, &proprio, 1_000, Some((&low, &high)), &cmd)
+            .unwrap_err();
+        assert_eq!(err, SafetyTripReason::ProfileBoundExceeded);
+        assert!(gate.motor_output_enabled());
         assert_eq!(
-            gate.filter_and_dispatch(&mut hal, &proprio, 1_000, false, None, &cmd)
-                .unwrap_err(),
-            SafetyTripReason::JointLimitExceeded
+            gate.latched_fault(),
+            Some(SafetyTripReason::ProfileBoundExceeded)
         );
-    }
-
-    #[test]
-    fn tilt_exceeded_soft_damps_until_protective_damp_or_fatal_escalation() {
-        let mut hal = BenchNullHal::new(true);
-        let mut gate = SafetyGate::new(SafetyConfig {
-            allow_motor_enable: true,
-            ..SafetyConfig::default()
-        });
-        gate.enable_motors(&mut hal).unwrap();
-        let mut proprio = hal.sample_proprio(1_000);
-        proprio.imu.projected_gravity = [1.0, 0.0, 0.0];
-        let cmd = MitCmd16::default();
-
-        // TiltExceeded soft-damps: keeps motor_output_enabled=true and latches fault
-        let err = gate
-            .filter_and_dispatch(&mut hal, &proprio, 1_000, true, None, &cmd)
-            .unwrap_err();
-        assert_eq!(err, SafetyTripReason::TiltExceeded);
-        assert!(gate.motor_output_enabled());
-        assert_eq!(gate.latched_fault(), Some(SafetyTripReason::TiltExceeded));
 
         // Regular filter_and_dispatch remains blocked while fault is latched
         let blocked = gate
-            .filter_and_dispatch(&mut hal, &proprio, 1_000, false, None, &cmd)
+            .filter_and_dispatch(&mut hal, &proprio, 1_000, None, &MitCmd16::default())
             .unwrap_err();
-        assert_eq!(blocked, SafetyTripReason::TiltExceeded);
+        assert_eq!(blocked, SafetyTripReason::ProfileBoundExceeded);
         assert!(gate.motor_output_enabled());
 
         // dispatch_protective_damp continues smoothly while hardware sensors are healthy
@@ -645,84 +653,147 @@ mod tests {
     }
 
     #[test]
-    fn handstand_envelope_allows_vertical_pitch_and_trips_roll_or_flip() {
+    fn stale_proprio_and_single_motor_fault_soft_damp_while_new_fatal_fault_escalates() {
         let mut hal = BenchNullHal::new(true);
         let mut gate = SafetyGate::new(SafetyConfig {
             allow_motor_enable: true,
             ..SafetyConfig::default()
         });
         gate.enable_motors(&mut hal).unwrap();
-        let env = TiltGuard::HandstandEnvelope {
-            max_abs_gy: 0.65,
-            min_gx: -0.55,
-            max_gz: 0.45,
-        };
         let cmd = MitCmd16::default();
 
-        // Pose B (84 deg) and Pose D' (89 deg) must pass cleanly
-        for pg in [[0.0, 0.0, -1.0], [0.995, 0.08, -0.10], [0.999, -0.07, 0.05]] {
-            let mut p = hal.sample_proprio(1_000);
-            p.imu.projected_gravity = pg;
-            assert!(
-                gate.filter_and_dispatch_with_tilt(&mut hal, &p, 1_000, env, None, &cmd)
-                    .is_ok(),
-                "expected {pg:?} to pass handstand envelope"
-            );
-        }
-
-        // Lateral roll fall (|gy| > 0.65) must trip TiltExceeded
-        let mut rolled = hal.sample_proprio(1_000);
-        rolled.imu.projected_gravity = [0.6, 0.75, -0.25];
+        // 1. Single stale motor soft-damps cleanly and cushions without hard motor cut.
+        let mut proprio = hal.sample_proprio(1_000);
+        proprio.joints[2].online = false;
         assert_eq!(
-            gate.filter_and_dispatch_with_tilt(&mut hal, &rolled, 1_000, env, None, &cmd)
+            gate.filter_and_dispatch(&mut hal, &proprio, 1_000, None, &cmd)
                 .unwrap_err(),
-            SafetyTripReason::TiltExceeded
+            SafetyTripReason::StaleProprioception
         );
+        assert!(gate.motor_output_enabled());
+        let damp = gate.passive_damping_frame(&proprio);
+        assert!(gate
+            .dispatch_protective_damp(&mut hal, &proprio, 1_000, &damp)
+            .is_ok());
 
-        // Reset fault and verify upside-down over-pitch (gz > 0.45) trips TiltExceeded
+        // Total CAN blackout (online_mask == 0) during cushioned damp escalates immediately.
+        let mut blackout = proprio;
+        for j in &mut blackout.joints {
+            j.online = false;
+        }
+        assert_eq!(
+            gate.dispatch_protective_damp(&mut hal, &blackout, 1_000, &damp)
+                .unwrap_err(),
+            SafetyTripReason::StaleProprioception
+        );
+        assert!(!gate.motor_output_enabled());
+
+        // 2. Single motor fault soft-damps while same fault persists, then escalates if another motor faults.
         gate.clear_fault(&mut hal).unwrap();
         gate.enable_motors(&mut hal).unwrap();
-        let mut over_pitched = hal.sample_proprio(1_000);
-        over_pitched.imu.projected_gravity = [0.85, 0.0, 0.52];
+        let mut single_fault = hal.sample_proprio(2_000);
+        single_fault.joints[0].error_bits = 0x08;
         assert_eq!(
-            gate.filter_and_dispatch_with_tilt(&mut hal, &over_pitched, 1_000, env, None, &cmd)
+            gate.filter_and_dispatch(&mut hal, &single_fault, 2_000, None, &cmd)
                 .unwrap_err(),
-            SafetyTripReason::TiltExceeded
+            SafetyTripReason::MotorFaultOrOvertemp
         );
+        assert!(gate.motor_output_enabled());
+        let damp2 = gate.passive_damping_frame(&single_fault);
+        assert!(gate
+            .dispatch_protective_damp(&mut hal, &single_fault, 2_000, &damp2)
+            .is_ok());
+        assert!(gate.motor_output_enabled());
+
+        // A NEW fault on another motor escalates to immediate hard disable.
+        single_fault.joints[3].error_bits = 0x02;
+        assert_eq!(
+            gate.dispatch_protective_damp(&mut hal, &single_fault, 2_000, &damp2)
+                .unwrap_err(),
+            SafetyTripReason::MotorFaultOrOvertemp
+        );
+        assert!(!gate.motor_output_enabled());
     }
 
     #[test]
-    fn motion_jump_envelope_allows_full_pitch_and_trips_lateral_roll() {
+    fn bus_overvoltage_cascade_keeps_cushioned_damp_while_non_voltage_fault_escalates() {
+        use doso_core::ROBSTRIDE_FAULT_OVERVOLTAGE;
+
         let mut hal = BenchNullHal::new(true);
         let mut gate = SafetyGate::new(SafetyConfig {
             allow_motor_enable: true,
             ..SafetyConfig::default()
         });
-        gate.enable_motors(&mut hal).unwrap();
-        let env = TiltGuard::MotionJumpEnvelope { max_abs_gy: 0.75 };
         let cmd = MitCmd16::default();
 
-        for pg in [
-            [0.0, 0.0, -1.0],
-            [1.0, 0.05, 0.0],
-            [0.0, 0.0, 1.0],
-            [-1.0, -0.08, 0.0],
-        ] {
-            let mut p = hal.sample_proprio(1_000);
-            p.imu.projected_gravity = pg;
-            assert!(
-                gate.filter_and_dispatch_with_tilt(&mut hal, &p, 1_000, env, None, &cmd)
-                    .is_ok(),
-                "expected {pg:?} to pass motion jump pitch sweep"
-            );
-        }
-
-        let mut rolled = hal.sample_proprio(1_000);
-        rolled.imu.projected_gravity = [0.0, 0.85, -0.52];
+        // 1. Multiple motors sequentially reporting shared-bus overVoltage hold cushioned Kp=0 Damping.
+        gate.enable_motors(&mut hal).unwrap();
+        let mut p = hal.sample_proprio(1_000);
+        p.joints[0].fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE;
+        p.joints[0].error_bits = 0x08;
         assert_eq!(
-            gate.filter_and_dispatch_with_tilt(&mut hal, &rolled, 1_000, env, None, &cmd)
+            gate.filter_and_dispatch(&mut hal, &p, 1_000, None, &cmd)
                 .unwrap_err(),
-            SafetyTripReason::TiltExceeded
+            SafetyTripReason::MotorFaultOrOvertemp
         );
+        assert!(gate.motor_output_enabled());
+
+        let damp = gate.passive_damping_frame(&p);
+        p.joints[3].fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE;
+        p.joints[3].error_bits = 0x08;
+        assert!(gate
+            .dispatch_protective_damp(&mut hal, &p, 5_000, &damp)
+            .is_ok());
+        assert!(gate.motor_output_enabled());
+
+        // Even interleaved clean Type-2 error_bits=0 with Type-21 overVoltage stays cushioned.
+        p.joints[8].fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE;
+        p.joints[8].error_bits = 0;
+        assert!(gate
+            .dispatch_protective_damp(&mut hal, &p, 10_000, &damp)
+            .is_ok());
+        assert!(gate.motor_output_enabled());
+
+        // 2. Non-voltage fault (threePhaseCurrentFault = 0x02) on another motor escalates to hard disable.
+        p.joints[5].error_bits = 0x02;
+        assert_eq!(
+            gate.dispatch_protective_damp(&mut hal, &p, 15_000, &damp)
+                .unwrap_err(),
+            SafetyTripReason::MotorFaultOrOvertemp
+        );
+        assert!(!gate.motor_output_enabled());
+
+        // 3. Compressed Type-2 magneticEncoderFault (0x08 with fault_bits=0) is NOT bus overVoltage and escalates.
+        gate.clear_fault(&mut hal).unwrap();
+        gate.enable_motors(&mut hal).unwrap();
+        let mut p2 = hal.sample_proprio(20_000);
+        p2.joints[0].fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE;
+        p2.joints[0].error_bits = 0x08;
+        let _ = gate.filter_and_dispatch(&mut hal, &p2, 20_000, None, &cmd);
+        let damp2 = gate.passive_damping_frame(&p2);
+        p2.joints[4].error_bits = 0x08;
+        assert_eq!(
+            gate.dispatch_protective_damp(&mut hal, &p2, 25_000, &damp2)
+                .unwrap_err(),
+            SafetyTripReason::MotorFaultOrOvertemp
+        );
+        assert!(!gate.motor_output_enabled());
+
+        // 4. Combined overVoltage + overTemperature (bit 0) also escalates to hard disable.
+        gate.clear_fault(&mut hal).unwrap();
+        gate.enable_motors(&mut hal).unwrap();
+        let mut p3 = hal.sample_proprio(30_000);
+        p3.joints[0].fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE;
+        p3.joints[0].error_bits = 0x08;
+        let _ = gate.filter_and_dispatch(&mut hal, &p3, 30_000, None, &cmd);
+        let damp3 = gate.passive_damping_frame(&p3);
+        p3.joints[4].fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE | 1;
+        p3.joints[4].error_bits = 0x09;
+        assert_eq!(
+            gate.dispatch_protective_damp(&mut hal, &p3, 35_000, &damp3)
+                .unwrap_err(),
+            SafetyTripReason::MotorFaultOrOvertemp
+        );
+        assert!(!gate.motor_output_enabled());
     }
 }

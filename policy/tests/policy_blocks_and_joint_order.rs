@@ -587,3 +587,68 @@ fn thunder_backflip_v5_gyro_590d_package_passes_rust_ort_and_golden_gate() {
         pkg.report.sha256
     );
 }
+
+#[test]
+fn thunder_jump_v017_and_runjump_v018_packages_pass_rust_ort_and_golden_gate() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let deploy_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("reinfore").join("deploy_packages"))
+        .unwrap_or_default();
+
+    for (dir_name, expect_rolling, expect_max_dx, expect_pmot, expect_preg) in [
+        (
+            "thunder_jump_v0_0_17",
+            false,
+            0.66_f64,
+            1_400.0_f64,
+            1_200.0_f64,
+        ),
+        (
+            "thunder_runjump_v0_0_18",
+            true,
+            2.0_f64,
+            1_200.0_f64,
+            1_200.0_f64,
+        ),
+    ] {
+        let pkg_dir = deploy_root.join(dir_name);
+        if !pkg_dir.is_dir() {
+            continue;
+        }
+        let pkg = LoadedPolicyPackage::load_from_dir(&pkg_dir)
+            .unwrap_or_else(|e| panic!("{dir_name} failed Rust ORT / Golden gate: {e:#}"));
+        let m = pkg.graph.manifest();
+        assert_eq!(m.inputs[0].total_dim(), 255);
+        let jj = m
+            .capabilities
+            .joystick_jump
+            .expect("joystick_jump capability required");
+        assert_eq!(jj.is_rolling_cruise(), expect_rolling);
+        assert!((jj.max_dx_m - expect_max_dx).abs() < 1e-6);
+        assert!(jj.dynamic_landing_impedance);
+        assert_eq!(jj.axis_torque_caps_nm, Some([45.0, 65.0, 65.0]));
+        assert_eq!(jj.motor_power_cap_w, Some(expect_pmot));
+        assert!((jj.regen_power_cap_w - expect_preg).abs() < 1e-6);
+        assert!((jj.regen_joint_cap_w - 420.0).abs() < 1e-6);
+        assert!(
+            pkg.report.golden_steps_checked >= 5,
+            "{dir_name}: expected >=5 golden steps, checked {}",
+            pkg.report.golden_steps_checked
+        );
+        assert!(
+            pkg.report.golden_max_abs_err < 1e-4,
+            "{dir_name}: golden err {} exceeded 1e-4",
+            pkg.report.golden_max_abs_err
+        );
+        println!(
+            "[PASS] {dir_name} rolling={} total_dim={} golden_steps={} max_err={:.3e} sha256={}",
+            jj.is_rolling_cruise(),
+            m.inputs[0].total_dim(),
+            pkg.report.golden_steps_checked,
+            pkg.report.golden_max_abs_err,
+            pkg.report.sha256
+        );
+    }
+}

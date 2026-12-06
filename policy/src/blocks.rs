@@ -1304,6 +1304,12 @@ fn default_jj_min_upright_cos() -> f64 {
 fn default_jj_max_abs_roll_gy() -> f64 {
     0.22
 }
+fn default_jj_regen_power_cap_w() -> f64 {
+    1_050.0
+}
+fn default_jj_regen_joint_cap_w() -> f64 {
+    350.0
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct JoystickJumpSpec {
@@ -1321,6 +1327,28 @@ pub struct JoystickJumpSpec {
     pub min_upright_cos: f64,
     #[serde(default = "default_jj_max_abs_roll_gy")]
     pub max_abs_roll_gy: f64,
+    #[serde(default)]
+    pub rolling_cruise: bool,
+    #[serde(default)]
+    pub dynamic_landing_impedance: bool,
+    #[serde(default)]
+    pub axis_torque_caps_nm: Option<[f64; 3]>,
+    /// Total 200Hz mechanical regenerative braking cap (W). Defaults to 1,050 W for legacy policies.
+    #[serde(default = "default_jj_regen_power_cap_w")]
+    pub regen_power_cap_w: f64,
+    /// Per-motor 200Hz mechanical regenerative braking cap (W). Defaults to 350 W for legacy policies.
+    #[serde(default = "default_jj_regen_joint_cap_w")]
+    pub regen_joint_cap_w: f64,
+    /// Optional total 200Hz mechanical motoring power cap (W) to hard-lock battery takeoff current
+    /// (e.g. 1,400 W ≈ 35 A or 1,200 W ≈ 30 A at 50 V / 80% drive efficiency).
+    #[serde(default)]
+    pub motor_power_cap_w: Option<f64>,
+}
+
+impl JoystickJumpSpec {
+    pub fn is_rolling_cruise(&self) -> bool {
+        self.rolling_cruise || self.max_dx_m > 1.0
+    }
 }
 
 impl Default for JoystickJumpSpec {
@@ -1333,6 +1361,38 @@ impl Default for JoystickJumpSpec {
             entry_settle_ticks: default_jj_entry_settle_ticks(),
             min_upright_cos: default_jj_min_upright_cos(),
             max_abs_roll_gy: default_jj_max_abs_roll_gy(),
+            rolling_cruise: false,
+            dynamic_landing_impedance: false,
+            axis_torque_caps_nm: None,
+            regen_power_cap_w: default_jj_regen_power_cap_w(),
+            regen_joint_cap_w: default_jj_regen_joint_cap_w(),
+            motor_power_cap_w: None,
+        }
+    }
+}
+
+fn default_climb_max_abs_gy() -> f64 {
+    0.55
+}
+fn default_climb_max_gz() -> f64 {
+    0.35
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClimbSpec {
+    #[serde(default = "default_climb_max_abs_gy")]
+    pub max_abs_gravity_y: f64,
+    /// Maximum allowed `projected_gravity.z` (default `+0.35` clears ~110 deg nose-up ascent
+    /// and nose-down descent on 80-150 cm high platforms while still tripping on full inversion).
+    #[serde(default = "default_climb_max_gz")]
+    pub max_gravity_z: f64,
+}
+
+impl Default for ClimbSpec {
+    fn default() -> Self {
+        Self {
+            max_abs_gravity_y: default_climb_max_abs_gy(),
+            max_gravity_z: default_climb_max_gz(),
         }
     }
 }
@@ -1343,6 +1403,8 @@ pub struct CapabilitiesSpec {
     pub body_height: Option<BodyHeightSpec>,
     #[serde(default)]
     pub handstand: Option<HandstandSpec>,
+    #[serde(default)]
+    pub climb: Option<ClimbSpec>,
     #[serde(default)]
     pub motion_jump: Option<MotionJumpSpec>,
     #[serde(default)]
@@ -1573,6 +1635,15 @@ impl PolicyManifest {
                 bail!("invalid capabilities.handstand bounds");
             }
         }
+        if let Some(cl) = &self.capabilities.climb {
+            if !cl.max_abs_gravity_y.is_finite()
+                || !(0.1..=0.9).contains(&cl.max_abs_gravity_y)
+                || !cl.max_gravity_z.is_finite()
+                || !(-0.5..=0.8).contains(&cl.max_gravity_z)
+            {
+                bail!("invalid capabilities.climb bounds");
+            }
+        }
         if let Some(mj) = &self.capabilities.motion_jump {
             if mj.num_goal_frames == 0 || mj.goal_frame_stride == 0 || mj.total_policy_steps == 0 {
                 bail!("capabilities.motion_jump requires num_goal_frames, goal_frame_stride, total_policy_steps >= 1");
@@ -1617,10 +1688,17 @@ impl PolicyManifest {
             }
         }
         if let Some(jj) = &self.capabilities.joystick_jump {
+            let caps_ok = jj.axis_torque_caps_nm.is_none_or(|caps| {
+                caps.iter()
+                    .all(|&c| c.is_finite() && (10.0..=120.0).contains(&c))
+            });
+            let motor_cap_ok = jj
+                .motor_power_cap_w
+                .is_none_or(|p| p.is_finite() && (400.0..=4_000.0).contains(&p));
             if !jj.duration_s.is_finite()
                 || !(0.4..=5.0).contains(&jj.duration_s)
                 || !jj.max_dx_m.is_finite()
-                || !(0.0..=1.2).contains(&jj.max_dx_m)
+                || !(0.0..=2.5).contains(&jj.max_dx_m)
                 || !jj.max_dy_m.is_finite()
                 || !(0.0..=1.0).contains(&jj.max_dy_m)
                 || !jj.cooldown_s.is_finite()
@@ -1629,6 +1707,12 @@ impl PolicyManifest {
                 || !(0.5..=0.995).contains(&jj.min_upright_cos)
                 || !jj.max_abs_roll_gy.is_finite()
                 || !(0.05..=0.8).contains(&jj.max_abs_roll_gy)
+                || !caps_ok
+                || !motor_cap_ok
+                || !jj.regen_power_cap_w.is_finite()
+                || !(100.0..=3_000.0).contains(&jj.regen_power_cap_w)
+                || !jj.regen_joint_cap_w.is_finite()
+                || !(50.0..=1_500.0).contains(&jj.regen_joint_cap_w)
             {
                 bail!("invalid capabilities.joystick_jump bounds");
             }

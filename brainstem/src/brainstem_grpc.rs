@@ -247,8 +247,8 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             return Ok(Response::new(()));
         }
         let _ = guard.set_walk_velocity(WalkCommand {
-            vx: v.x.clamp(-3.0, 3.0),
-            vy: v.y.clamp(-3.0, 3.0),
+            vx: v.x.clamp(-5.0, 5.0),
+            vy: v.y.clamp(-5.0, 5.0),
             yaw: v.z.clamp(-12.0, 12.0),
         });
         Ok(Response::new(()))
@@ -282,8 +282,8 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         }
         if let Some(d) = inner.direction {
             let _ = guard.set_walk_velocity(WalkCommand {
-                vx: d.x.clamp(-3.0, 3.0),
-                vy: d.y.clamp(-3.0, 3.0),
+                vx: d.x.clamp(-5.0, 5.0),
+                vy: d.y.clamp(-5.0, 5.0),
                 yaw: d.z.clamp(-12.0, 12.0),
             });
         }
@@ -504,6 +504,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             temp_c: 25.0,
             status_code,
             error_bits: 0,
+            fault_bits: 0,
             vbus_v: 50.0,
             last_seen_us: ts_us,
             online: true,

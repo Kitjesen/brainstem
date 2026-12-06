@@ -1,0 +1,48 @@
+schema_version: 2
+name: thunder_locomotion_v0_0_8b_m1500
+description: "Thunder V5 (49.15 kg) 15-Terrain Blind Locomotion v0.0.8b m1500 (b94ceb1; 41,517 updates, soft stair descent 2.2%/4.4% air3, symmetric non-limping +-1.5 yaw 60-140ms, 74.2Nm stairs_up, -51% cruise heat vs v0.0.4, bmm MatMul ONNX)"
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model:
+  file: "model.onnx"
+  sha256: "ce220e9ed3eca725a7299db7eac1afa74edfa2621439ca2c3d94e700e9f6c019"
+  step_dt_s: 0.02
+kinematics:
+  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
+inputs:
+  - tensor: obs
+    history:
+      length: 10
+      layout: frame_major
+      order: oldest_first
+      padding: repeat_first
+    clip: [-100.0, 100.0]
+    obs:
+      - ang_vel
+      - gravity
+      - cmd_vel
+      - dof_pos_12
+      - dof_vel_16
+      - last_action
+outputs:
+  action_tensor: actions
+action_decode:
+  scale_per_group: [0.125, 0.25, 0.25, 5.0]
+  raw_clip: [-100.0, 100.0]
+  max_abs_raw_guard: 25.0
+  lower_limits: [-0.41, -3.14, 0.0, -0.41, -3.14, -3.14, -0.41, -3.14, -6.28, -0.41, -3.14, 0.0, -37.699112, -37.699112, -37.699112, -37.699112]
+  upper_limits: [0.41, 3.14, 3.14, 0.41, 3.14, 0.0, 0.41, 3.14, 0.0, 0.41, 3.14, 6.28, 37.699112, 37.699112, 37.699112, 37.699112]
+  force_zero_wheel_on_stop: false
+  zero_command_wheel_history: false
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+  stand_kd: { hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 5.0 }
+command_limits:
+  vx_max: 3.8
+  vy_max: 1.0
+  yaw_max: 1.7
+  forward_min: 0.0
+  lateral_min: 0.0
+  yaw_min: 0.0

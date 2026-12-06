@@ -201,6 +201,7 @@ impl RecoveryRuntime {
         }
         self.operation_id = op_id.to_string();
         pkg.reset();
+        pkg.seed_previous_target(self.hold_pose);
         self.phase = RecoveryPhase::Recovering;
         self.upright_ticks = 0;
         self.recovering_ticks = 0;
@@ -298,8 +299,13 @@ impl RecoveryRuntime {
                     );
                 }
 
-                let ctx =
-                    PolicyEvalContext::from_proprio(proprio, WalkCommand::default(), 0.0, true);
+                let zero_wheels = manifest.action_decode.force_zero_wheel_on_stop;
+                let ctx = PolicyEvalContext::from_proprio(
+                    proprio,
+                    WalkCommand::default(),
+                    0.0,
+                    zero_wheels,
+                );
                 let step_out = match pkg.step(&ctx) {
                     Ok(out) => out,
                     Err(e) => {
@@ -308,8 +314,12 @@ impl RecoveryRuntime {
                         return Err(e);
                     }
                 };
-                let target = step_out.target_action.discard_wheels();
-                self.hold_pose = target;
+                let target = if zero_wheels {
+                    step_out.target_action.discard_wheels()
+                } else {
+                    step_out.target_action
+                };
+                self.hold_pose = target.discard_wheels();
                 self.recovering_ticks += 1;
 
                 // Upright stability check: `-projected_gravity[2] >= 0.94` and `gyro_norm_sq <= 0.04` for 25 consecutive ticks.

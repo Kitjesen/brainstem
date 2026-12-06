@@ -1302,7 +1302,6 @@ pub fn run_wheel_test(
     let (safe_dq, safe_kd) = validate_wheel_test_params(dq, kd, confirmed)?;
     let mut gate = SafetyGate::new(SafetyConfig {
         allow_motor_enable: true,
-        min_upright_cos: -1.0,
         ..SafetyConfig::default()
     });
     let t0 = Instant::now();
@@ -1337,7 +1336,7 @@ pub fn run_wheel_test(
                     tau: 0.0,
                 };
             }
-            gate.filter_and_dispatch(hal, &p, now_us, true, None, &cmd)
+            gate.filter_and_dispatch(hal, &p, now_us, None, &cmd)
                 .map_err(|r| anyhow::anyhow!("SafetyGate tripped during wheel-test: {r:?}"))?;
             if step % 10 == 0 {
                 let speeds: Vec<String> = indices
@@ -1395,7 +1394,6 @@ pub fn run_joint_jog(
         validate_joint_jog_params(joint, delta_rad, kp, kd, confirmed)?;
     let mut gate = SafetyGate::new(SafetyConfig {
         allow_motor_enable: true,
-        min_upright_cos: -1.0,
         ..SafetyConfig::default()
     });
     let t0 = Instant::now();
@@ -1428,7 +1426,7 @@ pub fn run_joint_jog(
                 kd: safe_kd,
                 tau: 0.0,
             };
-            gate.filter_and_dispatch(hal, &p, now_us, true, None, &cmd)
+            gate.filter_and_dispatch(hal, &p, now_us, None, &cmd)
                 .map_err(|r| anyhow::anyhow!("SafetyGate tripped during joint-jog: {r:?}"))?;
             if step % 10 == 0 || step == steps {
                 println!(

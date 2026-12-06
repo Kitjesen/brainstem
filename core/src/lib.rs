@@ -11,5 +11,6 @@ pub use kinematics::{
 };
 pub use types::{
     ImuState, JointFeedback, JointVec16, MitCmd16, MitTarget, ProprioFrame, RemotePadState,
-    WalkCommand,
+    WalkCommand, ROBSTRIDE_FAULT_BUS_VOLTAGE_MASK, ROBSTRIDE_FAULT_OVERVOLTAGE,
+    ROBSTRIDE_FAULT_UNDERVOLTAGE,
 };

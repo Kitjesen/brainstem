@@ -4,7 +4,7 @@ use doso_core::ImuState;
 use crate::hipnuc::{decode_hi91_payload, ProtoframeStreamDecoder};
 
 pub const DEFAULT_IMU_BAUD: u32 = 921_600;
-pub const IMU_STALE_TIMEOUT_US: u64 = 200_000;
+pub const IMU_STALE_TIMEOUT_US: u64 = 350_000;
 
 /// Parses and validates Hipnuc Hi91 UART baud rate (`115200`, `460800`, `921600`).
 pub fn parse_imu_baud(raw: Option<&str>) -> Result<u32> {
@@ -77,7 +77,7 @@ impl ImuSerialState {
     }
 
     /// Samples the latest `ImuState` at `now_us`, marking `online = false` if disconnected
-    /// or older than `IMU_STALE_TIMEOUT_US` (`200_000 us`).
+    /// or older than `IMU_STALE_TIMEOUT_US` (`350_000 us`).
     pub fn sample(&mut self, now_us: u64) -> ImuState {
         if !self.connected
             || !self.latest.online

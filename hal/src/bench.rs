@@ -53,6 +53,7 @@ impl HalBackend for BenchNullHal {
             temp_c: 28.0,
             status_code: if self.motors_enabled { 2 } else { 0 },
             error_bits: 0,
+            fault_bits: 0,
             vbus_v: 50.4,
             last_seen_us: now_us,
             online: true,

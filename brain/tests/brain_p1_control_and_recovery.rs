@@ -1063,7 +1063,7 @@ fn stand_up_enable_preconditions_and_safety_trip_clear_fault_reset_fsm() {
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
     assert!(engine.enable_motors().is_err());
 
-    // 4. Trigger TiltExceeded while Standing -> SafetyGate soft-trips into Damping, then disables motors once settled!
+    // 4. Severe body tilt alone must NOT trip SafetyGate; real StaleProprioception soft-trips into Damping, then disables once settled!
     *imu_override.lock().unwrap() = Some(ImuState {
         gyro_rad_s: [0.0; 3],
         accel_m_s2: [9.80665, 0.0, 0.0],
@@ -1071,6 +1071,23 @@ fn stand_up_enable_preconditions_and_safety_trip_clear_fault_reset_fsm() {
         projected_gravity: [1.0, 0.0, 0.0],
         timestamp_us: now_us,
         online: true,
+    });
+    for _ in 0..4 {
+        now_us += 5_000;
+        engine.tick_200hz(now_us);
+    }
+    let tilted_ok = engine.status_snapshot(now_us);
+    assert_eq!(tilted_ok.fsm_state, FsmState::Standing);
+    assert!(tilted_ok.motor_output_enabled);
+    assert!(!tilted_ok.critical_motor_fault);
+
+    *imu_override.lock().unwrap() = Some(ImuState {
+        gyro_rad_s: [0.0; 3],
+        accel_m_s2: [0.0, 0.0, 9.80665],
+        quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+        projected_gravity: [0.0, 0.0, -1.0],
+        timestamp_us: now_us,
+        online: false,
     });
     for _ in 0..4 {
         now_us += 5_000;
@@ -1093,8 +1110,10 @@ fn stand_up_enable_preconditions_and_safety_trip_clear_fault_reset_fsm() {
     assert!(tripped.critical_motor_fault);
     assert!(engine.stand_up().is_err());
 
-    // 5. ClearMotorFault clears latch and keeps FSM Grounded so robot can safely re-enable after righting
+    // 5. ClearMotorFault clears latch and keeps FSM Grounded so robot can safely re-enable once IMU recovers
     *imu_override.lock().unwrap() = None;
+    now_us += 5_000;
+    engine.tick_200hz(now_us);
     engine.clear_motor_fault().unwrap();
     let cleared = engine.status_snapshot(now_us);
     assert_eq!(cleared.fsm_state, FsmState::Grounded);
@@ -1455,11 +1474,27 @@ fn dart_parity_grounded_hold_enable_guards_and_joint_limit_trip() {
     );
 
     *joints_state.lock().unwrap() = make_healthy_joints();
-    joints_state.lock().unwrap()[1].q = -3.20;
+    joints_state.lock().unwrap()[1].q = -4.0;
+    tick(&mut engine, &mut now_us);
+    engine
+        .enable_motors()
+        .expect("-4.0 rad must allow enable with no joint angle gate");
+    engine.disable_motors(false).unwrap();
+
+    *joints_state.lock().unwrap() = make_healthy_joints();
+    joints_state.lock().unwrap()[1].q = -4.50;
+    tick(&mut engine, &mut now_us);
+    engine
+        .enable_motors()
+        .expect("-4.50 rad must also allow enable once joint angle gate is removed");
+    engine.disable_motors(false).unwrap();
+
+    *joints_state.lock().unwrap() = make_healthy_joints();
+    joints_state.lock().unwrap()[1].q = f64::NAN;
     tick(&mut engine, &mut now_us);
     assert!(
         engine.enable_motors().is_err(),
-        "leg |q|>3.14 must block enable"
+        "non-finite joint position must still block enable"
     );
 
     // 2. Healthy proprio allows enable_motors and latches Grounded 200Hz position hold with stand gains (legs held, wheels zeroed)
@@ -1493,8 +1528,17 @@ fn dart_parity_grounded_hold_enable_guards_and_joint_limit_trip() {
         }
     }
 
-    // 3. Exceeding ±3.14 rad on a leg joint while enabled trips JointLimitExceeded and disables motors
-    joints_state.lock().unwrap()[1].q = -3.25;
+    // 3. Extreme joint angle in Grounded does NOT trip; a real hardware fault in Grounded disables immediately
+    joints_state.lock().unwrap()[1].q = -4.50;
+    for _ in 0..4 {
+        tick(&mut engine, &mut now_us);
+    }
+    let no_angle_trip = engine.status_snapshot(now_us);
+    assert!(no_angle_trip.motor_output_enabled);
+    assert!(!no_angle_trip.critical_motor_fault);
+    assert_eq!(no_angle_trip.fsm_state, FsmState::Grounded);
+
+    joints_state.lock().unwrap()[1].error_bits = 0x04;
     for _ in 0..4 {
         tick(&mut engine, &mut now_us);
     }
@@ -1887,9 +1931,41 @@ fn yunzhuo_active_signal_loss_disables_motors_while_idle_disconnect_preserves_gr
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
     assert!(engine.walk_command().vx > 0.1);
 
-    // Signal lost (>150ms watchdog expiry in LinuxRemoteInputReader -> active=false)
+    // Signal lost (>500ms watchdog expiry in LinuxRemoteInputReader -> active=false):
+    // 2a. Does NOT free-fall disable motors mid-walk; zeroes walk_cmd and stays enabled balancing first!
     mock_state.lock().unwrap().pad = RemotePadState::default();
     tick4(&mut engine, &mut now_us);
+    let braking = engine.status_snapshot(now_us);
+    assert!(
+        braking.motor_output_enabled,
+        "RF signal loss mid-walk must brake gently instead of free-fall cutting motors"
+    );
+    assert_eq!(braking.fsm_state, FsmState::Walking);
+    assert_eq!(braking.source_owner, ControlOwner::None);
+    assert_eq!(engine.walk_command(), WalkCommand::default());
+
+    // Brief RF glitch recovering during brake window resumes Walking immediately without sitting down
+    mock_state.lock().unwrap().pad = RemotePadState {
+        active: true,
+        h_enabled: Some(true),
+        ly: 0.5,
+        ..RemotePadState::default()
+    };
+    tick4(&mut engine, &mut now_us);
+    let resumed = engine.status_snapshot(now_us);
+    assert!(resumed.motor_output_enabled);
+    assert_eq!(resumed.fsm_state, FsmState::Walking);
+    assert!(engine.walk_command().vx > 0.1);
+
+    // 2b. Sustained signal loss brakes, gracefully runs SitDown -> Grounded, then disables motors
+    mock_state.lock().unwrap().pad = RemotePadState::default();
+    for _ in 0..450 {
+        tick4(&mut engine, &mut now_us);
+        let cur = engine.status_snapshot(now_us);
+        if cur.fsm_state == FsmState::Grounded && !cur.motor_output_enabled {
+            break;
+        }
+    }
     let lost = engine.status_snapshot(now_us);
     assert!(!lost.motor_output_enabled);
     assert_eq!(lost.fsm_state, FsmState::Grounded);
@@ -2191,12 +2267,21 @@ fn p0_dart_safety_parity_red_estop_r1_l1_settle_soft_trip_and_low_voltage() {
     }
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
 
-    // ── 3. TiltExceeded soft-trip holds pure passive damping (kp == 0.0), ZERO 100% Kp rebound! ──
+    // ── 3. Body tilt alone does NOT trip; real MotorFaultOrOvertemp soft-trips into pure passive damping (kp == 0.0) ──
     let mut tilted = *engine.latest_proprio();
     tilted.imu.projected_gravity = [1.0, 0.0, 0.0];
     for _ in 0..4 {
         now_us += 5_000;
         engine.inject_sim_state(tilted);
+        engine.tick_200hz(now_us);
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+
+    let mut faulted = *engine.latest_proprio();
+    faulted.joints[0].error_bits = 0x04;
+    for _ in 0..4 {
+        now_us += 5_000;
+        engine.inject_sim_state(faulted);
         engine.tick_200hz(now_us);
     }
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Damping);
@@ -2214,7 +2299,7 @@ fn p0_dart_safety_parity_red_estop_r1_l1_settle_soft_trip_and_low_voltage() {
             }
         }
     }
-    // Red button clears the TiltExceeded fault latch from transmitter without needing gRPC
+    // Red button clears the latched fault without needing gRPC
     mock_state.lock().unwrap().pad.damp_btn = true;
     tick4(&mut engine, &mut now_us);
     mock_state.lock().unwrap().pad.damp_btn = false;
@@ -2239,7 +2324,7 @@ fn p0_dart_safety_parity_red_estop_r1_l1_settle_soft_trip_and_low_voltage() {
     for j in &mut low_v.joints {
         j.vbus_v = 41.5;
     }
-    for _ in 0..55 {
+    for _ in 0..155 {
         for _ in 0..4 {
             now_us += 5_000;
             engine.inject_sim_state(low_v);

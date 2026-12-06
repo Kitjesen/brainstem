@@ -160,6 +160,7 @@ mod tests {
                 temp_c: 30.0,
                 status_code: if self.motors_enabled { 2 } else { 0 },
                 error_bits: 0,
+                fault_bits: 0,
                 vbus_v: 50.0,
                 last_seen_us: now_us,
                 online: true,

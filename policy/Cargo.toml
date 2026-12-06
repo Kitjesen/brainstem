@@ -12,3 +12,4 @@ libloading = "0.8"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
+tracing = "0.1"

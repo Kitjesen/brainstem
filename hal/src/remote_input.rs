@@ -1,12 +1,12 @@
 use doso_core::RemotePadState;
 
-use crate::yunzhuo::{SBUS_CENTER, SBUS_HIGH, SBUS_LOW};
+use crate::yunzhuo::{SBUS_CENTER, SBUS_HIGH, SBUS_HIGH_THRESHOLD, SBUS_LOW};
 
 pub const YUNZHUO_DEBOUNCE_US: u64 = 100_000;
 pub const YUNZHUO_NEUTRAL_GATE_US: u64 = 300_000;
 pub const YUNZHUO_DOG_RAMP_DOWN_US: u64 = 400_000;
 pub const YUNZHUO_DOG_RAMP_UP_US: u64 = 200_000;
-pub const YUNZHUO_WATCHDOG_TIMEOUT_US: u64 = 150_000;
+pub const YUNZHUO_WATCHDOG_TIMEOUT_US: u64 = 500_000;
 pub const YUNZHUO_STICK_CENTER_DEADZONE: f64 = 0.10;
 pub const YUNZHUO_DIRECTION_ARM_DEADZONE: f64 = 0.02;
 
@@ -120,13 +120,14 @@ impl Default for YunZhuoState {
 
 impl YunZhuoState {
     pub fn from_channels(channels: &[u16; 16], flags: u8) -> Self {
-        let healthy = (flags & 0x0C) == 0;
+        // Only SBUS failsafe bit (0x08) marks frame unhealthy; transient frame_lost (0x04) stays active.
+        let healthy = (flags & 0x08) == 0;
         Self {
             healthy,
-            l1: channels[10] == SBUS_HIGH,
-            l2: channels[6] == SBUS_HIGH,
-            r1: channels[14] >= 1362,
-            r2: channels[15] >= 1362,
+            l1: channels[10] >= SBUS_HIGH_THRESHOLD,
+            l2: channels[6] >= SBUS_HIGH_THRESHOLD,
+            r1: channels[14] >= SBUS_HIGH_THRESHOLD,
+            r2: channels[15] >= SBUS_HIGH_THRESHOLD,
             left_stick: [
                 (channels[3] as f64 - SBUS_CENTER as f64) / 720.0,
                 (channels[2] as f64 - SBUS_CENTER as f64) / 720.0,
@@ -135,11 +136,11 @@ impl YunZhuoState {
                 (channels[0] as f64 - SBUS_CENTER as f64) / 720.0,
                 -(channels[1] as f64 - SBUS_CENTER as f64) / 720.0,
             ],
-            h: channels[5] == SBUS_HIGH,
+            h: channels[5] >= SBUS_HIGH_THRESHOLD,
             g_s: GSState::from_sbus_raw(channels[4]),
-            red: channels[12] == SBUS_HIGH,
-            lt: channels[7] == SBUS_HIGH,
-            rt: channels[11] == SBUS_HIGH,
+            red: channels[12] >= SBUS_HIGH_THRESHOLD,
+            lt: channels[7] >= SBUS_HIGH_THRESHOLD,
+            rt: channels[11] >= SBUS_HIGH_THRESHOLD,
             knob: (channels[13] as f64 - SBUS_CENTER as f64) / 720.0,
             raw_channels: *channels,
         }
@@ -155,9 +156,8 @@ impl YunZhuoState {
 
     #[inline]
     pub fn speed_scale(&self) -> f64 {
-        if self.lt {
-            0.5
-        } else if self.rt {
+        // CH7 (LT) 0.5x slow mode disabled; preserve RT 1.5x boost.
+        if self.rt {
             1.5
         } else {
             1.0
@@ -558,7 +558,7 @@ impl YunZhuoModeStateMachine {
         } else {
             let raw_lx = state.left_stick[0] * speed_scale;
             let raw_ly = state.left_stick[1] * speed_scale;
-            let raw_yaw = (state.knob + state.right_stick[0] * 0.5).clamp(-1.0, 1.0);
+            let raw_yaw = (state.knob + state.right_stick[0]).clamp(-1.0, 1.0);
             if raw_lx.abs() < self.arm_deadzone
                 && raw_ly.abs() < self.arm_deadzone
                 && raw_yaw.abs() < self.arm_deadzone
@@ -1460,6 +1460,14 @@ mod linux_reader {
                 guard.live_status.healthy = yz.healthy;
 
                 if yz.healthy {
+                    if (flags & 0x04) != 0 {
+                        tracing::debug!(
+                            port = port_label,
+                            protocol = protocol.as_str(),
+                            flags = format_args!("0x{:02x}", flags),
+                            "YunZhuo RF frame_lost bit set (keeping link active)"
+                        );
+                    }
                     let externally_enabled = guard.externally_enabled;
                     let control_enabled = yz.h || externally_enabled;
                     let snap =
@@ -1548,17 +1556,15 @@ mod linux_reader {
                     }
                     guard.prev_aux_high = Some(aux_mask);
                 } else {
-                    // Match legacy Dart `real_controller.dart:138-140`:
-                    // Drop individual `frame_lost`/`failsafe` frames without immediately wiping
-                    // `yunzhuo_last_rx` or `yunzhuo_pad`. A single 2.4GHz RF drop will recover on
-                    // the next healthy frame, while sustained loss (>150ms without healthy frames)
-                    // still trips the `sample()` input watchdog (`YUNZHUO_WATCHDOG_TIMEOUT_US`).
+                    // Drop `failsafe` (0x08) frames without immediately wiping `yunzhuo_last_rx` or
+                    // `yunzhuo_pad`. A transient dip recovers on the next healthy frame, while sustained
+                    // loss (>500ms without healthy frames) trips the `sample()` input watchdog.
                     if !guard.unhealthy_warned {
                         tracing::warn!(
                             port = port_label,
                             protocol = protocol.as_str(),
                             flags = format_args!("0x{:02x}", flags),
-                            "YunZhuo RF frame unhealthy (frame_lost/failsafe); dropping frame (150ms watchdog active)"
+                            "YunZhuo RF frame failsafe (0x08); dropping frame (500ms watchdog active)"
                         );
                         guard.unhealthy_warned = true;
                     }
@@ -1782,7 +1788,7 @@ mod linux_reader {
                 assert_eq!(g.yunzhuo_last_rx, Some(t0 + Duration::from_millis(20)));
             }
 
-            // Single 2.4GHz RF frame_lost (0x04) packet MUST NOT clear yunzhuo_last_rx or pad.active
+            // Single 2.4GHz RF frame_lost (0x04) packet keeps link active and refreshes yunzhuo_last_rx
             LinuxRemoteInputReader::apply_yunzhuo_channels(
                 &shared,
                 "/dev/yunzhuo",
@@ -1795,12 +1801,34 @@ mod linux_reader {
                 let g = shared.lock().unwrap();
                 assert!(
                     g.yunzhuo_pad.active,
-                    "single frame_lost packet must not immediately drop active link"
+                    "single frame_lost packet must keep active link healthy"
                 );
                 assert_eq!(
                     g.yunzhuo_last_rx,
-                    Some(t0 + Duration::from_millis(20)),
-                    "unhealthy frame must neither advance nor wipe yunzhuo_last_rx"
+                    Some(t0 + Duration::from_millis(34)),
+                    "transient frame_lost (0x04) should refresh yunzhuo_last_rx"
+                );
+            }
+
+            // Failsafe (0x08) packet is dropped without advancing or immediately wiping yunzhuo_last_rx
+            LinuxRemoteInputReader::apply_yunzhuo_channels(
+                &shared,
+                "/dev/yunzhuo",
+                YunZhuoWireProtocol::Subs35,
+                t0 + Duration::from_millis(54),
+                &ch,
+                0x08,
+            );
+            {
+                let g = shared.lock().unwrap();
+                assert!(
+                    g.yunzhuo_pad.active,
+                    "single failsafe packet must not immediately drop active link"
+                );
+                assert_eq!(
+                    g.yunzhuo_last_rx,
+                    Some(t0 + Duration::from_millis(34)),
+                    "failsafe frame must neither advance nor wipe yunzhuo_last_rx"
                 );
             }
         }

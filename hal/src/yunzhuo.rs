@@ -5,24 +5,26 @@ pub const SUBS_FRAME_SIZE: usize = 35;
 pub const STANDARD_SBUS_FRAME_SIZE: usize = 25;
 
 pub const SBUS_HIGH: u16 = 1722;
+pub const SBUS_HIGH_THRESHOLD: u16 = 1362;
 pub const SBUS_CENTER: u16 = 1002;
 pub const SBUS_LOW: u16 = 282;
 
 pub fn decode_yunzhuo_channels(channels: &[u16; 16], flags: u8, now_us: u64) -> RemotePadState {
-    let healthy = (flags & 0x0C) == 0;
+    // Only SBUS failsafe bit (0x08) marks link unhealthy; transient RF frame_lost (0x04) tolerates drops until watchdog.
+    let healthy = (flags & 0x08) == 0;
     RemotePadState {
         active: healthy,
         lx: (channels[3] as f64 - SBUS_CENTER as f64) / 720.0,
         ly: (channels[2] as f64 - SBUS_CENTER as f64) / 720.0,
         rx: (channels[0] as f64 - SBUS_CENTER as f64) / 720.0,
         ry: -(channels[1] as f64 - SBUS_CENTER as f64) / 720.0,
-        l1: channels[10] == SBUS_HIGH,
-        l2: channels[6] == SBUS_HIGH,
-        r1: channels[14] >= 1362,
-        r2: channels[15] >= 1362,
-        lt: channels[7] == SBUS_HIGH,
-        damp_btn: channels[12] == SBUS_HIGH,
-        h_enabled: Some(channels[5] == SBUS_HIGH),
+        l1: channels[10] >= SBUS_HIGH_THRESHOLD,
+        l2: channels[6] >= SBUS_HIGH_THRESHOLD,
+        r1: channels[14] >= SBUS_HIGH_THRESHOLD,
+        r2: channels[15] >= SBUS_HIGH_THRESHOLD,
+        lt: channels[7] >= SBUS_HIGH_THRESHOLD,
+        damp_btn: channels[12] >= SBUS_HIGH_THRESHOLD,
+        h_enabled: Some(channels[5] >= SBUS_HIGH_THRESHOLD),
         timestamp_us: now_us,
     }
 }

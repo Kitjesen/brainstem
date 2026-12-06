@@ -1,6 +1,6 @@
 use doso_core::{
     flat_index_to_leg_can, leg_can_to_flat_index, LegId, MitCmd16, MitTarget, MotorModel,
-    NUM_JOINTS,
+    NUM_JOINTS, ROBSTRIDE_FAULT_OVERVOLTAGE,
 };
 use doso_hal::robostride::{
     decode_compressed_error_names, decode_fault_bits_32_names, decode_rs_frame,
@@ -8,7 +8,7 @@ use doso_hal::robostride::{
     RsDataFrame, RsDecodedState, RsEvent, RsKey, RsParamValue, RsProtocol, RsRunMode,
     DEFAULT_HOST_ID,
 };
-use doso_hal::yunzhuo::{SBUS_CENTER, SBUS_HIGH, SBUS_LOW};
+use doso_hal::yunzhuo::{SBUS_CENTER, SBUS_HIGH, SBUS_HIGH_THRESHOLD, SBUS_LOW};
 use doso_hal::{
     build_all_set_zero_frames, build_can_startup_frames, build_leg_set_zero_frames, parse_imu_baud,
     partition_mit_cmd_by_leg, shape_signed_command, BenchNullHal, GSState, HalBackend,
@@ -376,14 +376,14 @@ fn yunzhuo_arm_instant_exit_ramps_speed_scale_buttons_and_watchdog() {
     assert!((half_up.dog_drive_scale - 0.5).abs() < 1e-9);
     assert!((half_up.pad.ly - 0.4).abs() < 1e-6);
 
-    // End of 200ms ramp-up (+200ms): dog_drive_scale == 1.0; verify LT=0.5x and RT=1.5x
+    // End of 200ms ramp-up (+200ms): dog_drive_scale == 1.0; CH7 (LT) stays 1.0x and RT stays 1.5x
     let full_lt = sm.update(
         &make_yz_state(GSState::Up, 0.0, 0.8, 0.0, 0.0, true, true, false, 0.0),
         d0 + 300_000,
     );
     assert!((full_lt.dog_drive_scale - 1.0).abs() < 1e-9);
-    assert!((full_lt.speed_scale - 0.5).abs() < 1e-9);
-    assert!((full_lt.pad.ly - 0.4).abs() < 1e-6);
+    assert!((full_lt.speed_scale - 1.0).abs() < 1e-9);
+    assert!((full_lt.pad.ly - 0.8).abs() < 1e-6);
 
     let full_rt = sm.update(
         &make_yz_state(GSState::Up, 0.0, 0.8, 0.0, 0.0, true, false, true, 0.0),
@@ -496,7 +496,7 @@ fn unreachable_check_edges(sm: &mut YunZhuoModeStateMachine) {
     assert!(!held.sitdown_triggered && !held.pad.l2);
     assert!(!held.pad.r1 && !held.damp_triggered);
 
-    // Enter Dog, then trigger >150ms watchdog frame loss -> resets to Neutral!
+    // >500ms watchdog frame loss transitions Dog -> Neutral (while 210ms gap stays alive!)
     for step in 0..=6 {
         sm.update(&s, 100_000 + step * 50_000);
     }
@@ -505,8 +505,12 @@ fn unreachable_check_edges(sm: &mut YunZhuoModeStateMachine) {
     let in_dog = sm.update(&s, 520_000);
     assert_eq!(in_dog.mode, YunZhuoControlMode::Dog);
 
-    // 200ms frame gap (> 150ms watchdog)
-    assert!(sm.check_watchdog(730_000));
+    // 210ms frame gap (< 500ms watchdog) must NOT drop Dog mode
+    assert!(!sm.check_watchdog(730_000));
+    assert_eq!(sm.mode(), YunZhuoControlMode::Dog);
+
+    // 520ms frame gap (> 500ms watchdog) -> resets to Neutral!
+    assert!(sm.check_watchdog(1_040_000));
     assert_eq!(sm.mode(), YunZhuoControlMode::Neutral);
     assert!(!sm.neutral_gate_ready());
 }
@@ -646,7 +650,12 @@ fn verified_disable_vbus_polling_fault_decode_and_set_zero_gates() {
 
     let mut vbus_silent = Vec::new();
     for step in 1..=9u64 {
-        core.sample_proprio_step(sweep_end_us + step * 200_000, |f| vbus_silent.push(f));
+        let ts = sweep_end_us + step * 200_000;
+        for idx in 0..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            core.ingest_rx_frame(leg, make_motion_report_frame(can_id, 0, 0), ts);
+        }
+        core.sample_proprio_step(ts, |f| vbus_silent.push(f));
     }
     assert!(
         vbus_silent.is_empty(),
@@ -657,9 +666,12 @@ fn verified_disable_vbus_polling_fault_decode_and_set_zero_gates() {
     let mut vbus_second_sweep = Vec::new();
     let second_start_us = sweep_end_us + doso_hal::VBUS_POLL_INTERVAL_US;
     for step in 0..16u64 {
-        core.sample_proprio_step(second_start_us + step * 5_000, |f| {
-            vbus_second_sweep.push(f)
-        });
+        let ts = second_start_us + step * 5_000;
+        for idx in 0..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            core.ingest_rx_frame(leg, make_motion_report_frame(can_id, 0, 0), ts);
+        }
+        core.sample_proprio_step(ts, |f| vbus_second_sweep.push(f));
     }
     assert_eq!(vbus_second_sweep.len(), 16);
 
@@ -764,8 +776,12 @@ fn imu_serial_state_staleness_and_linux_js_event_mapper() {
     assert_eq!(imu_state.push_chunk(&wire[25..], 100_000), 1);
     assert!(imu_state.sample(250_000).online);
     assert!(
-        !imu_state.sample(300_001).online,
-        "must go offline past 200ms"
+        imu_state.sample(300_001).online,
+        "must stay online within 350ms tolerance"
+    );
+    assert!(
+        !imu_state.sample(450_001).online,
+        "must go offline past 350ms"
     );
 
     // Verify 8-byte Linux js_event parsing and Xbox pad mapping
@@ -818,7 +834,7 @@ fn shape_signed_command_and_yunzhuo_additive_yaw_mixing_match_dart() {
     let yaw = shape_signed_command(-0.55, 0.10, 0.40, 0.3);
     assert!((yaw - (-(0.40 + 0.5 * 0.60) * 0.3)).abs() < 1e-9);
 
-    // YunZhuo yaw mixing MUST add knob + right_stick[0] * 0.5 (never overwrite right_stick when knob != 0)
+    // YunZhuo yaw mixing adds knob + right_stick[0] (full 1.0x stick authority, clamped to [-1, 1])
     let mut sm = YunZhuoModeStateMachine::new();
     for step in 0..=6 {
         let snap = sm.update(
@@ -858,9 +874,19 @@ fn shape_signed_command_and_yunzhuo_additive_yaw_mixing_match_dart() {
     assert_eq!(mixed.mode, YunZhuoControlMode::Dog);
     assert_eq!(mixed.pad.h_enabled, Some(true));
     assert!(
-        (mixed.pad.rx - 0.5).abs() < 1e-2,
-        "expected knob(0.3) + 0.5*right_stick_x(0.4) = 0.5, got {}",
+        (mixed.pad.rx - 0.7).abs() < 1e-2,
+        "expected knob(0.3) + right_stick_x(0.4) = 0.7, got {}",
         mixed.pad.rx
+    );
+    // Full right-stick with centered knob delivers 100% (-1.0)
+    let full_stick = sm.update(
+        &make_yz_state(GSState::Up, 0.0, 0.0, -1.0, 0.0, true, false, false, 0.0),
+        u0 + 325_000,
+    );
+    assert!(
+        (full_stick.pad.rx - (-1.0)).abs() < 1e-9,
+        "expected full right-stick (-1.0) with centered knob, got {}",
+        full_stick.pad.rx
     );
     // Clamped to [-1.0, 1.0]
     let clamped = sm.update(
@@ -1020,9 +1046,9 @@ fn yunzhuo_default_mode_does_not_lock_sticks_on_ch5_and_recovers_after_150ms_gap
         );
     }
 
-    // After a >150ms watchdog gap, a displaced stick stays blocked until centered once,
+    // After a >500ms watchdog gap, a displaced stick stays blocked until centered once,
     // then immediately resumes driving without cycling CH5.
-    let gap_t = 300_000;
+    let gap_t = 600_000;
     let displaced_after_gap = sm.update(
         &make_yz_state(GSState::Up, 0.0, 0.70, 0.0, 0.0, true, false, false, 0.0),
         gap_t,
@@ -1173,4 +1199,86 @@ fn yunzhuo_mode_machine_allows_sticks_and_buttons_when_externally_enabled_with_h
     assert!(!relocked.direction_armed);
     assert_eq!(relocked.pad.ly, 0.0);
     assert!(!relocked.standup_triggered);
+}
+
+#[test]
+fn yunzhuo_sbus_high_threshold_tolerates_1lsb_jitter_on_h_and_buttons() {
+    let mut channels = [SBUS_LOW; 16];
+    for val in [1721u16, 1700, SBUS_HIGH_THRESHOLD] {
+        channels[5] = val;
+        channels[10] = val;
+        channels[6] = val;
+        channels[7] = val;
+        channels[11] = val;
+        channels[12] = val;
+        let st = YunZhuoState::from_channels(&channels, 0x04);
+        assert!(st.healthy, "frame_lost (0x04) must remain healthy");
+        assert!(st.h, "H channel={val} must stay true");
+        assert!(st.l1 && st.l2 && st.lt && st.rt && st.red);
+
+        let pad = doso_hal::yunzhuo::decode_yunzhuo_channels(&channels, 0x04, 1_000);
+        assert!(pad.active);
+        assert_eq!(pad.h_enabled, Some(true));
+        assert!(pad.l1 && pad.l2 && pad.lt && pad.damp_btn);
+    }
+
+    for low_val in [SBUS_HIGH_THRESHOLD - 1, SBUS_LOW] {
+        channels[5] = low_val;
+        channels[12] = low_val;
+        let st = YunZhuoState::from_channels(&channels, 0x08);
+        assert!(!st.healthy, "failsafe (0x08) must mark frame unhealthy");
+        assert!(!st.h, "H channel={low_val} must be false");
+        assert!(!st.red);
+
+        let pad = doso_hal::yunzhuo::decode_yunzhuo_channels(&channels, 0x08, 1_000);
+        assert!(!pad.active);
+        assert_eq!(pad.h_enabled, Some(false));
+        assert!(!pad.damp_btn);
+    }
+}
+
+#[test]
+fn type21_overvoltage_survives_interleaved_type2_and_clears_after_hold_or_clear_errors() {
+    let (mut core, _) = SocketCanCore::new(true).unwrap();
+    let idx = leg_can_to_flat_index(LegId::Fr, 4).unwrap();
+
+    let mut ov_payload = [0u8; 8];
+    ov_payload[0..4].copy_from_slice(&ROBSTRIDE_FAULT_OVERVOLTAGE.to_le_bytes());
+    let ov_rx = RsDataFrame {
+        mode: 0x15,
+        data2: 4,
+        can_id: DEFAULT_HOST_ID,
+        data1: ov_payload,
+    }
+    .to_can_frame();
+    core.ingest_rx_frame(LegId::Fr, ov_rx, 100_000);
+    assert_eq!(core.joints()[idx].fault_bits, ROBSTRIDE_FAULT_OVERVOLTAGE);
+    assert_eq!(core.joints()[idx].error_bits, 0x08);
+    assert!(core.joints()[idx].online);
+
+    // Interleaved clean Type-2 feedback within the 500ms hold window preserves Type-21 overVoltage.
+    let clean_type2 = RsDataFrame {
+        mode: 0x02,
+        data2: (2u16 << 14) | 4,
+        can_id: DEFAULT_HOST_ID,
+        data1: [0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x04],
+    }
+    .to_can_frame();
+    core.ingest_rx_frame(LegId::Fr, clean_type2, 300_000);
+    assert_eq!(core.joints()[idx].fault_bits, ROBSTRIDE_FAULT_OVERVOLTAGE);
+    assert_eq!(core.joints()[idx].error_bits, 0);
+
+    // Clean Type-2 feedback strictly after the 500ms hold window clears fault_bits automatically.
+    core.ingest_rx_frame(LegId::Fr, clean_type2, 650_000);
+    assert_eq!(core.joints()[idx].fault_bits, 0);
+    assert_eq!(core.joints()[idx].error_bits, 0);
+
+    // Re-trigger overVoltage, verify disable_motors(false) keeps it and disable_motors(true) clears immediately.
+    core.ingest_rx_frame(LegId::Fr, ov_rx, 700_000);
+    assert_eq!(core.joints()[idx].fault_bits, ROBSTRIDE_FAULT_OVERVOLTAGE);
+    core.disable_motors(false).unwrap();
+    assert_eq!(core.joints()[idx].fault_bits, ROBSTRIDE_FAULT_OVERVOLTAGE);
+    core.disable_motors(true).unwrap();
+    assert_eq!(core.joints()[idx].fault_bits, 0);
+    assert_eq!(core.joints()[idx].error_bits, 0);
 }

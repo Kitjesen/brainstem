@@ -14,7 +14,20 @@ fn packages_root() -> PathBuf {
 #[test]
 fn all_four_real_onnx_models_match_dart_brainstem_goldens_to_1e_5() {
     let root = packages_root();
-    for pkg_name in ["flat_w5", "height_th3f11", "stairs_cts_v39", "recovery_v89"] {
+    for pkg_name in [
+        "flat_w5",
+        "thunder_locomotion_v0_0_8b_m1500",
+        "thunder_climb_v2_7c_m1751",
+        "thunder_handstand_v3_0_2001_exactsym_wkd16_rl12",
+        "thunder_jump_v0_0_17",
+        "thunder_runjump_v0_0_18",
+        "thunder_elbow_v0_2_5_m3501",
+        "height_th3f11",
+        "thunder_backflip_v5_gyro",
+        "recovery_v0_0_2_m2501",
+        "stairs_cts_v39",
+        "recovery_v89",
+    ] {
         let dir = root.join(pkg_name);
         let mut loaded = LoadedPolicyPackage::load_from_dir(&dir)
             .unwrap_or_else(|e| panic!("Failed to load & Golden-verify {pkg_name}: {e:#}"));
