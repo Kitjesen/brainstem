@@ -444,6 +444,7 @@ fn bidirectional_joint_order_observation_and_action_symmetry_across_rollouts() {
             accel_m_s2: [0.4, -0.6, 9.75 + s],
             quat_wxyz: quat,
             projected_gravity: [0.149, 0.198, -0.969],
+            gyro_gravity: None,
             velocity_cmd: WalkCommand {
                 vx: 0.5,
                 vy: -0.15,
@@ -543,4 +544,46 @@ fn bidirectional_joint_order_observation_and_action_symmetry_across_rollouts() {
             }
         }
     }
+}
+
+#[test]
+fn thunder_backflip_v5_gyro_590d_package_passes_rust_ort_and_golden_gate() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let pkg_dir = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| {
+            p.join("reinfore")
+                .join("deploy_packages")
+                .join("thunder_backflip_v5_gyro")
+        })
+        .unwrap_or_default();
+    if !pkg_dir.is_dir() {
+        return;
+    }
+
+    let pkg = LoadedPolicyPackage::load_from_dir(&pkg_dir).expect(
+        "thunder_backflip_v5_gyro must pass SHA256, 590d manifest, ORT warmup, and golden gate",
+    );
+    let m = pkg.graph.manifest();
+    assert_eq!(m.inputs[0].single_frame_dim(), 54);
+    assert_eq!(m.inputs[0].tail_dim(), 320);
+    assert_eq!(m.inputs[0].total_dim(), 590);
+    assert!(
+        pkg.report.golden_steps_checked >= 12,
+        "expected >=12 golden steps, checked {}",
+        pkg.report.golden_steps_checked
+    );
+    assert!(
+        pkg.report.golden_max_abs_err < 1e-4,
+        "golden err {} exceeded 1e-4",
+        pkg.report.golden_max_abs_err
+    );
+    println!(
+        "[PASS] thunder_backflip_v5_gyro total_dim={} golden_steps={} max_err={:.3e} sha256={}",
+        m.inputs[0].total_dim(),
+        pkg.report.golden_steps_checked,
+        pkg.report.golden_max_abs_err,
+        pkg.report.sha256
+    );
 }

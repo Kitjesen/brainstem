@@ -308,6 +308,7 @@ enum MitDispatchMode {
     Gesture,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum TransitionTask {
     StandUp {
         start: JointVec16,
@@ -381,6 +382,9 @@ enum TransitionTask {
         max_abs_gy: f64,
         landing_min_upright_cos: f64,
         last_tick_us: u64,
+        gyro_gravity: [f64; 3],
+        prev_gyro_rad_s: [f64; 3],
+        gyro_low_rate_hold_s: f64,
         peak_leg_tau_nm: f64,
         peak_wheel_tau_nm: f64,
         min_upright_cos: f64,
@@ -424,6 +428,7 @@ pub struct BrainEngine {
     transition_task: Option<TransitionTask>,
     walk_cmd: WalkCommand,
     handstand_cmd: bool,
+    handstand_ramped_yaw: f64,
     force_wheel_stop: bool,
     walk_entry_pose: JointVec16,
     walk_entry_frame: usize,
@@ -491,6 +496,7 @@ impl BrainEngine {
             transition_task: None,
             walk_cmd: WalkCommand::default(),
             handstand_cmd: false,
+            handstand_ramped_yaw: 0.0,
             force_wheel_stop: false,
             walk_entry_pose: JointVec16(nominal_stand),
             walk_entry_frame: 0,
@@ -1067,6 +1073,7 @@ impl BrainEngine {
         self.arbiter.force_revoke();
         self.walk_cmd = WalkCommand::default();
         self.handstand_cmd = false;
+        self.handstand_ramped_yaw = 0.0;
         self.force_wheel_stop = false;
         self.transition_task = None;
         self.pending_walk_stand_up = None;
@@ -1091,6 +1098,7 @@ impl BrainEngine {
         self.arbiter.force_revoke();
         self.walk_cmd = WalkCommand::default();
         self.handstand_cmd = false;
+        self.handstand_ramped_yaw = 0.0;
         self.force_wheel_stop = false;
         self.transition_task = None;
         self.pending_walk_stand_up = None;
@@ -1207,6 +1215,7 @@ impl BrainEngine {
     ) {
         self.walk_cmd = WalkCommand::default();
         self.handstand_cmd = false;
+        self.handstand_ramped_yaw = 0.0;
         self.cancel_broadjump("stand_up");
         self.force_wheel_stop = false;
         self.pending_walk_stand_up = None;
@@ -1256,6 +1265,7 @@ impl BrainEngine {
     ) {
         self.walk_cmd = WalkCommand::default();
         self.handstand_cmd = false;
+        self.handstand_ramped_yaw = 0.0;
         self.cancel_broadjump("stance_flip");
         self.force_wheel_stop = false;
         self.pending_walk_stand_up = None;
@@ -1396,6 +1406,7 @@ impl BrainEngine {
     fn begin_sit_down_from(&mut self, start: JointVec16, target: JointVec16, total: usize) {
         self.walk_cmd = WalkCommand::default();
         self.handstand_cmd = false;
+        self.handstand_ramped_yaw = 0.0;
         self.cancel_broadjump("sit_down");
         self.force_wheel_stop = false;
         self.pending_walk_stand_up = None;
@@ -1603,6 +1614,7 @@ impl BrainEngine {
         self.arbiter.force_revoke();
         self.walk_cmd = WalkCommand::default();
         self.handstand_cmd = false;
+        self.handstand_ramped_yaw = 0.0;
         self.force_wheel_stop = false;
         self.grounded_hold_pose = None;
         // Never keep re-sending stale high-Kp Walking/Standing frames on intermediate 200Hz ticks.
@@ -1635,6 +1647,7 @@ impl BrainEngine {
         self.arbiter.force_revoke();
         self.walk_cmd = WalkCommand::default();
         self.handstand_cmd = false;
+        self.handstand_ramped_yaw = 0.0;
         self.force_wheel_stop = false;
         self.grounded_hold_pose = None;
         self.fsm = FsmState::Damping;
@@ -1927,6 +1940,7 @@ impl BrainEngine {
                 self.arbiter.force_revoke();
                 self.walk_cmd = WalkCommand::default();
                 self.handstand_cmd = false;
+                self.handstand_ramped_yaw = 0.0;
                 self.force_wheel_stop = false;
                 self.grounded_hold_pose = None;
                 if !reason.requires_hard_disable()
@@ -2068,6 +2082,7 @@ impl BrainEngine {
                 }
                 self.walk_entry_pose = self.last_commanded_pose.discard_wheels();
                 self.walk_entry_frame = 0;
+                self.handstand_ramped_yaw = 0.0;
             } else {
                 // Body-height policy is already running continuously in Standing: keep raw action
                 // history intact and skip redundant 25-frame walk-entry re-blend.
@@ -2234,10 +2249,11 @@ impl BrainEngine {
         let lim = self.active_command_limits();
         let hs_spec = self.active_handstand_spec();
         let bj_spec = self.active_joystick_jump_spec();
-        let (vx_max, vy_max, yaw_max) = match self.speed_mode {
-            SpeedMode::Normal => (lim.vx_max, lim.vy_max, lim.yaw_max),
-            SpeedMode::High => (2.5, 2.5, lim.yaw_max.max(2.5)),
+        let (vx_max, vy_max) = match self.speed_mode {
+            SpeedMode::Normal => (lim.vx_max, lim.vy_max),
+            SpeedMode::High => (2.5, 2.5),
         };
+        let yaw_max = self.effective_yaw_limit(lim, self.speed_mode, self.handstand_cmd);
         let pad_vx = if pad.active {
             shape_signed_command(pad.ly, 0.10, lim.forward_min, vx_max)
         } else {
@@ -2248,14 +2264,8 @@ impl BrainEngine {
         } else {
             0.0
         };
-        let yaw_raw = if pad.active {
-            let gain = hs_spec.map_or(1.0, |h| h.right_stick_yaw_gain);
-            (-pad.rx * gain).clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
-        let pad_yaw = if pad.active {
-            shape_signed_command(yaw_raw, 0.10, lim.yaw_min, yaw_max)
+        let mut pad_yaw = if pad.active {
+            Self::shape_yunzhuo_yaw(pad.rx, lim, hs_spec, yaw_max)
         } else {
             0.0
         };
@@ -2453,17 +2463,29 @@ impl BrainEngine {
                         }
                         self.walk_entry_pose = self.last_commanded_pose.discard_wheels();
                         self.walk_entry_frame = 0;
+                        self.handstand_ramped_yaw = 0.0;
                         self.force_wheel_stop = false;
                         self.handstand_cmd = true;
                         self.fsm = FsmState::Walking;
                         self.arbiter.preempt_yunzhuo(now_us);
+                        let next_yaw_max =
+                            self.effective_yaw_limit(lim, self.speed_mode, self.handstand_cmd);
+                        pad_yaw = Self::shape_yunzhuo_yaw(pad.rx, lim, hs_spec, next_yaw_max);
+                        self.latest_remote_snapshot.yaw_rps = pad_yaw;
+                        self.latest_remote_snapshot.handstand_cmd = self.handstand_cmd;
                         tracing::info!(
                             delegated = sticks_delegated,
                             "YunZhuo R2 -> entered Walking with handstand=ON"
                         );
                     } else if self.fsm == FsmState::Walking {
                         self.handstand_cmd = !self.handstand_cmd;
+                        self.walk_cmd = self.clamp_walk_for_mode(self.walk_cmd, self.speed_mode);
                         self.arbiter.preempt_yunzhuo(now_us);
+                        let next_yaw_max =
+                            self.effective_yaw_limit(lim, self.speed_mode, self.handstand_cmd);
+                        pad_yaw = Self::shape_yunzhuo_yaw(pad.rx, lim, hs_spec, next_yaw_max);
+                        self.latest_remote_snapshot.yaw_rps = pad_yaw;
+                        self.latest_remote_snapshot.handstand_cmd = self.handstand_cmd;
                         tracing::info!(
                             handstand = self.handstand_cmd,
                             delegated = sticks_delegated,
@@ -2528,6 +2550,7 @@ impl BrainEngine {
             self.prev_pad_r2 = false;
             self.prev_pad_red = false;
             self.handstand_cmd = false;
+            self.handstand_ramped_yaw = 0.0;
             self.prev_yunzhuo_h = None;
             self.yunzhuo_h_saw_low = false;
             self.pending_walk_stand_up = None;
@@ -2660,6 +2683,9 @@ impl BrainEngine {
             wheel_q_rel,
             prev_wheel_dq,
             last_tick_us,
+            gyro_gravity,
+            prev_gyro_rad_s,
+            gyro_low_rate_hold_s,
             peak_leg_tau_nm,
             peak_wheel_tau_nm,
             min_upright_cos,
@@ -2679,6 +2705,23 @@ impl BrainEngine {
                     wheel_q_rel[w] += 0.5 * (prev_wheel_dq[w] + dq) * dt_s;
                     prev_wheel_dq[w] = dq;
                 }
+                let g_now: [f64; 3] = std::array::from_fn(|k| {
+                    let v = proprio.imu.gyro_rad_s[k];
+                    if v.is_finite() {
+                        v
+                    } else {
+                        0.0
+                    }
+                });
+                *gyro_gravity = doso_policy::step_gyro_gravity(
+                    *gyro_gravity,
+                    *prev_gyro_rad_s,
+                    g_now,
+                    proprio.imu.projected_gravity,
+                    dt_s,
+                    gyro_low_rate_hold_s,
+                );
+                *prev_gyro_rad_s = g_now;
             }
             for j in &proprio.joints[..WHEEL_START_INDEX] {
                 if j.tau.is_finite() {
@@ -3523,6 +3566,7 @@ impl BrainEngine {
                             wheel_kd,
                             max_abs_gy,
                             landing_min_upright_cos,
+                            gyro_gravity,
                             peak_leg_tau_nm,
                             peak_wheel_tau_nm,
                             min_upright_cos,
@@ -3548,6 +3592,7 @@ impl BrainEngine {
                                     0.0,
                                     false,
                                 )
+                                .with_gyro_gravity(*gyro_gravity)
                                 .with_motion_frame(*step as u64);
                                 if let Some(pkg) = self.policies.get_mut(policy_name.as_str()) {
                                     let manifest = pkg.graph.manifest();
@@ -3911,7 +3956,30 @@ impl BrainEngine {
                     return;
                 }
 
-                let walk_cmd = self.walk_cmd;
+                let mut walk_cmd = self.walk_cmd;
+                if let Some(hs) = self.active_handstand_spec() {
+                    let lim = self.active_command_limits();
+                    let cap = self.effective_yaw_limit(lim, self.speed_mode, self.handstand_cmd);
+                    walk_cmd.yaw = walk_cmd.yaw.clamp(-cap, cap);
+                    if hs.yaw_ramp_s > 0.0 {
+                        let step_dt = self
+                            .policies
+                            .active()
+                            .map(|p| p.graph.manifest().model.step_dt_s)
+                            .unwrap_or(0.02);
+                        let max_step = (cap / hs.yaw_ramp_s) * step_dt;
+                        self.handstand_ramped_yaw +=
+                            (walk_cmd.yaw - self.handstand_ramped_yaw).clamp(-max_step, max_step);
+                        if self.handstand_ramped_yaw.abs() < 1e-9 && walk_cmd.yaw == 0.0 {
+                            self.handstand_ramped_yaw = 0.0;
+                        }
+                        walk_cmd.yaw = self.handstand_ramped_yaw;
+                    } else {
+                        self.handstand_ramped_yaw = walk_cmd.yaw;
+                    }
+                } else {
+                    self.handstand_ramped_yaw = 0.0;
+                }
                 let handstand_val = if self.handstand_cmd { 1.0 } else { 0.0 };
                 let bj_cmd_vec = self.advance_broadjump_tick(now_us);
                 let entry_pose = self.walk_entry_pose;
@@ -4469,6 +4537,7 @@ impl BrainEngine {
                 }
                 self.walk_entry_pose = self.last_commanded_pose.discard_wheels();
                 self.walk_entry_frame = 0;
+                self.handstand_ramped_yaw = 0.0;
                 self.force_wheel_stop = false;
                 self.handstand_cmd = true;
                 self.fsm = FsmState::Walking;
@@ -4483,6 +4552,7 @@ impl BrainEngine {
             }
         }
         self.handstand_cmd = enabled;
+        self.walk_cmd = self.clamp_walk_for_mode(self.walk_cmd, self.speed_mode);
         tracing::info!(handstand = enabled, "HTTP/API -> handstand updated");
         Ok(())
     }
@@ -5029,6 +5099,27 @@ impl BrainEngine {
         self.jump_trace_start_us = now_us;
         self.jump_trace.clear();
         self.hal.set_vbus_high_rate(true);
+        let init_pg = self.latest_proprio.imu.projected_gravity;
+        let init_gyro_gravity = if init_pg.iter().all(|v| v.is_finite()) {
+            let n2 = init_pg[0] * init_pg[0] + init_pg[1] * init_pg[1] + init_pg[2] * init_pg[2];
+            if n2 > 1e-12 {
+                let inv = 1.0 / n2.sqrt();
+                [init_pg[0] * inv, init_pg[1] * inv, init_pg[2] * inv]
+            } else {
+                [0.0, 0.0, -1.0]
+            }
+        } else {
+            [0.0, 0.0, -1.0]
+        };
+        let init_gyro_rad_s: [f64; 3] = std::array::from_fn(|k| {
+            let v = self.latest_proprio.imu.gyro_rad_s[k];
+            if v.is_finite() {
+                v
+            } else {
+                0.0
+            }
+        });
+
         self.fsm = FsmState::Transitioning;
         self.transition_task = Some(TransitionTask::MotionJump {
             policy_name: policy_name.clone(),
@@ -5048,6 +5139,9 @@ impl BrainEngine {
             max_abs_gy: mj.max_abs_gravity_y,
             landing_min_upright_cos: mj.landing_min_upright_cos,
             last_tick_us: now_us,
+            gyro_gravity: init_gyro_gravity,
+            prev_gyro_rad_s: init_gyro_rad_s,
+            gyro_low_rate_hold_s: 0.25,
             peak_leg_tau_nm: 0.0,
             peak_wheel_tau_nm: 0.0,
             min_upright_cos: -self.latest_proprio.imu.projected_gravity[2],
@@ -5069,12 +5163,59 @@ impl BrainEngine {
             .unwrap_or_default()
     }
 
+    fn effective_yaw_limit(
+        &self,
+        lim: CommandLimitsSpec,
+        mode: SpeedMode,
+        handstand_active: bool,
+    ) -> f64 {
+        let base = match mode {
+            SpeedMode::Normal => lim.yaw_max,
+            SpeedMode::High => lim.yaw_max.max(2.5),
+        };
+        if !handstand_active {
+            return base;
+        }
+        let Some(hs) = self.active_handstand_spec() else {
+            return base;
+        };
+        if let Some(explicit) = hs.handstand_yaw_max {
+            return explicit.max(base);
+        }
+        // Published v3.0 ExactSym manifest declares `yaw_max: 9.5` (T2 4-wheel spin) and
+        // `right_stick_yaw_gain: 1.25` targeting Pose D' ±11.875 rad/s (`9.5 * 1.25`).
+        if lim.yaw_max >= 9.0 && hs.right_stick_yaw_gain > 1.0 && hs.right_stick_yaw_gain <= 1.5 {
+            (lim.yaw_max * hs.right_stick_yaw_gain).min(12.0)
+        } else {
+            base
+        }
+    }
+
+    fn shape_yunzhuo_yaw(
+        pad_rx: f64,
+        lim: CommandLimitsSpec,
+        hs_spec: Option<doso_policy::HandstandSpec>,
+        yaw_max: f64,
+    ) -> f64 {
+        let use_proportional_v3 = hs_spec.is_some_and(|h| {
+            h.handstand_yaw_max.is_some() || (lim.yaw_max >= 9.0 && h.right_stick_yaw_gain <= 1.5)
+        });
+        let yaw_raw = if use_proportional_v3 {
+            (-pad_rx).clamp(-1.0, 1.0)
+        } else {
+            let gain = hs_spec.map_or(1.0, |h| h.right_stick_yaw_gain);
+            (-pad_rx * gain).clamp(-1.0, 1.0)
+        };
+        shape_signed_command(yaw_raw, 0.10, lim.yaw_min, yaw_max)
+    }
+
     fn clamp_walk_for_mode(&self, cmd: WalkCommand, mode: SpeedMode) -> WalkCommand {
         let lim = self.active_command_limits();
-        let (vx_lim, vy_lim, yaw_lim) = match mode {
-            SpeedMode::Normal => (lim.vx_max, lim.vy_max, lim.yaw_max),
-            SpeedMode::High => (2.5, 2.5, lim.yaw_max.max(2.5)),
+        let (vx_lim, vy_lim) = match mode {
+            SpeedMode::Normal => (lim.vx_max, lim.vy_max),
+            SpeedMode::High => (2.5, 2.5),
         };
+        let yaw_lim = self.effective_yaw_limit(lim, mode, self.handstand_cmd);
         let clean = |v: f64| {
             if v == 0.0 {
                 0.0
@@ -5109,6 +5250,7 @@ impl BrainEngine {
         if self.active_handstand_spec().is_none() {
             self.handstand_cmd = false;
         }
+        self.handstand_ramped_yaw = 0.0;
         let spec = self
             .policies
             .active()
@@ -5649,6 +5791,7 @@ capabilities:
     min_gravity_x: -0.55
     max_gravity_z: 0.45
     right_stick_yaw_gain: 2.0
+    yaw_ramp_s: 0.0
 "#;
         let pkg = LoadedPolicyPackage::load_and_verify(
             yaml,
@@ -5721,6 +5864,148 @@ capabilities:
         pad.l2 = true;
         engine.step_with_inputs(up_p, pad, 5_080_000, true);
         assert_eq!(engine.fsm, FsmState::Transitioning);
+    }
+
+    #[test]
+    fn handstand_v3_0_supports_t2_9_5_pose_d_11_875_and_smooth_wz_power_ramp() {
+        let yaml = r#"
+schema_version: 2
+name: thunder_handstand_v3_0_mock
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model:
+  file: mock.onnx
+  step_dt_s: 0.02
+kinematics:
+  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
+inputs:
+  - tensor: obs
+    history:
+      length: 10
+      layout: frame_major
+      order: oldest_first
+      padding: repeat_first
+    obs:
+      - ang_vel
+      - gravity
+      - { source: velocity_cmd, scale_per_axis: [1.0, 1.0, 0.25] }
+      - cmd_handstand
+      - dof_pos_12
+      - dof_vel_16
+      - last_action
+outputs:
+  action_tensor: actions
+action_decode:
+  scale_per_group: [0.25, 0.5, 0.5, 8.0]
+  leg_rate_limit_rad_s: 12.0
+  lower_limits: [-0.39, -3.0, 0.02, -0.39, -0.6, -3.0, -0.39, -0.7, -3.0, -0.39, -3.0, 0.02, -35.0, -35.0, -35.0, -35.0]
+  upper_limits: [0.39, 0.6, 3.0, 0.39, 3.0, -0.02, 0.39, 3.0, -0.02, 0.39, 0.7, 3.0, 35.0, 35.0, 35.0, 35.0]
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.6 }
+  stand_kd: { hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 5.0 }
+command_limits:
+  vx_max: 1.2
+  vy_max: 0.5
+  yaw_max: 9.5
+capabilities:
+  handstand:
+    max_abs_gravity_y: 0.65
+    min_gravity_x: -0.55
+    max_gravity_z: 0.45
+    right_stick_yaw_gain: 1.25
+"#;
+        let pkg = LoadedPolicyPackage::load_and_verify(
+            yaml,
+            b"mock",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+        let hal = Box::new(BenchNullHal::new(true));
+        let mut engine = BrainEngine::new(
+            hal,
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine.register_policy(pkg, Some("handstand")).unwrap();
+        engine.switch_profile("handstand").unwrap();
+        engine.enable_motors().unwrap();
+        engine.stand_up().unwrap();
+        drive_to_completion(&mut engine, 20_000, 200);
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        // 1. T2 four-wheel small gyro (handstand=0): full right-stick commands +9.5 rad/s,
+        // and default 0.35s wz ramp shaves the step spike (1st tick ~0.543 rad/s -> converges in ~18 ticks).
+        let mut now_us = 5_000_000u64;
+        let mut p = engine.hal.sample_proprio(now_us);
+        p.imu.projected_gravity = [0.0, 0.0, -1.0];
+        let mut pad = doso_core::RemotePadState {
+            active: true,
+            rx: -1.0,
+            ..Default::default()
+        };
+        engine.step_with_inputs(p, pad, now_us, true);
+        assert_eq!(engine.fsm, FsmState::Walking);
+        assert!(!engine.handstand_enabled());
+        assert!((engine.walk_command().yaw - 9.5).abs() < 1e-6);
+        let first_obs_yaw = engine.latest_history().unwrap().observation[540 - 54 + 8] / 0.25;
+        assert!(
+            first_obs_yaw > 0.4 && first_obs_yaw < 0.7,
+            "first tick wz must ramp gently (~0.54 rad/s), got {first_obs_yaw}"
+        );
+        for _ in 0..20 {
+            now_us += 20_000;
+            let mut step_p = engine.hal.sample_proprio(now_us);
+            step_p.imu.projected_gravity = [0.0, 0.0, -1.0];
+            engine.step_with_inputs(step_p, pad, now_us, true);
+        }
+        let steady_t2_yaw = engine.latest_history().unwrap().observation[540 - 54 + 8] / 0.25;
+        assert!(
+            (steady_t2_yaw - 9.5).abs() < 1e-6,
+            "T2 spin must converge to 9.5 rad/s, got {steady_t2_yaw}"
+        );
+
+        // 2. R2 toggle -> Pose D' vertical gyro (handstand=1): full right-stick unlocks 9.5 * 1.25 = 11.875 rad/s.
+        pad.r2 = true;
+        now_us += 20_000;
+        let mut hs_p = engine.hal.sample_proprio(now_us);
+        hs_p.imu.projected_gravity = [0.99, 0.02, 0.02];
+        engine.step_with_inputs(hs_p, pad, now_us, true);
+        assert!(engine.handstand_enabled());
+        assert!(
+            (engine.walk_command().yaw - 11.875).abs() < 1e-6,
+            "Pose D' full stick must reach 11.875 rad/s, got {}",
+            engine.walk_command().yaw
+        );
+        pad.r2 = false;
+        for _ in 0..10 {
+            now_us += 20_000;
+            let mut step_p = engine.hal.sample_proprio(now_us);
+            step_p.imu.projected_gravity = [0.99, 0.02, 0.02];
+            engine.step_with_inputs(step_p, pad, now_us, true);
+        }
+        let steady_pose_d_yaw = engine.latest_history().unwrap().observation[540 - 54 + 8] / 0.25;
+        assert!(
+            (steady_pose_d_yaw - 11.875).abs() < 1e-6,
+            "Pose D' spin must ramp cleanly to 11.875 rad/s, got {steady_pose_d_yaw}"
+        );
+
+        // 3. R2 landing (handstand=0): target immediately re-clamps to 9.5 rad/s while ramp eases down smoothly.
+        pad.r2 = true;
+        now_us += 20_000;
+        let mut land_p = engine.hal.sample_proprio(now_us);
+        land_p.imu.projected_gravity = [0.0, 0.0, -1.0];
+        engine.step_with_inputs(land_p, pad, now_us, true);
+        assert!(!engine.handstand_enabled());
+        assert!((engine.walk_command().yaw - 9.5).abs() < 1e-6);
+
+        // 4. Damp resets ramped yaw immediately to 0.
+        engine.enter_damp();
+        assert_eq!(engine.handstand_ramped_yaw, 0.0);
     }
 
     fn jump_test_yaml() -> &'static str {
@@ -6593,6 +6878,111 @@ gains:
         assert!(
             p_tot > 1_000.0,
             "limiter should preserve full 1050W budget: {p_tot}"
+        );
+    }
+
+    #[test]
+    fn motion_jump_590d_feeds_200hz_gyro_gravity_even_if_imu_pg_frozen() {
+        let yaml_590 = r#"
+schema_version: 2
+name: motion_jump_gyro_590_mock
+kind: custom
+robot: thunder_v4
+joint_order:
+  - fr_hip_joint
+  - fr_thigh_joint
+  - fr_calf_joint
+  - fr_foot_joint
+  - fl_hip_joint
+  - fl_thigh_joint
+  - fl_calf_joint
+  - fl_foot_joint
+  - rr_hip_joint
+  - rr_thigh_joint
+  - rr_calf_joint
+  - rr_foot_joint
+  - rl_hip_joint
+  - rl_thigh_joint
+  - rl_calf_joint
+  - rl_foot_joint
+model:
+  file: "mock.onnx"
+  step_dt_s: 0.02
+inputs:
+  - tensor: obs
+    history:
+      length: 5
+      layout: term_major
+      order: oldest_first
+      padding: repeat_first
+    obs:
+      - gyro_gravity
+      - { source: gyro_rad_s, scale: 1.0 }
+      - { source: joint_pos_rel, subset: all16, scale: 1.0 }
+      - { source: joint_vel, scale_per_group: [1.0, 1.0, 1.0, 1.0] }
+      - last_action
+    tail_obs:
+      - motion_goal_window
+outputs:
+  action_tensor: actions
+action_decode:
+  scale_per_group: [0.5, 0.5, 0.5, 2.0]
+  lower_limits: [-1.8, -4.0, -4.5, -1.8, -4.0, -4.5, -1.8, -4.0, -4.5, -1.8, -4.0, -4.5, -12.5, -12.5, -12.5, -12.5]
+  upper_limits: [1.8, 4.0, 4.5, 1.8, 4.0, 4.5, 1.8, 4.0, 4.5, 1.8, 4.0, 4.5, 12.5, 12.5, 12.5, 12.5]
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+capabilities:
+  motion_jump:
+    num_goal_frames: 10
+    goal_frame_stride: 5
+    total_policy_steps: 20
+    blend_steps: 5
+    ref_joint_pos:
+      - [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ref_joint_vel:
+      - [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ref_root_quat_w:
+      - [1.0, 0.0, 0.0, 0.0]
+"#;
+        let mut engine = standing_engine("flat_w5");
+        let pkg = LoadedPolicyPackage::load_and_verify(
+            yaml_590,
+            b"mock-jump-590",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+        engine.register_policy(pkg, None).unwrap();
+
+        let mut now_us = settle_standing_with_jump(&mut engine, 100_000);
+        engine.set_jump_armed(true, now_us).unwrap();
+        let launched = engine.trigger_jump(now_us, true).unwrap();
+        assert_eq!(launched, "motion_jump_gyro_590_mock");
+
+        // Feed ~90 deg nose-up rotation (~pi/2 over 0.16s at -9.817 rad/s) while imu.projected_gravity stays frozen!
+        for tick in 0..33u64 {
+            now_us += 5_000;
+            let is_pol = tick % 4 == 0;
+            let mut p = standing_proprio(now_us, 50.4, 30.0);
+            p.imu.projected_gravity = [0.0, 0.0, -1.0]; // intentionally frozen!
+            p.imu.gyro_rad_s = [0.0, -9.817_477_042, 0.0];
+            engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, is_pol);
+        }
+        let packed = engine
+            .policies
+            .get("motion_jump_gyro_590_mock")
+            .unwrap()
+            .graph
+            .packed_input_f64(0);
+        assert_eq!(packed.len(), 590);
+        // Latest frame (k=4) gyro_gravity term indices in term_major layout: [4*3..4*3+3] -> [12, 13, 14]
+        let gx = packed[12];
+        let gz = packed[14];
+        assert!(
+            gx < -0.90 && gz.abs() < 0.25,
+            "expected rotated gyro_gravity near [-1,0,0] even when imu_pg is frozen, got [{gx}, {}, {gz}]",
+            packed[13]
         );
     }
 }

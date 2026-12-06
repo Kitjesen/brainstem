@@ -8,7 +8,7 @@ pub mod manifest {
 }
 
 pub use blocks::*;
-pub use compiler::{CompiledPolicyGraph, PolicyEvalContext, PolicyStepOutput};
+pub use compiler::{step_gyro_gravity, CompiledPolicyGraph, PolicyEvalContext, PolicyStepOutput};
 pub use ort::{AnalyticalMockBackend, InferenceBackend, OrtDynamicMultiBackend};
 pub use package::{
     LoadedPolicyPackage, PolicyLoadReport, PolicyRegistry, ShadowEvalReport, ShadowEvaluator,

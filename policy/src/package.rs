@@ -95,6 +95,7 @@ impl LoadedPolicyPackage {
                     accel_m_s2: case.accel_m_s2,
                     quat_wxyz: case.quat_wxyz,
                     projected_gravity: case.projected_gravity,
+                    gyro_gravity: case.gyro_gravity,
                     velocity_cmd: WalkCommand {
                         vx: case.velocity_cmd[0],
                         vy: case.velocity_cmd[1],

@@ -14,6 +14,7 @@ pub struct PolicyEvalContext {
     pub accel_m_s2: [f64; 3],
     pub quat_wxyz: [f64; 4],
     pub projected_gravity: [f64; 3],
+    pub gyro_gravity: Option<[f64; 3]>,
     pub velocity_cmd: WalkCommand,
     pub body_height_cmd: f64,
     pub handstand_cmd: f64,
@@ -32,6 +33,7 @@ impl Default for PolicyEvalContext {
             accel_m_s2: [0.0, 0.0, 9.80665],
             quat_wxyz: [1.0, 0.0, 0.0, 0.0],
             projected_gravity: [0.0, 0.0, -1.0],
+            gyro_gravity: None,
             velocity_cmd: WalkCommand::default(),
             body_height_cmd: 0.0,
             handstand_cmd: 0.0,
@@ -58,6 +60,7 @@ impl PolicyEvalContext {
             accel_m_s2: proprio.imu.accel_m_s2,
             quat_wxyz: proprio.imu.quat_wxyz,
             projected_gravity: proprio.imu.projected_gravity,
+            gyro_gravity: None,
             velocity_cmd,
             body_height_cmd,
             handstand_cmd: 0.0,
@@ -85,6 +88,12 @@ impl PolicyEvalContext {
     #[inline]
     pub fn with_motion_frame(mut self, motion_frame: u64) -> Self {
         self.motion_frame = Some(motion_frame);
+        self
+    }
+
+    #[inline]
+    pub fn with_gyro_gravity(mut self, gyro_gravity: [f64; 3]) -> Self {
+        self.gyro_gravity = Some(gyro_gravity);
         self
     }
 }
@@ -171,6 +180,15 @@ impl InputChannelState {
             ObsTerm::ProjectedGravity { pre_clip } => {
                 let clip = pre_clip.or(default_clip);
                 for (i, &pg) in ctx.projected_gravity.iter().enumerate() {
+                    let v = apply_clip(pg, clip);
+                    dst[i] = sanitize_f64(v);
+                }
+                3
+            }
+            ObsTerm::GyroGravity { pre_clip } => {
+                let clip = pre_clip.or(default_clip);
+                let src = ctx.gyro_gravity.unwrap_or(ctx.projected_gravity);
+                for (i, &pg) in src.iter().enumerate() {
                     let v = apply_clip(pg, clip);
                     dst[i] = sanitize_f64(v);
                 }
@@ -842,6 +860,90 @@ fn quat_to_rot6d(q: [f64; 4]) -> [f64; 6] {
     ]
 }
 
+#[inline]
+fn normalize_vec3_gravity(v: [f64; 3]) -> [f64; 3] {
+    if !v.iter().all(|x| x.is_finite()) {
+        return [0.0, 0.0, -1.0];
+    }
+    let n2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if n2 < 1e-24 {
+        return [0.0, 0.0, -1.0];
+    }
+    let inv = 1.0 / n2.sqrt();
+    [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+/// Integrates body-frame gravity at 200Hz via midpoint Rodrigues gyro rotation,
+/// applying slow complementary drift correction toward `imu_pg` only after sustained low rate.
+pub fn step_gyro_gravity(
+    g_body: [f64; 3],
+    prev_gyro: [f64; 3],
+    curr_gyro: [f64; 3],
+    imu_pg: [f64; 3],
+    dt_s: f64,
+    low_rate_hold_s: &mut f64,
+) -> [f64; 3] {
+    const LOW_RATE_RAD_S: f64 = 0.50;
+    const LOW_RATE_HOLD_S: f64 = 0.25;
+    const LOCK_TAU_S: f64 = 0.30;
+
+    let mut g = normalize_vec3_gravity(g_body);
+    let prev_s: [f64; 3] = std::array::from_fn(|k| sanitize_f64(prev_gyro[k]));
+    let curr_s: [f64; 3] = std::array::from_fn(|k| sanitize_f64(curr_gyro[k]));
+    let w_mid = [
+        0.5 * (prev_s[0] + curr_s[0]),
+        0.5 * (prev_s[1] + curr_s[1]),
+        0.5 * (prev_s[2] + curr_s[2]),
+    ];
+    let w_norm = (w_mid[0] * w_mid[0] + w_mid[1] * w_mid[1] + w_mid[2] * w_mid[2]).sqrt();
+    if dt_s.is_finite() && dt_s > 0.0 {
+        let theta = w_norm * dt_s;
+        if theta > 1e-12 {
+            let inv_w = 1.0 / w_norm;
+            let u = [w_mid[0] * inv_w, w_mid[1] * inv_w, w_mid[2] * inv_w];
+            let (s, c) = theta.sin_cos();
+            let u_cross_g = [
+                u[1] * g[2] - u[2] * g[1],
+                u[2] * g[0] - u[0] * g[2],
+                u[0] * g[1] - u[1] * g[0],
+            ];
+            let u_dot_g = u[0] * g[0] + u[1] * g[1] + u[2] * g[2];
+            let k = u_dot_g * (1.0 - c);
+            g = normalize_vec3_gravity([
+                g[0] * c - u_cross_g[0] * s + u[0] * k,
+                g[1] * c - u_cross_g[1] * s + u[1] * k,
+                g[2] * c - u_cross_g[2] * s + u[2] * k,
+            ]);
+        }
+
+        let w_curr_norm =
+            (curr_s[0] * curr_s[0] + curr_s[1] * curr_s[1] + curr_s[2] * curr_s[2]).sqrt();
+        if w_curr_norm < LOW_RATE_RAD_S {
+            *low_rate_hold_s = (*low_rate_hold_s + dt_s).min(1.0);
+        } else {
+            *low_rate_hold_s = 0.0;
+        }
+        if *low_rate_hold_s >= LOW_RATE_HOLD_S && imu_pg.iter().all(|v| v.is_finite()) {
+            let imu_norm =
+                (imu_pg[0] * imu_pg[0] + imu_pg[1] * imu_pg[1] + imu_pg[2] * imu_pg[2]).sqrt();
+            if imu_norm > 0.5 {
+                let imu_u = [
+                    imu_pg[0] / imu_norm,
+                    imu_pg[1] / imu_norm,
+                    imu_pg[2] / imu_norm,
+                ];
+                let alpha = dt_s / (LOCK_TAU_S + dt_s);
+                g = normalize_vec3_gravity([
+                    (1.0 - alpha) * g[0] + alpha * imu_u[0],
+                    (1.0 - alpha) * g[1] + alpha * imu_u[1],
+                    (1.0 - alpha) * g[2] + alpha * imu_u[2],
+                ]);
+            }
+        }
+    }
+    g
+}
+
 #[cfg(test)]
 mod motion_tests {
     use super::*;
@@ -958,5 +1060,138 @@ capabilities:
         assert!((o1[593] - 1.0).abs() < 1e-12);
         assert!((o1[596] + 1.0).abs() < 1e-12);
         assert!((o1[599] - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn gyro_gravity_590d_manifest_packs_without_anchor_ori() {
+        let yaml = r#"
+schema_version: 2
+name: motion_jump_gyro_590_unit
+kind: custom
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: "mock.onnx"
+inputs:
+  - tensor: obs
+    history:
+      length: 5
+      layout: term_major
+      order: oldest_first
+      padding: repeat_first
+    obs:
+      - gyro_gravity
+      - { source: gyro_rad_s, scale: 1.0 }
+      - { source: joint_pos_rel, subset: all16, scale: 1.0 }
+      - { source: joint_vel, scale_per_group: [1.0, 1.0, 1.0, 1.0] }
+      - last_action
+    tail_obs:
+      - motion_goal_window
+action_decode:
+  scale_per_group: [0.5, 0.5, 0.5, 2.0]
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+capabilities:
+  motion_jump:
+    num_goal_frames: 10
+    goal_frame_stride: 5
+    total_policy_steps: 20
+    blend_steps: 10
+    ref_joint_pos:
+      - [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6]
+    ref_joint_vel:
+      - [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ref_root_quat_w:
+      - [1.0, 0.0, 0.0, 0.0]
+"#;
+        let m = PolicyManifest::from_yaml_str(yaml).expect("590d manifest must validate");
+        assert_eq!(m.inputs[0].single_frame_dim(), 54);
+        assert_eq!(m.inputs[0].tail_dim(), 320);
+        assert_eq!(m.inputs[0].total_dim(), 590);
+
+        let mut g = CompiledPolicyGraph::new(m);
+        let mut backend = AnalyticalMockBackend::default();
+        let ctx = PolicyEvalContext {
+            projected_gravity: [0.0, 0.0, -1.0],
+            gyro_gravity: Some([-0.7, 0.1, 0.7]),
+            ..Default::default()
+        };
+        g.step(&ctx, &mut backend).unwrap();
+        let packed = g.packed_input_f64(0);
+        assert_eq!(packed.len(), 590);
+        for k in 0..5 {
+            assert!((packed[k * 3] + 0.7).abs() < 1e-12);
+            assert!((packed[k * 3 + 1] - 0.1).abs() < 1e-12);
+            assert!((packed[k * 3 + 2] - 0.7).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn step_gyro_gravity_tracks_360_flip_under_frozen_imu_and_locks_when_still() {
+        // 1. Quarter-turn exact Rodrigues check
+        let mut hold = 0.0;
+        let q_turn = step_gyro_gravity(
+            [0.0, 0.0, -1.0],
+            [0.0, -10.0, 0.0],
+            [0.0, -10.0, 0.0],
+            [0.0, 0.0, -1.0],
+            std::f64::consts::FRAC_PI_2 / 10.0,
+            &mut hold,
+        );
+        assert!((q_turn[0] + 1.0).abs() < 1e-12, "q_turn={q_turn:?}");
+        assert!(q_turn[1].abs() < 1e-12);
+        assert!(q_turn[2].abs() < 1e-12);
+
+        // 2. Full 360-deg backflip at 200Hz with frozen imu_pg
+        let w = [0.0, -10.0, 0.0];
+        let total_s = 2.0 * std::f64::consts::PI / 10.0;
+        let n_steps = 1000usize;
+        let dt_s = total_s / (n_steps as f64);
+        let mut g = [0.0, 0.0, -1.0];
+        let mut hold = 0.25;
+        let frozen_imu = [0.0, 0.0, -1.0];
+        for i in 0..n_steps {
+            g = step_gyro_gravity(g, w, w, frozen_imu, dt_s, &mut hold);
+            if i + 1 == n_steps / 4 {
+                assert!((g[0] + 1.0).abs() < 1e-6, "quarter={g:?}");
+                assert!(hold == 0.0);
+            }
+        }
+        assert!(
+            g[0].abs() < 1e-6 && g[1].abs() < 1e-6 && (g[2] + 1.0).abs() < 1e-6,
+            "end={g:?}"
+        );
+
+        // 3. Low-rate drift lock: dormant before 0.25s, pulls toward imu_pg afterward
+        let tilted_imu = [0.1, 0.0, -(1.0_f64 - 0.01_f64).sqrt()];
+        let mut g_still = [0.0, 0.0, -1.0];
+        let mut hold_still = 0.0;
+        for _ in 0..49 {
+            // 0.245s < 0.25s -> no complementary pull yet
+            g_still = step_gyro_gravity(
+                g_still,
+                [0.0; 3],
+                [0.0; 3],
+                tilted_imu,
+                0.005,
+                &mut hold_still,
+            );
+        }
+        assert!(g_still[0].abs() < 1e-12, "locked too early: {g_still:?}");
+        for _ in 0..120 {
+            // 0.6s more -> smoothly tracks toward tilted_imu
+            g_still = step_gyro_gravity(
+                g_still,
+                [0.0; 3],
+                [0.0; 3],
+                tilted_imu,
+                0.005,
+                &mut hold_still,
+            );
+        }
+        assert!(
+            g_still[0] > 0.075,
+            "drift lock did not converge: {g_still:?}"
+        );
     }
 }

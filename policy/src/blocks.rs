@@ -374,6 +374,9 @@ pub enum ObsTerm {
     ProjectedGravity {
         pre_clip: Option<[f64; 2]>,
     },
+    GyroGravity {
+        pre_clip: Option<[f64; 2]>,
+    },
     QuatWxyz {
         pre_clip: Option<[f64; 2]>,
     },
@@ -451,6 +454,10 @@ enum MapObsTerm {
         pre_clip: Option<[f64; 2]>,
     },
     ProjectedGravity {
+        #[serde(default)]
+        pre_clip: Option<[f64; 2]>,
+    },
+    GyroGravity {
         #[serde(default)]
         pre_clip: Option<[f64; 2]>,
     },
@@ -538,6 +545,7 @@ impl From<MapObsTerm> for ObsTerm {
             MapObsTerm::GyroRadS { scale, pre_clip } => Self::GyroRadS { scale, pre_clip },
             MapObsTerm::AccelMS2 { scale, pre_clip } => Self::AccelMS2 { scale, pre_clip },
             MapObsTerm::ProjectedGravity { pre_clip } => Self::ProjectedGravity { pre_clip },
+            MapObsTerm::GyroGravity { pre_clip } => Self::GyroGravity { pre_clip },
             MapObsTerm::QuatWxyz { pre_clip } => Self::QuatWxyz { pre_clip },
             MapObsTerm::RpyRad { scale, pre_clip } => Self::RpyRad { scale, pre_clip },
             MapObsTerm::VelocityCmd {
@@ -645,6 +653,7 @@ impl ObsTerm {
                 pre_clip: None,
             }),
             "gravity" => Ok(Self::ProjectedGravity { pre_clip: None }),
+            "gyro_gravity" => Ok(Self::GyroGravity { pre_clip: None }),
             "quat" => Ok(Self::QuatWxyz { pre_clip: None }),
             "rpy" => Ok(Self::RpyRad {
                 scale: 1.0,
@@ -719,7 +728,7 @@ impl ObsTerm {
                 legs_only: true,
             }),
             other => bail!(
-                "unknown observation block shorthand '{other}' (expected ang_vel, lin_acc, gravity, quat, rpy, cmd_vel, cmd_height, cmd_handstand, motion_goal_window, motion_anchor_ori_b, dof_pos_12/16/16_zero_wheels, dof_pos_abs_12/16, dof_vel_16/12, dof_tau_16/12, last_action/last_action_12, zeros(N), const(V), or phase_clock(P))"
+                "unknown observation block shorthand '{other}' (expected ang_vel, lin_acc, gravity, gyro_gravity, quat, rpy, cmd_vel, cmd_height, cmd_handstand, motion_goal_window, motion_anchor_ori_b, dof_pos_12/16/16_zero_wheels, dof_pos_abs_12/16, dof_vel_16/12, dof_tau_16/12, last_action/last_action_12, zeros(N), const(V), or phase_clock(P))"
             ),
         }
     }
@@ -729,6 +738,7 @@ impl ObsTerm {
             Self::GyroRadS { .. }
             | Self::AccelMS2 { .. }
             | Self::ProjectedGravity { .. }
+            | Self::GyroGravity { .. }
             | Self::RpyRad { .. }
             | Self::VelocityCmd { .. } => 3,
             Self::QuatWxyz { .. } => 4,
@@ -759,6 +769,7 @@ impl ObsTerm {
             Self::GyroRadS { .. } => "ang_vel".to_string(),
             Self::AccelMS2 { .. } => "lin_acc".to_string(),
             Self::ProjectedGravity { .. } => "gravity".to_string(),
+            Self::GyroGravity { .. } => "gyro_gravity".to_string(),
             Self::QuatWxyz { .. } => "quat".to_string(),
             Self::RpyRad { .. } => "rpy".to_string(),
             Self::VelocityCmd { .. } => "cmd_vel".to_string(),
@@ -1195,6 +1206,15 @@ pub struct HandstandSpec {
     pub max_gravity_z: f64,
     #[serde(default = "default_f64_one")]
     pub right_stick_yaw_gain: f64,
+    /// Optional explicit Pose D' (`handstand=1`) yaw speed ceiling in rad/s.
+    /// When omitted on v3.0+ policies (`yaw_max >= 9.0`, `1.0 < right_stick_yaw_gain <= 1.5`),
+    /// BrainStem derives `(yaw_max * right_stick_yaw_gain).min(12.0)` (e.g. `9.5 * 1.25 = 11.875 rad/s`).
+    #[serde(default)]
+    pub handstand_yaw_max: Option<f64>,
+    /// Smooth `wz` ramp duration (seconds to sweep `0 -> yaw_max`) that shaves hard-step T2
+    /// and landing-to-spin power peaks (`1.5–1.95 kW`). Set `0.0` to disable ramping.
+    #[serde(default = "default_hs_yaw_ramp_s")]
+    pub yaw_ramp_s: f64,
 }
 
 fn default_hs_max_abs_gy() -> f64 {
@@ -1206,6 +1226,9 @@ fn default_hs_min_gx() -> f64 {
 fn default_hs_max_gz() -> f64 {
     0.45
 }
+fn default_hs_yaw_ramp_s() -> f64 {
+    0.35
+}
 
 impl Default for HandstandSpec {
     fn default() -> Self {
@@ -1214,6 +1237,8 @@ impl Default for HandstandSpec {
             min_gravity_x: default_hs_min_gx(),
             max_gravity_z: default_hs_max_gz(),
             right_stick_yaw_gain: 1.0,
+            handstand_yaw_max: None,
+            yaw_ramp_s: default_hs_yaw_ramp_s(),
         }
     }
 }
@@ -1539,6 +1564,11 @@ impl PolicyManifest {
                 || !(-0.5..=1.0).contains(&hs.max_gravity_z)
                 || !hs.right_stick_yaw_gain.is_finite()
                 || !(0.1..=4.0).contains(&hs.right_stick_yaw_gain)
+                || !hs.yaw_ramp_s.is_finite()
+                || !(0.0..=2.0).contains(&hs.yaw_ramp_s)
+                || hs
+                    .handstand_yaw_max
+                    .is_some_and(|v| !v.is_finite() || !(0.5..=12.5).contains(&v))
             {
                 bail!("invalid capabilities.handstand bounds");
             }
@@ -1646,6 +1676,8 @@ pub struct GoldenCase {
     pub quat_wxyz: [f64; 4],
     #[serde(default = "default_projected_gravity")]
     pub projected_gravity: [f64; 3],
+    #[serde(default)]
+    pub gyro_gravity: Option<[f64; 3]>,
     #[serde(default)]
     pub velocity_cmd: [f64; 3],
     #[serde(default)]
