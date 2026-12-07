@@ -1136,7 +1136,8 @@ fn limits_for_can_id(can_id: u8) -> Result<MotorProtocolLimits> {
         .ok_or_else(|| anyhow::anyhow!("Invalid Thunder CAN ID {can_id}; expected 1..=4"))
 }
 
-/// Decodes the 6-bit compressed fault field (`bit16..21` of Type-2 / Type-24 `data2`) into human-readable names.
+/// Decodes the 6-bit compressed fault field (`bit16..21` of Type-2 / Type-24 `data2`)
+/// plus synthetic Type-21 extension bits (`0x40` = overVoltage, `0x80` = otherFault).
 pub fn decode_compressed_error_names(error_bits: u8) -> Vec<&'static str> {
     let mut out = Vec::new();
     if (error_bits & (1 << 0)) != 0 {
@@ -1156,6 +1157,12 @@ pub fn decode_compressed_error_names(error_bits: u8) -> Vec<&'static str> {
     }
     if (error_bits & (1 << 5)) != 0 {
         out.push("uncalibrated");
+    }
+    if (error_bits & (1 << 6)) != 0 {
+        out.push("overVoltage");
+    }
+    if (error_bits & (1 << 7)) != 0 {
+        out.push("otherFault");
     }
     out
 }
@@ -1193,21 +1200,43 @@ pub fn decode_warning_bits_32_names(warning_bits: u32) -> Vec<&'static str> {
     out
 }
 
-/// Folds a 32-bit RobStride Type-21 (`0x15` / `0x3022`) fault word into a non-zero `u8`
-/// fault summary while preserving 8-bit fault codes verbatim and never truncating upper-byte
-/// faults (such as `stallOverload` bit 14 or `phaseAOverCurrent` bit 16) to zero.
+/// Maps a 32-bit RobStride Type-21 (`0x15` / `0x3022`) fault word into the compressed `u8`
+/// fault summary without colliding across fault namespaces:
+/// - bit 2 (`underVoltage`) -> `0x01`
+/// - bits 1, 4, 5, 16 (`driverFault`, `phaseA/B/C overCurrent`) -> `0x02`
+/// - bit 0 (`overTemperature`) -> `0x04`
+/// - bit 14 (`stallOverload`) -> `0x10`
+/// - bit 7 (`uncalibrated`) -> `0x20`
+/// - bit 3 (`overVoltage`) -> `0x40` (avoids colliding with `magneticEncoderFault = 0x08`)
+/// - any other Type-21 bit (e.g. `hardwareIdFault`, `posInitFault`) -> `0x80`
 #[inline]
 pub const fn fault_bits_to_error_u8(fault_bits: u32) -> u8 {
     if fault_bits == 0 {
         return 0;
     }
-    let folded = (fault_bits as u8)
-        | ((fault_bits >> 8) as u8)
-        | ((fault_bits >> 16) as u8)
-        | ((fault_bits >> 24) as u8);
-    if folded != 0 {
-        folded
-    } else {
-        0x80
+    const CURRENT_MASK: u32 = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 16);
+    const MAPPED_MASK: u32 = (1 << 0) | CURRENT_MASK | (1 << 2) | (1 << 3) | (1 << 7) | (1 << 14);
+    let mut out = 0u8;
+    if (fault_bits & (1 << 2)) != 0 {
+        out |= 1 << 0;
     }
+    if (fault_bits & CURRENT_MASK) != 0 {
+        out |= 1 << 1;
+    }
+    if (fault_bits & (1 << 0)) != 0 {
+        out |= 1 << 2;
+    }
+    if (fault_bits & (1 << 14)) != 0 {
+        out |= 1 << 4;
+    }
+    if (fault_bits & (1 << 7)) != 0 {
+        out |= 1 << 5;
+    }
+    if (fault_bits & (1 << 3)) != 0 {
+        out |= 1 << 6;
+    }
+    if (fault_bits & !MAPPED_MASK) != 0 || out == 0 {
+        out |= 1 << 7;
+    }
+    out
 }

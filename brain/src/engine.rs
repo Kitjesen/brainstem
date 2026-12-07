@@ -37,6 +37,11 @@ const STAND_UP_SETTLE_GYRO_MAX_RAD_S: f64 = 0.15;
 const STAND_UP_SETTLE_REQUIRED_TICKS: usize = 15; // 300ms @ 50Hz
 const STAND_UP_SETTLE_TIMEOUT_TICKS: usize = 100; // 2.0s @ 50Hz
 
+/// Grace window after final `MotionJump` step when landed mildly tilted (`[0.35, landing_min_upright_cos)`),
+/// holding the landing frame up to 300ms instead of cutting stiffness on the exact final step.
+const MOTION_JUMP_LANDING_GRACE_TICKS: usize = 15;
+const MOTION_JUMP_SEVERE_FALL_COS: f64 = 0.35;
+
 /// Two-tier 14S battery alert thresholds:
 /// - Tier 1 (`44.5V` default, hysteresis release `45.2V`): early low-battery alert for audio/HUD.
 /// - Tier 2 (`43.0V` default, 3.0s debounce, step-down release `44.2V`): critical low-battery telemetry alert (never interrupts control).
@@ -365,6 +370,7 @@ enum TransitionTask {
         wheel_virtual_kp: f64,
         wheel_kd: [f64; 4],
         landing_min_upright_cos: f64,
+        landing_grace_ticks: usize,
         last_tick_us: u64,
         gyro_gravity: [f64; 3],
         prev_gyro_rad_s: [f64; 3],
@@ -605,174 +611,146 @@ impl BrainEngine {
                 Ok(active)
             }
             FsmState::Standing => {
-                if self.policies.active_name() == resolved {
-                    return Ok(resolved);
-                }
-                let target_has_height = self
-                    .policies
-                    .get(&resolved)
-                    .and_then(|p| p.graph.manifest().capabilities.body_height.as_ref())
-                    .is_some();
                 let (stand_kp, stand_kd) = self.active_stand_gains();
-                let entry_pose = self.last_commanded_pose.discard_wheels();
-                let entry_kp = if self.last_commanded_kp.0[0] > 0.0 {
-                    self.last_commanded_kp
-                } else {
-                    stand_kp
-                };
-                let entry_kd = if self.last_commanded_kd.0[0] > 0.0 {
-                    self.last_commanded_kd
-                } else {
-                    stand_kd
-                };
-                let target_stand_pose = self
-                    .policies
-                    .get(&resolved)
-                    .map(|p| {
-                        JointVec16(p.graph.manifest().kinematics.standing_pose).discard_wheels()
-                    })
-                    .unwrap_or(entry_pose);
-                let current_pose = if self.has_proprio {
-                    self.latest_proprio.positions().discard_wheels()
-                } else {
-                    entry_pose
-                };
-                let need_stance_flip =
-                    crosses_rear_knee_branch(&current_pose.0, &target_stand_pose.0);
-
-                // Fast path: non-height Standing (same rear-knee branch) -> body-height policy (0.8s bumpless handover in Standing).
-                if !self.height.supported && target_has_height && !need_stance_flip {
-                    let active = self.policies.switch_active(&resolved)?;
-                    self.sync_height_spec();
-                    self.height.anchor_height(self.height.max_m);
-                    self.height.start_handover(entry_pose, entry_kp, entry_kd);
-                    if let Some(pkg) = self.policies.active() {
-                        self.gestures
-                            .reanchor_builtins(&pkg.graph.manifest().kinematics.standing_pose);
-                    }
-                    tracing::info!(
-                        target = %active,
-                        handover_frames = self.height.supported,
-                        "Online profile switch in Standing -> body-height bumpless handover"
-                    );
-                    return Ok(active);
-                }
-
-                // Height -> non-height (or non-height -> non-height): smoothly rise to dock height if low, then either 4W StanceFlip or 0.8s blend.
-                let need_rise = self.height.supported
-                    && self.height.current_m < self.height.max_m - HEIGHT_DOCK_TOL_M;
-                let dock_height_m = self.height.max_m;
-                self.walk_cmd = WalkCommand::default();
-                self.fsm = FsmState::Transitioning;
-                if need_rise {
-                    self.height.target_m = dock_height_m;
-                    tracing::info!(
-                        target = %resolved,
-                        from_h = format_args!("{:.3}", self.height.current_m),
-                        dock_h = format_args!("{:.3}", dock_height_m),
-                        need_stance_flip,
-                        "Online profile switch: rising smoothly to standard standing height first"
-                    );
-                    self.transition_task = Some(TransitionTask::ProfileSwitch {
-                        target_profile: resolved.clone(),
-                        settling_walk: false,
-                        settle_ticks: 0,
-                        waited_settle_ticks: 0,
-                        rising_to_dock: true,
-                        dock_height_m,
-                        rise_ticks: 0,
-                        dock_settled_ticks: 0,
-                        entry_pose,
-                        entry_kp,
-                        entry_kd,
-                        step: 0,
-                        total: PROFILE_SWITCH_BLEND_FRAMES,
-                    });
-                } else {
-                    self.policies.switch_active(&resolved)?;
-                    self.sync_height_spec();
-                    self.height.clear_handover();
-                    if let Some(pkg) = self.policies.active() {
-                        self.gestures
-                            .reanchor_builtins(&pkg.graph.manifest().kinematics.standing_pose);
-                    }
-                    if need_stance_flip {
-                        let direction = if is_all_elbow_pose(&target_stand_pose.0) {
-                            StanceDirection::XToElbow
-                        } else {
-                            StanceDirection::ElbowToX
-                        };
-                        self.begin_stance_flip(
-                            resolved.clone(),
-                            direction,
-                            entry_pose,
-                            entry_kp,
-                            entry_kd,
-                            false,
-                        );
-                    } else {
-                        tracing::info!(
-                            target = %resolved,
-                            frames = PROFILE_SWITCH_BLEND_FRAMES,
-                            "Online profile switch in Standing -> 0.8s bumpless gain/pose blend"
-                        );
-                        self.transition_task = Some(TransitionTask::ProfileSwitch {
-                            target_profile: resolved.clone(),
-                            settling_walk: false,
-                            settle_ticks: 0,
-                            waited_settle_ticks: 0,
-                            rising_to_dock: false,
-                            dock_height_m,
-                            rise_ticks: 0,
-                            dock_settled_ticks: 0,
-                            entry_pose,
-                            entry_kp,
-                            entry_kd,
-                            step: 0,
-                            total: PROFILE_SWITCH_BLEND_FRAMES,
-                        });
-                    }
-                }
-                Ok(resolved)
+                self.execute_online_profile_switch(resolved, stand_kp, stand_kd)
             }
             FsmState::Walking => {
                 if !self.walk_cmd.is_zero() {
                     bail!("Profile switch refused while moving: stop walking first");
                 }
-                if self.policies.active_name() == resolved {
-                    return Ok(resolved);
-                }
-                let need_rise = self.height.supported
-                    && self.height.current_m < self.height.max_m - HEIGHT_DOCK_TOL_M;
-                let dock_height_m = self.height.max_m;
-                if need_rise {
-                    self.height.target_m = dock_height_m;
-                }
                 self.ramped_walk_cmd = WalkCommand::default();
-                self.fsm = FsmState::Transitioning;
                 let (infer_kp, infer_kd) = self.active_infer_gains();
-                let entry_pose = self.last_commanded_pose.discard_wheels();
-                let entry_kp = if self.last_commanded_kp.0[0] > 0.0 {
-                    self.last_commanded_kp
+                self.execute_online_profile_switch(resolved, infer_kp, infer_kd)
+            }
+            other => {
+                bail!(
+                    "Profile switch requires Grounded, Standing, or stationary Walking state (current={other:?})"
+                );
+            }
+        }
+    }
+
+    fn execute_online_profile_switch(
+        &mut self,
+        resolved: String,
+        fallback_kp: JointVec16,
+        fallback_kd: JointVec16,
+    ) -> Result<String> {
+        if self.policies.active_name() == resolved {
+            return Ok(resolved);
+        }
+        let target_has_height = self
+            .policies
+            .get(&resolved)
+            .and_then(|p| p.graph.manifest().capabilities.body_height.as_ref())
+            .is_some();
+        let entry_pose = self.last_commanded_pose.discard_wheels();
+        let entry_kp = if self.last_commanded_kp.0[0] > 0.0 {
+            self.last_commanded_kp
+        } else {
+            fallback_kp
+        };
+        let entry_kd = if self.last_commanded_kd.0[0] > 0.0 {
+            self.last_commanded_kd
+        } else {
+            fallback_kd
+        };
+        let target_stand_pose = self
+            .policies
+            .get(&resolved)
+            .map(|p| JointVec16(p.graph.manifest().kinematics.standing_pose).discard_wheels())
+            .unwrap_or(entry_pose);
+        let current_pose = if self.has_proprio {
+            self.latest_proprio.positions().discard_wheels()
+        } else {
+            entry_pose
+        };
+        let need_stance_flip = crosses_rear_knee_branch(&current_pose.0, &target_stand_pose.0);
+
+        // Fast path: non-height (same rear-knee branch) -> body-height policy (0.8s bumpless handover in Standing).
+        if !self.height.supported && target_has_height && !need_stance_flip {
+            let active = self.policies.switch_active(&resolved)?;
+            self.sync_height_spec();
+            self.height.anchor_height(self.height.max_m);
+            self.height.start_handover(entry_pose, entry_kp, entry_kd);
+            if let Some(pkg) = self.policies.active() {
+                self.gestures
+                    .reanchor_builtins(&pkg.graph.manifest().kinematics.standing_pose);
+            }
+            self.walk_cmd = WalkCommand::default();
+            self.fsm = FsmState::Standing;
+            tracing::info!(
+                target = %active,
+                handover_frames = self.height.supported,
+                "Online profile switch -> body-height bumpless handover"
+            );
+            return Ok(active);
+        }
+
+        // Height -> non-height (or non-height -> non-height): rise to dock height if low, then either 4W StanceFlip or 0.8s blend.
+        let need_rise =
+            self.height.supported && self.height.current_m < self.height.max_m - HEIGHT_DOCK_TOL_M;
+        let dock_height_m = self.height.max_m;
+        self.walk_cmd = WalkCommand::default();
+        self.fsm = FsmState::Transitioning;
+        if need_rise {
+            self.height.target_m = dock_height_m;
+            tracing::info!(
+                target = %resolved,
+                from_h = format_args!("{:.3}", self.height.current_m),
+                dock_h = format_args!("{:.3}", dock_height_m),
+                need_stance_flip,
+                "Online profile switch: rising smoothly to standard standing height first"
+            );
+            self.transition_task = Some(TransitionTask::ProfileSwitch {
+                target_profile: resolved.clone(),
+                settling_walk: false,
+                settle_ticks: 0,
+                waited_settle_ticks: 0,
+                rising_to_dock: true,
+                dock_height_m,
+                rise_ticks: 0,
+                dock_settled_ticks: 0,
+                entry_pose,
+                entry_kp,
+                entry_kd,
+                step: 0,
+                total: PROFILE_SWITCH_BLEND_FRAMES,
+            });
+        } else {
+            self.policies.switch_active(&resolved)?;
+            self.sync_height_spec();
+            self.height.clear_handover();
+            if let Some(pkg) = self.policies.active() {
+                self.gestures
+                    .reanchor_builtins(&pkg.graph.manifest().kinematics.standing_pose);
+            }
+            if need_stance_flip {
+                let direction = if is_all_elbow_pose(&target_stand_pose.0) {
+                    StanceDirection::XToElbow
                 } else {
-                    infer_kp
+                    StanceDirection::ElbowToX
                 };
-                let entry_kd = if self.last_commanded_kd.0[0] > 0.0 {
-                    self.last_commanded_kd
-                } else {
-                    infer_kd
-                };
+                self.begin_stance_flip(
+                    resolved.clone(),
+                    direction,
+                    entry_pose,
+                    entry_kp,
+                    entry_kd,
+                    false,
+                );
+            } else {
                 tracing::info!(
                     target = %resolved,
-                    need_rise,
-                    "Online profile switch from zero-command Walking: settling before handover"
+                    frames = PROFILE_SWITCH_BLEND_FRAMES,
+                    "Online profile switch -> 0.8s bumpless gain/pose blend"
                 );
                 self.transition_task = Some(TransitionTask::ProfileSwitch {
                     target_profile: resolved.clone(),
-                    settling_walk: true,
+                    settling_walk: false,
                     settle_ticks: 0,
                     waited_settle_ticks: 0,
-                    rising_to_dock: need_rise,
+                    rising_to_dock: false,
                     dock_height_m,
                     rise_ticks: 0,
                     dock_settled_ticks: 0,
@@ -782,14 +760,9 @@ impl BrainEngine {
                     step: 0,
                     total: PROFILE_SWITCH_BLEND_FRAMES,
                 });
-                Ok(resolved)
-            }
-            other => {
-                bail!(
-                    "Profile switch requires Grounded, Standing, or stationary Walking state (current={other:?})"
-                );
             }
         }
+        Ok(resolved)
     }
 
     pub fn rollback_slot(&mut self, slot: &str) -> Result<String> {
@@ -976,7 +949,9 @@ impl BrainEngine {
                     j.status_code
                 );
             }
-            if j.error_bits != 0 || j.fault_bits != 0 {
+            if (j.error_bits != 0 || j.fault_bits != 0)
+                && !SafetyGate::is_bus_voltage_only_fault(j, self.safety.config().max_temp_c)
+            {
                 bail!(
                     "EnableMotors refused: joint {i} active error_bits=0x{:02x} fault_bits=0x{:08x}",
                     j.error_bits,
@@ -1007,6 +982,37 @@ impl BrainEngine {
         Ok(())
     }
 
+    pub fn recovery_enable_motors(&mut self, token: &str, now_us: u64) -> Result<()> {
+        if !self.recovery.selected() {
+            bail!("Recovery.Enable requires active Recovery session");
+        }
+        self.recovery.authorize_for_enable(token, now_us)?;
+        self.validate_enable_proprio()?;
+        let pos = self.latest_proprio.positions();
+        self.safety.enable_motors(self.hal.as_mut())?;
+        if let Err(err) = self.recovery.enable(token, pos, now_us) {
+            let _ = self.safety.disable_motors(self.hal.as_mut(), false);
+            return Err(err);
+        }
+        self.grounded_hold_pose = None;
+        self.fsm = FsmState::Recovery;
+        tracing::info!(
+            online_mask = format_args!("0x{:04x}", self.latest_proprio.online_mask()),
+            "Motors enabled for RobotRecovery"
+        );
+        Ok(())
+    }
+
+    pub fn verify_external_token(&self, token: &str) -> Result<()> {
+        if !self.external.active || self.fsm != FsmState::External {
+            bail!("No active ExternalControl session (current={:?})", self.fsm);
+        }
+        if token.is_empty() || token != self.external.session_id {
+            bail!("ExternalControl session_token mismatch");
+        }
+        Ok(())
+    }
+
     pub fn external_enable_motors(&mut self) -> Result<()> {
         if self.fsm != FsmState::External || !self.external.active {
             bail!(
@@ -1014,6 +1020,7 @@ impl BrainEngine {
                 self.fsm
             );
         }
+        self.validate_enable_proprio()?;
         self.safety.enable_motors(self.hal.as_mut())
     }
 
@@ -1406,7 +1413,12 @@ impl BrainEngine {
             } else {
                 JointVec16(kinematics.standing_pose).discard_wheels()
             };
-            self.begin_stand_up_from(start, standing_target, kinematics.stand_up_counts, true);
+            self.begin_stand_up_from(
+                start,
+                standing_target,
+                kinematics.stand_up_counts.min(50),
+                true,
+            );
         } else if is_all_elbow_pose(&start.0) {
             // Safe All-Elbow SitDown: ALWAYS flip back to X (><) on all 4 wheels first,
             // then fold cleanly into canonical X-zero [0;12] (never folds to -6.18!).
@@ -1472,6 +1484,23 @@ impl BrainEngine {
             self.enter_damp();
         }
         true
+    }
+
+    /// Polled during shutdown to retry `sit_down()` once a deferred handstand/broadjump
+    /// settles back onto 4 wheels. Returns `true` when already `Grounded` or disabled.
+    pub fn poll_graceful_shutdown_sit_down(&mut self) -> bool {
+        if self.fsm == FsmState::Grounded || !self.safety.motor_output_enabled() {
+            return true;
+        }
+        if self.fsm == FsmState::Damping {
+            return false;
+        }
+        if (self.fsm == FsmState::Walking || self.fsm == FsmState::Standing)
+            && self.transition_task.is_none()
+        {
+            let _ = self.sit_down();
+        }
+        false
     }
 
     fn enter_damp(&mut self) {
@@ -1570,7 +1599,9 @@ impl BrainEngine {
         self.low_voltage_cfg = cfg;
     }
 
-    fn tick_low_voltage_protection(&mut self, proprio: &ProprioFrame) {
+    /// Computes pack bus voltage using the median of online joint samples (>= 4 samples)
+    /// so a single stale/sagging motor reading never misreports whole-pack voltage.
+    pub fn pack_vbus_v(proprio: &ProprioFrame) -> Option<f32> {
         let mut vbus_samples = [0.0_f32; NUM_JOINTS];
         let mut n = 0usize;
         for j in &proprio.joints {
@@ -1580,15 +1611,17 @@ impl BrainEngine {
             }
         }
         vbus_samples[..n].sort_by(f32::total_cmp);
-        let pack_vbus = if n == 0 {
+        if n == 0 {
             None
         } else if n >= 4 {
             Some(vbus_samples[n / 2])
         } else {
             Some(vbus_samples[0])
-        };
+        }
+    }
 
-        let Some(v) = pack_vbus else {
+    fn tick_low_voltage_protection(&mut self, proprio: &ProprioFrame) {
+        let Some(v) = Self::pack_vbus_v(proprio) else {
             self.low_voltage_ticks = 0;
             self.low_voltage_warn_ticks = 0;
             self.low_voltage_clear_ticks = 0;
@@ -3370,6 +3403,7 @@ impl BrainEngine {
                             wheel_virtual_kp,
                             wheel_kd,
                             landing_min_upright_cos,
+                            landing_grace_ticks,
                             gyro_gravity,
                             peak_leg_tau_nm,
                             peak_wheel_tau_nm,
@@ -3397,7 +3431,9 @@ impl BrainEngine {
                                     false,
                                 )
                                 .with_gyro_gravity(*gyro_gravity)
-                                .with_motion_frame(*step as u64);
+                                .with_motion_frame(
+                                    (*step).min(total_policy_steps.saturating_sub(1)) as u64,
+                                );
                                 if let Some(pkg) = self.policies.get_mut(policy_name.as_str()) {
                                     let manifest = pkg.graph.manifest();
                                     let jump_kp = JointVec16(manifest.gains.infer_kp);
@@ -3476,6 +3512,21 @@ impl BrainEngine {
                                                             upright_cos = format_args!("{upright_cos:.3}"),
                                                             blend_steps = *blend_total,
                                                             "MotionJump finished upright; blending to Standing"
+                                                        );
+                                                        self.transition_task = Some(task);
+                                                    } else if upright_cos.is_finite()
+                                                        && upright_cos
+                                                            >= MOTION_JUMP_SEVERE_FALL_COS
+                                                        && *landing_grace_ticks
+                                                            < MOTION_JUMP_LANDING_GRACE_TICKS
+                                                    {
+                                                        *landing_grace_ticks += 1;
+                                                        tracing::info!(
+                                                            policy = %policy_name,
+                                                            upright_cos = format_args!("{upright_cos:.3}"),
+                                                            grace_tick = *landing_grace_ticks,
+                                                            max_grace = MOTION_JUMP_LANDING_GRACE_TICKS,
+                                                            "MotionJump landing tilted; holding final landing frame during recovery grace window"
                                                         );
                                                         self.transition_task = Some(task);
                                                     } else {
@@ -4581,12 +4632,7 @@ impl BrainEngine {
                 f64::INFINITY
             }
         });
-        let min_vbus = proprio
-            .joints
-            .iter()
-            .filter(|j| j.online && j.vbus_v.is_finite() && j.vbus_v > 1.0)
-            .map(|j| j.vbus_v)
-            .fold(None::<f32>, |acc, v| Some(acc.map_or(v, |c| c.min(v))));
+        let min_vbus = Self::pack_vbus_v(proprio);
         let max_temp = proprio.joints.iter().fold(0.0_f32, |acc, j| {
             if j.temp_c.is_finite() {
                 acc.max(j.temp_c)
@@ -4820,6 +4866,7 @@ impl BrainEngine {
             wheel_virtual_kp: mj.wheel_virtual_kp,
             wheel_kd,
             landing_min_upright_cos: mj.landing_min_upright_cos,
+            landing_grace_ticks: 0,
             last_tick_us: now_us,
             gyro_gravity: init_gyro_gravity,
             prev_gyro_rad_s: init_gyro_rad_s,
@@ -6256,7 +6303,7 @@ capabilities:
         assert_eq!(engine.fsm, FsmState::Transitioning);
         assert!(engine.safety.latched_fault().is_none());
 
-        // 2. Finishing all policy steps non-upright enters Damping instead of snapping to Standing
+        // 2. Mildly tilted landing (cos=0.52 >= 0.35) gets a 300ms grace window to recover into Standing blend.
         let mut engine2 = standing_engine("thunder_flat_v1_0_0");
         register_mock_jump(&mut engine2);
         let mut t2 = settle_standing_with_jump(&mut engine2, 100_000);
@@ -6266,13 +6313,41 @@ capabilities:
             t2 += 20_000;
             let mut p = standing_proprio(t2, 50.4, 30.0);
             if step == 3 {
-                p.imu.projected_gravity = [0.85, 0.0, -0.52]; // upright cos 0.52 < 0.70
+                p.imu.projected_gravity = [0.85, 0.0, -0.52]; // upright cos 0.52 in [0.35, 0.70)
             }
             engine2.step_with_inputs(p, doso_core::RemotePadState::default(), t2, true);
         }
-        assert_eq!(engine2.fsm, FsmState::Damping);
-        assert!(engine2
-            .jump_status(t2)
+        assert_eq!(engine2.fsm, FsmState::Transitioning);
+        assert!(engine2.jump_status(t2).active);
+        assert!(!engine2.jump_status(t2).in_blend);
+        // Recovers upright on next tick during grace window -> enters Standing blend
+        t2 += 20_000;
+        engine2.step_with_inputs(
+            standing_proprio(t2, 50.4, 30.0),
+            doso_core::RemotePadState::default(),
+            t2,
+            true,
+        );
+        assert_eq!(engine2.fsm, FsmState::Transitioning);
+        assert!(engine2.jump_status(t2).in_blend);
+
+        // 3. Sustained tilt past 15 grace ticks OR severe fall (cos < 0.35) enters Damping.
+        let mut engine3 = standing_engine("thunder_flat_v1_0_0");
+        register_mock_jump(&mut engine3);
+        let mut t3 = settle_standing_with_jump(&mut engine3, 100_000);
+        engine3.set_jump_armed(true, t3).unwrap();
+        engine3.trigger_jump(t3, true).unwrap();
+        for step in 0..(4 + super::MOTION_JUMP_LANDING_GRACE_TICKS) {
+            t3 += 20_000;
+            let mut p = standing_proprio(t3, 50.4, 30.0);
+            if step >= 3 {
+                p.imu.projected_gravity = [0.85, 0.0, -0.52];
+            }
+            engine3.step_with_inputs(p, doso_core::RemotePadState::default(), t3, true);
+        }
+        assert_eq!(engine3.fsm, FsmState::Damping);
+        assert!(engine3
+            .jump_status(t3)
             .last_outcome
             .starts_with("landed_not_upright"));
     }
@@ -8558,5 +8633,136 @@ capabilities:
             assert!(!engine.handstand_enabled());
             assert_eq!(engine.walk_command(), doso_core::WalkCommand::default());
         }
+    }
+
+    #[test]
+    fn recovery_enable_motors_energizes_hardware_and_rejects_bad_token() {
+        let yaml = r#"
+schema_version: 2
+name: recovery_mock
+kind: recovery
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: "mock.onnx"
+inputs:
+  - tensor: obs
+    obs:
+      - gravity
+      - { source: gyro_rad_s, scale: 1.0 }
+      - { source: joint_pos_rel, subset: legs12, scale: 1.0 }
+      - { source: joint_vel, scale_per_group: [1.0, 1.0, 1.0, 1.0] }
+      - last_action
+action_decode:
+  scale_per_group: [0.25, 0.5, 0.5, 1.0]
+gains:
+  kp: { hip: 65.0, thigh: 65.0, calf: 65.0 }
+  kd: { hip: 5.5, thigh: 5.5, calf: 5.5, wheel: 1.2 }
+"#;
+        let mut engine = BrainEngine::new(
+            Box::new(doso_hal::BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let pkg = LoadedPolicyPackage::load_and_verify(
+            yaml,
+            b"mock-rec",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+        engine.register_policy(pkg, Some("recovery")).unwrap();
+        engine
+            .recovery
+            .set_policy("recovery_mock".to_string(), true);
+
+        let now_us = 10_000u64;
+        let p = standing_proprio(now_us, 51.0, 30.0);
+        engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, true);
+        let tok = engine.recovery.enter("op-rec-01", true, now_us).unwrap();
+
+        assert!(engine.recovery_enable_motors("wrong-tok", now_us).is_err());
+        assert!(!engine.safety.motor_output_enabled());
+
+        engine.recovery_enable_motors(&tok, now_us).unwrap();
+        assert!(engine.safety.motor_output_enabled());
+        assert_eq!(engine.fsm, FsmState::Recovery);
+        assert_eq!(
+            engine.recovery.phase(),
+            crate::recovery::RecoveryPhase::Waiting
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_retries_sit_down_after_handstand_settles() {
+        let mut engine = standing_engine("thunder_handstand_v3_0_0");
+        let mut now_us = 200_000u64;
+        let p0 = standing_proprio(now_us, 52.0, 30.0);
+        engine.step_with_inputs(p0, doso_core::RemotePadState::default(), now_us, true);
+        engine.set_handstand_cmd(true).unwrap();
+        assert_eq!(engine.fsm, FsmState::Walking);
+
+        assert!(engine.begin_graceful_shutdown());
+        // Inverted on first sit_down -> deferred, stays Walking without dropping power.
+        let mut inverted = standing_proprio(now_us + 20_000, 52.0, 30.0);
+        inverted.imu.projected_gravity = [0.99, 0.0, -0.05];
+        engine.step_with_inputs(
+            inverted,
+            doso_core::RemotePadState::default(),
+            now_us + 20_000,
+            true,
+        );
+        assert!(!engine.poll_graceful_shutdown_sit_down());
+        assert_eq!(engine.fsm, FsmState::Walking);
+
+        // Once back upright on 4 wheels, poll_graceful_shutdown_sit_down initiates SitDown transition.
+        now_us += 40_000;
+        let upright = standing_proprio(now_us, 52.0, 30.0);
+        engine.step_with_inputs(upright, doso_core::RemotePadState::default(), now_us, true);
+        assert!(!engine.poll_graceful_shutdown_sit_down());
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+    }
+
+    #[test]
+    fn pack_vbus_v_uses_median_and_enable_allows_transient_bus_voltage() {
+        let mut engine = BrainEngine::new(
+            Box::new(doso_hal::BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let flat_pkg = LoadedPolicyPackage::load_from_dir(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../models/packages/thunder_flat_v1_0_0"),
+        )
+        .unwrap();
+        engine.register_policy(flat_pkg, Some("flat")).unwrap();
+        engine.switch_profile("flat").unwrap();
+
+        let now_us = 10_000u64;
+        let mut p = standing_proprio(now_us, 51.2, 32.0);
+        p.joints[0].vbus_v = 9.5; // Single stale low outlier
+        p.joints[1].fault_bits = doso_core::ROBSTRIDE_FAULT_OVERVOLTAGE;
+        p.joints[1].error_bits = 0x40;
+        assert!((BrainEngine::pack_vbus_v(&p).unwrap() - 51.2).abs() < 1e-4);
+
+        engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, true);
+        engine
+            .enable_motors()
+            .expect("transient bus voltage flag must not block EnableMotors");
+
+        // Real hard fault (e.g., overTemperature 0x04) must still block EnableMotors.
+        engine.disable_motors(false).unwrap();
+        p.joints[1].fault_bits = 0;
+        p.joints[1].error_bits = 0x04;
+        engine.step_with_inputs(
+            p,
+            doso_core::RemotePadState::default(),
+            now_us + 20_000,
+            true,
+        );
+        assert!(engine.enable_motors().is_err());
     }
 }

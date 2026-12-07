@@ -47,24 +47,34 @@ pub fn emergency_disable_motors(shared: &SharedBrain) -> bool {
     ok
 }
 
-/// Installs a global panic hook that chains the previous hook and immediately dispatches
-/// a passive damping frame + `disable_motors(false)` on any panic in any thread (including
-/// post-unwind recovery if the panicking thread itself holds `shared.engine`).
+pub const RT_LOOP_THREAD_NAME: &str = "doso-rt-loop";
+
+/// Installs a global panic hook that chains the previous hook and dispatches a passive
+/// damping frame + `disable_motors(false)` ONLY when the panicking thread is `doso-rt-loop`,
+/// preventing non-RT HTTP/gRPC/Zenoh worker panics from de-energizing motors mid-stride.
 pub fn install_panic_motor_kill_hook(shared: Arc<SharedBrain>) {
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
-        let disabled = emergency_disable_motors_with_attempts(&shared, 40);
-        if !disabled {
-            let deferred = shared.clone();
-            let _ = std::thread::Builder::new()
-                .name("doso-panic-kill".into())
-                .spawn(move || {
-                    let _ = emergency_disable_motors_with_attempts(&deferred, 400);
-                });
+        let current_thread = std::thread::current();
+        let thread_name = current_thread.name().unwrap_or("<unnamed>");
+        if thread_name == RT_LOOP_THREAD_NAME {
+            let disabled = emergency_disable_motors_with_attempts(&shared, 40);
+            if !disabled {
+                let deferred = shared.clone();
+                let _ = std::thread::Builder::new()
+                    .name("doso-panic-kill".into())
+                    .spawn(move || {
+                        let _ = emergency_disable_motors_with_attempts(&deferred, 400);
+                    });
+            }
+            eprintln!(
+                "FATAL PANIC in {thread_name} (immediate_motor_disable={disabled}): {panic_info}"
+            );
+        } else {
+            eprintln!(
+                "NON-RT PANIC in thread '{thread_name}' (keeping motors energized): {panic_info}"
+            );
         }
-        eprintln!(
-            "FATAL PANIC in doso-brainstem (immediate_motor_disable={disabled}): {panic_info}"
-        );
         prev_hook(panic_info);
     }));
 }
@@ -111,7 +121,6 @@ pub async fn wait_for_shutdown_signal() -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::time::Instant;
 
     use anyhow::bail;
     use doso_brain::BrainEngine;
@@ -236,10 +245,7 @@ mod tests {
         assert!(engine.safety.motor_output_enabled());
         events.lock().unwrap().clear();
 
-        let shared = Arc::new(SharedBrain {
-            engine: Mutex::new(engine),
-            boot_instant: Instant::now(),
-        });
+        let shared = Arc::new(SharedBrain::new(engine));
         (shared, events)
     }
 
@@ -309,23 +315,42 @@ mod tests {
     }
 
     #[test]
-    fn panic_hook_de_energizes_motors_on_worker_thread_panic() {
+    fn panic_hook_isolates_non_rt_workers_and_kills_motors_on_rt_loop_panic() {
         let (shared, events) = make_armed_shared_brain();
         install_panic_motor_kill_hook(shared.clone());
 
-        let crash_res = std::thread::spawn(|| {
-            panic!("simulated background worker crash");
-        })
-        .join();
-        assert!(crash_res.is_err());
+        // 1. Non-RT worker panic must NOT de-energize active motors.
+        let worker_crash = std::thread::Builder::new()
+            .name("grpc-worker".into())
+            .spawn(|| {
+                panic!("simulated background worker crash");
+            })
+            .unwrap()
+            .join();
+        assert!(worker_crash.is_err());
+        assert!(shared.lock_engine().safety.motor_output_enabled());
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "non-RT panic must not trigger motor disable"
+        );
 
-        let guard = shared.engine.lock().unwrap();
+        // 2. Real-time loop thread panic MUST immediately damp & disable motors.
+        let rt_crash = std::thread::Builder::new()
+            .name(RT_LOOP_THREAD_NAME.into())
+            .spawn(|| {
+                panic!("simulated RT loop crash");
+            })
+            .unwrap()
+            .join();
+        assert!(rt_crash.is_err());
+
+        let guard = shared.lock_engine();
         assert!(!guard.safety.motor_output_enabled());
 
         let recorded = events.lock().unwrap().clone();
         assert!(
             recorded.len() >= 2,
-            "expected panic hook to dispatch damping + disable, got {recorded:?}"
+            "expected RT panic hook to dispatch damping + disable, got {recorded:?}"
         );
         assert!(matches!(recorded[0], HalEvent::SentMit(_)));
         assert_eq!(

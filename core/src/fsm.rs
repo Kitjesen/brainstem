@@ -147,7 +147,7 @@ impl ControlArbiter {
             self.rejected_count += 1;
             return Err("lease_missing");
         }
-        if seq == 0 || seq != self.last_sequence + 1 {
+        if seq == 0 || seq <= self.last_sequence {
             self.rejected_count += 1;
             return Err("sequence_violation");
         }
@@ -185,5 +185,43 @@ impl ControlArbiter {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renew_grpc_seq_allows_monotonic_packet_drops_and_rejects_replays() {
+        let mut arbiter = ControlArbiter::new(350);
+        arbiter.acquire_grpc("op-wifi", 10_000).unwrap();
+
+        arbiter.renew_grpc_seq("op-wifi", 10, 50_000).unwrap();
+        assert_eq!(arbiter.last_sequence(), 10);
+
+        // Simulated Wi-Fi drop: seq 11 lost, seq 12 arrives and must succeed + renew lease
+        arbiter.renew_grpc_seq("op-wifi", 12, 120_000).unwrap();
+        assert_eq!(arbiter.last_sequence(), 12);
+        assert!(arbiter.grpc_lease_active(400_000));
+
+        // Multi-packet jump must also succeed
+        arbiter.renew_grpc_seq("op-wifi", 15, 200_000).unwrap();
+        assert_eq!(arbiter.last_sequence(), 15);
+
+        // Zero, duplicate, and stale/replayed sequences must still be rejected
+        assert_eq!(
+            arbiter.renew_grpc_seq("op-wifi", 0, 210_000).unwrap_err(),
+            "sequence_violation"
+        );
+        assert_eq!(
+            arbiter.renew_grpc_seq("op-wifi", 15, 220_000).unwrap_err(),
+            "sequence_violation"
+        );
+        assert_eq!(
+            arbiter.renew_grpc_seq("op-wifi", 14, 230_000).unwrap_err(),
+            "sequence_violation"
+        );
+        assert_eq!(arbiter.last_sequence(), 15);
     }
 }

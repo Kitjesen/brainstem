@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -663,10 +663,7 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         args.gesture_catalog.as_deref(),
     );
 
-    let shared = Arc::new(SharedBrain {
-        engine: Mutex::new(engine),
-        boot_instant: Instant::now(),
-    });
+    let shared = Arc::new(SharedBrain::new(engine));
     doso_brainstem::fatal_cleanup::install_panic_motor_kill_hook(shared.clone());
     let (mut proprio_writer, proprio_reader) = proprio_triple_buffer();
 
@@ -880,7 +877,7 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
     let (rt_ready_tx, rt_ready_rx) = tokio::sync::oneshot::channel::<()>();
 
     let rt_handle = std::thread::Builder::new()
-        .name("doso-rt-loop".into())
+        .name(doso_brainstem::fatal_cleanup::RT_LOOP_THREAD_NAME.into())
         .spawn(move || {
             let mut shm_writer = if shm_enabled {
                 match ProprioRingWriter::open(&shm_proprio_name) {
@@ -934,11 +931,9 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
                 guard.tick_200hz(now_us);
 
                 let p = *guard.latest_proprio();
-                proprio_writer.publish(&p);
-
-                if let Some(writer) = &mut shm_writer {
+                let shm_payload = shm_writer.as_ref().map(|_| {
                     let st = guard.status_snapshot(now_us);
-                    let payload = DosoProprioPayload {
+                    DosoProprioPayload {
                         sequence: p.sequence,
                         monotonic_us: p.monotonic_us,
                         imu_quat_wxyz: p.imu.quat_wxyz,
@@ -956,8 +951,15 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
                         motor_output_enabled: u8::from(st.motor_output_enabled),
                         critical_motor_fault: u8::from(st.critical_motor_fault),
                         _reserved: [0; 9],
-                    };
-                    let _ = writer.publish(&payload);
+                    }
+                });
+                drop(guard);
+
+                proprio_writer.publish(&p);
+                rt_shared.publish_proprio(p);
+
+                if let (Some(writer), Some(payload)) = (&mut shm_writer, shm_payload.as_ref()) {
+                    let _ = writer.publish(payload);
                 }
             });
         })?;
@@ -982,7 +984,7 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
     let signal_name = doso_brainstem::fatal_cleanup::wait_for_shutdown_signal().await;
     info!(signal = signal_name, "Shutting down doso-brainstem...");
 
-    // Deterministic shutdown order (total worst-case <= 9.7s < systemd TimeoutStopSec=10s):
+    // Deterministic shutdown order (total worst-case <= 13.5s < systemd TimeoutStopSec=15s):
     // 1) Immediately stop all control ingress (:7447 Zenoh + :5052 gRPC + optional :13145 compat
     //    + 200Hz telemetry) BEFORE SitDown so no remote client can inject StandUp/Walk/EnableMotors
     //    during SitDown. BaseGatewayService calls Brainstem in-process with zero `:13145` hop.
@@ -1017,39 +1019,23 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         let _ = tokio::time::timeout(Duration::from_millis(250), session.close()).await;
     }
 
-    // 2) Graceful SitDown (up to 8s) + verified motor disable (up to 300ms) via the live RT loop.
-    let needs_graceful_sit = shared
-        .engine
-        .lock()
-        .map(|mut eng| eng.begin_graceful_shutdown())
-        .unwrap_or(false);
+    // 2) Graceful SitDown (up to 12s, retrying deferred handstand/broadjump once settled onto 4 wheels,
+    //    and allowing full 9.4s All-Elbow StanceFlip -> SitDown) + verified motor disable (up to 300ms).
+    let needs_graceful_sit = shared.lock_engine().begin_graceful_shutdown();
     if needs_graceful_sit {
-        info!("Shutdown: waiting up to 8s for graceful SitDown to Grounded...");
-        let sit_deadline = Instant::now() + Duration::from_secs(8);
+        info!("Shutdown: waiting up to 12s for graceful SitDown to Grounded...");
+        let sit_deadline = Instant::now() + Duration::from_secs(12);
         while Instant::now() < sit_deadline {
-            let done = shared
-                .engine
-                .lock()
-                .map(|eng| {
-                    let snap = eng.status_snapshot(0);
-                    snap.fsm_state == doso_core::FsmState::Grounded || !snap.motor_output_enabled
-                })
-                .unwrap_or(true);
+            let done = shared.lock_engine().poll_graceful_shutdown_sit_down();
             if done {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if let Ok(mut eng) = shared.engine.lock() {
-            let _ = eng.disable_motors(false);
-        }
+        let _ = shared.lock_engine().disable_motors(false);
         let disable_deadline = Instant::now() + Duration::from_millis(300);
         while Instant::now() < disable_deadline {
-            let confirmed = shared
-                .engine
-                .lock()
-                .map(|eng| eng.hal.motor_disable_confirmed())
-                .unwrap_or(true);
+            let confirmed = shared.lock_engine().hal.motor_disable_confirmed();
             if confirmed {
                 break;
             }

@@ -453,9 +453,6 @@ fn check_policy_activation_safety(
             st.motor_output_enabled
         ));
     }
-    if guard.low_voltage_lockout() {
-        return Err("Policy activation refused: low_voltage_lockout".to_string());
-    }
     Ok(())
 }
 
@@ -901,13 +898,7 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
         let imu_fresh = proprio.imu.online
             && now.saturating_sub(proprio.imu.timestamp_us)
                 <= guard.safety.config().max_proprio_age_us;
-        let vbus_min_v = proprio
-            .joints
-            .iter()
-            .filter(|j| j.online && j.vbus_v.is_finite() && j.vbus_v > 0.0)
-            .map(|j| j.vbus_v)
-            .reduce(f32::min)
-            .unwrap_or(0.0);
+        let vbus_min_v = doso_brain::BrainEngine::pack_vbus_v(proprio).unwrap_or(0.0);
         let battery_alert = guard.battery_alert().as_str();
         let low_voltage_lockout = guard.low_voltage_lockout();
         (

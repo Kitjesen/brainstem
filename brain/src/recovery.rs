@@ -172,7 +172,7 @@ impl RecoveryRuntime {
         Ok(())
     }
 
-    pub fn enable(&mut self, token: &str, current_pos: JointVec16, now_us: u64) -> Result<()> {
+    pub fn authorize_for_enable(&self, token: &str, now_us: u64) -> Result<()> {
         self.authorize(token, now_us)?;
         if self.phase != RecoveryPhase::Preparing {
             bail!(
@@ -180,6 +180,11 @@ impl RecoveryRuntime {
                 self.phase
             );
         }
+        Ok(())
+    }
+
+    pub fn enable(&mut self, token: &str, current_pos: JointVec16, now_us: u64) -> Result<()> {
+        self.authorize_for_enable(token, now_us)?;
         self.hold_pose = current_pos.discard_wheels();
         self.phase = RecoveryPhase::Waiting;
         self.phase_ticks = 0;

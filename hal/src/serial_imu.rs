@@ -48,10 +48,10 @@ impl ImuSerialState {
         self.connected
     }
 
-    /// Marks serial link as disconnected and immediately forces `online = false`.
+    /// Marks serial link as disconnected; `sample()` rides through brief glitches
+    /// until `IMU_STALE_TIMEOUT_US` elapses so a single USB hiccup does not trip motors.
     pub fn mark_disconnected(&mut self) {
         self.connected = false;
-        self.latest.online = false;
     }
 
     pub fn mark_connected(&mut self) {
@@ -76,11 +76,10 @@ impl ImuSerialState {
         count
     }
 
-    /// Samples the latest `ImuState` at `now_us`, marking `online = false` if disconnected
-    /// or older than `IMU_STALE_TIMEOUT_US` (`1_000_000 us`).
+    /// Samples the latest `ImuState` at `now_us`, marking `online = false` only if no valid frame
+    /// has arrived or the last valid frame is older than `IMU_STALE_TIMEOUT_US` (`1_000_000 us`).
     pub fn sample(&mut self, now_us: u64) -> ImuState {
-        if !self.connected
-            || !self.latest.online
+        if !self.latest.online
             || (now_us < self.latest.timestamp_us)
             || now_us.saturating_sub(self.latest.timestamp_us) > IMU_STALE_TIMEOUT_US
         {
@@ -117,13 +116,32 @@ mod linux_reader {
 
     impl SerialImuReader {
         pub fn open(port_path: &str, baud: u32) -> Result<Self> {
+            Self::open_with_retry(port_path, baud, true)
+        }
+
+        pub fn open_with_retry(
+            port_path: &str,
+            baud: u32,
+            require_initial_open: bool,
+        ) -> Result<Self> {
             let _ = parse_imu_baud(Some(&baud.to_string()))?;
-            let initial_fd = Self::open_and_configure_tty(port_path, baud)?;
+            let (initial_fd, initially_connected) =
+                match Self::open_and_configure_tty(port_path, baud) {
+                    Ok(fd) => (fd, true),
+                    Err(err) => {
+                        if require_initial_open {
+                            return Err(err);
+                        }
+                        (-1, false)
+                    }
+                };
             let boot = Instant::now();
             let shared = Arc::new(Mutex::new(SharedImuSlot {
                 state: {
                     let mut st = ImuSerialState::new();
-                    st.mark_connected();
+                    if initially_connected {
+                        st.mark_connected();
+                    }
                     st
                 },
                 last_rx_instant: None,
@@ -156,7 +174,7 @@ mod linux_reader {
         /// Reads latest `ImuState` translated into the caller's `now_us` clock domain so there is
         /// zero clock skew regardless of when the caller's monotonic epoch started.
         pub fn sample(&self, now_us: u64) -> ImuState {
-            let guard = self.shared.lock().unwrap();
+            let guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
             let Some(rx_at) = guard.last_rx_instant else {
                 return ImuState {
                     online: false,
@@ -166,7 +184,7 @@ mod linux_reader {
             let age_us = Instant::now().saturating_duration_since(rx_at).as_micros() as u64;
             let mut out = guard.state.latest;
             out.timestamp_us = now_us.saturating_sub(age_us);
-            if !guard.state.is_connected() || age_us > IMU_STALE_TIMEOUT_US {
+            if age_us > IMU_STALE_TIMEOUT_US {
                 out.online = false;
             }
             out

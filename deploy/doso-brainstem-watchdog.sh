@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Crash-loop / boot-count auto-rollback watchdog for DOSO Brainstem atomic releases.
-# Invoked either by systemd OnFailure=doso-brainstem-watchdog.service (immediate rollback
-# after StartLimitBurst exhaustion) or periodically via doso-brainstem-watchdog.timer.
+# Invoked by systemd OnFailure=doso-brainstem-watchdog.service (immediate rollback
+# after StartLimitBurst exhaustion).
 #
 # Physical Motion Safety Contract:
 #   NEVER interrupts or rolls back a running Brainstem while motors are energized

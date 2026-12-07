@@ -716,13 +716,7 @@ impl JoystickPadMapper {
         let dz = |v: f64| if v.abs() < self.deadzone { 0.0 } else { v };
         let lt = (self.axes[2] + 1.0) * 0.5;
         let rt = (self.axes[5] + 1.0) * 0.5;
-        let scale = if lt > 0.3 {
-            0.5
-        } else if rt > 0.3 {
-            1.5
-        } else {
-            1.0
-        };
+        let scale = if rt > 0.3 { 1.5 } else { 1.0 };
         let lx = (dz(self.axes[0]) * scale).clamp(-1.0, 1.0);
         let ly = (-dz(self.axes[1]) * scale).clamp(-1.0, 1.0);
         let rx = (dz(self.axes[3]) * scale).clamp(-1.0, 1.0);
@@ -1020,7 +1014,7 @@ mod linux_reader {
         }
 
         pub fn sample(&self, now_us: u64) -> RemotePadState {
-            let mut guard = self.shared.lock().unwrap();
+            let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
             let now_inst = Instant::now();
             let rel_us = now_inst.saturating_duration_since(guard.boot).as_micros() as u64;
 

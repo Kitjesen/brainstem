@@ -17,7 +17,8 @@ use crate::traits::CanBusFrame;
 
 pub const WHEEL_CAN_TIMEOUT_US: u32 = 500_000;
 pub const JOINT_STALE_TIMEOUT_US: u64 = 1_000_000;
-const TYPE21_FAULT_HOLD_US: u64 = 500_000;
+const TYPE21_FAULT_HOLD_US: u64 = 100_000;
+const DISABLE_PENDING_TIMEOUT_US: u64 = 300_000;
 /// Periodic Vbus sweep cadence at idle/normal control (once at boot, then every 2s, or 200ms below 46V).
 pub const VBUS_POLL_INTERVAL_US: u64 = 2_000_000;
 pub const VBUS_LOW_POLL_INTERVAL_US: u64 = 200_000;
@@ -233,6 +234,7 @@ pub struct SocketCanCore {
     startup_sent: bool,
     motors_enabled: bool,
     disable_pending: bool,
+    disable_pending_since_us: Option<u64>,
     disable_clear_errors: bool,
     pending_disable_mask: u16,
     vbus_cursor: usize,
@@ -255,6 +257,7 @@ impl SocketCanCore {
             startup_sent: false,
             motors_enabled: false,
             disable_pending: false,
+            disable_pending_since_us: None,
             disable_clear_errors: false,
             pending_disable_mask: 0,
             vbus_cursor: 0,
@@ -313,6 +316,7 @@ impl SocketCanCore {
         if !enabled {
             self.motors_enabled = false;
             self.disable_pending = false;
+            self.disable_pending_since_us = None;
             self.pending_disable_mask = 0;
             return Ok(Vec::new());
         }
@@ -381,6 +385,9 @@ impl SocketCanCore {
                     if m.status_code == 0 {
                         self.pending_disable_mask &= !(1u16 << flat_idx);
                         self.disable_pending = self.pending_disable_mask != 0;
+                        if !self.disable_pending {
+                            self.disable_pending_since_us = None;
+                        }
                     }
                 }
             }
@@ -450,6 +457,28 @@ impl SocketCanCore {
                 || now_us.saturating_sub(j.last_seen_us) > JOINT_STALE_TIMEOUT_US
             {
                 j.online = false;
+            }
+        }
+
+        if self.disable_pending {
+            for (idx, j) in self.joints.iter().enumerate() {
+                if !j.online {
+                    self.pending_disable_mask &= !(1u16 << idx);
+                }
+            }
+            let started_us = *self.disable_pending_since_us.get_or_insert(now_us);
+            if self.pending_disable_mask == 0
+                || now_us.saturating_sub(started_us) >= DISABLE_PENDING_TIMEOUT_US
+            {
+                if self.pending_disable_mask != 0 {
+                    tracing::warn!(
+                        pending_mask = format_args!("0x{:04x}", self.pending_disable_mask),
+                        "Clearing stalled disable_pending mask after 300ms timeout"
+                    );
+                }
+                self.pending_disable_mask = 0;
+                self.disable_pending = false;
+                self.disable_pending_since_us = None;
             }
         }
 
@@ -539,6 +568,7 @@ impl SocketCanCore {
         }
         self.motors_enabled = true;
         self.disable_pending = false;
+        self.disable_pending_since_us = None;
         self.pending_disable_mask = 0;
         Ok(out)
     }
@@ -555,6 +585,7 @@ impl SocketCanCore {
         }
         if !self.tx_enabled {
             self.disable_pending = false;
+            self.disable_pending_since_us = None;
             self.pending_disable_mask = 0;
             return Ok(Vec::new());
         }
@@ -567,6 +598,7 @@ impl SocketCanCore {
         }
         self.pending_disable_mask = mask;
         self.disable_pending = mask != 0;
+        self.disable_pending_since_us = None;
 
         let mut out = Vec::with_capacity(16);
         for leg in LegId::ALL {
@@ -901,7 +933,6 @@ impl RawCanBus for BenchCanBus {
 
 #[cfg(target_os = "linux")]
 mod linux_hal {
-    use std::path::Path;
     use std::thread;
     use std::time::Duration;
 
@@ -1002,25 +1033,12 @@ mod linux_hal {
             let imu_required = std::env::var("DOSO_IMU_REQUIRED")
                 .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
                 .unwrap_or(false);
-            let port_opt = std::env::var("DOSO_IMU_PORT")
+            let port = std::env::var("DOSO_IMU_PORT")
                 .ok()
                 .or_else(|| std::env::var("THUNDER_IMU_PORT").ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    if Path::new("/dev/imu").exists() {
-                        Some("/dev/imu".to_string())
-                    } else {
-                        None
-                    }
-                });
-
-            let Some(port) = port_opt else {
-                if imu_required {
-                    bail!("DOSO_IMU_REQUIRED=true but DOSO_IMU_PORT is not set and /dev/imu is absent");
-                }
-                return Ok(None);
-            };
+                .unwrap_or_else(|| "/dev/imu".to_string());
 
             let baud = match resolve_imu_baud_from_env() {
                 Ok(b) => b,
@@ -1033,7 +1051,7 @@ mod linux_hal {
                 }
             };
 
-            match SerialImuReader::open(&port, baud) {
+            match SerialImuReader::open_with_retry(&port, baud, imu_required) {
                 Ok(r) => Ok(Some(r)),
                 Err(e) => {
                     if imu_required {
