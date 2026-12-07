@@ -1,6 +1,6 @@
 {
   "flat": "flat_w5_model89999_kp80_policy_zero_20260929",
-  "stairs": "thunder_locomotion_v0_0_8b_m1500",
+  "stairs": "thunder_locomotion_v0_0_10b_m1500",
   "platform": "thunder_climb_v2_7c_m1751",
   "handstand": "thunder_handstand_v3_0_2001_exactsym_wkd16_rl12",
   "broadjump": "thunder_jump_v0_0_19",

@@ -123,7 +123,7 @@ class TestBrainstemPackagers(unittest.TestCase):
             for fname in (
                 "doso-brainstem-v0.0.99-linux-arm64.tar.gz",
                 "doso-policy-flat_w5-v0.0.99.tar.gz",
-                "doso-policy-thunder_locomotion_v0_0_8b_m1500-v0.0.99.tar.gz",
+                "doso-policy-thunder_locomotion_v0_0_10b_m1500-v0.0.99.tar.gz",
                 "doso-policy-thunder_climb_v2_7c_m1751-v0.0.99.tar.gz",
                 "doso-policy-thunder_handstand_v3_0_2001_exactsym_wkd16_rl12-v0.0.99.tar.gz",
                 "doso-policy-thunder_jump_v0_0_19-v0.0.99.tar.gz",

@@ -160,7 +160,7 @@ async fn single_process_rust_brainstem_e2e_and_sub_second_hot_deploy() {
 
     let prof = client.motion().profile().await.unwrap();
     assert_eq!(
-        prof.current, "thunder_locomotion_v0_0_8b_m1500",
+        prof.current, "thunder_locomotion_v0_0_10b_m1500",
         "unexpected default stairs profile: {}",
         prof.current
     );
@@ -487,7 +487,10 @@ async fn hot_deploy_persists_across_restart_health_gate_and_bearer_auth() {
     assert_eq!(health["brainstem_ready"], true);
     assert_eq!(health["strategy_ready"], true);
     assert_eq!(health["can_read_only"], true);
-    assert_eq!(health["active_profile"], "thunder_locomotion_v0_0_8b_m1500");
+    assert_eq!(
+        health["active_profile"],
+        "thunder_locomotion_v0_0_10b_m1500"
+    );
     assert!(health["uptime_s"].as_u64().is_some());
     assert_eq!(health["motor_output_enabled"], false);
     assert_eq!(health["cms_state"], "grounded");

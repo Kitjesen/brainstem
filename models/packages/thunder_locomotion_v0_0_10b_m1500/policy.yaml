@@ -1,12 +1,12 @@
 schema_version: 2
-name: thunder_locomotion_v0_0_8b_m1500
-description: "Thunder V5 (49.15 kg) 15-Terrain Blind Locomotion v0.0.8b m1500 (b94ceb1; 41,517 updates, soft stair descent 2.2%/4.4% air3, symmetric non-limping +-1.5 yaw 60-140ms, 74.2Nm stairs_up, -51% cruise heat vs v0.0.4, bmm MatMul ONNX)"
+name: thunder_locomotion_v0_0_10b_m1500
+description: "Thunder V5 (49.15 kg) 15-Terrain Blind Locomotion v0.0.10b m1500 (bdb6a3a; 47,517 updates, 3.4x DC-bus regen power barrier on descents/e-stops, anti-nosedive braking, high-lift 50:50 symmetric pure-yaw trot rhythm & straight-stair corridor course-hold, bmm MatMul ONNX)"
 kind: locomotion
 robot: thunder_v4
 joint_order: thunder_leg_major
 model:
   file: "model.onnx"
-  sha256: "ce220e9ed3eca725a7299db7eac1afa74edfa2621439ca2c3d94e700e9f6c019"
+  sha256: "33e73791bf36d08277b066247433c242b723c474240dc38c06ae0efe68b5d504"
   step_dt_s: 0.02
 kinematics:
   standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]

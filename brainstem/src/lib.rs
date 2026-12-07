@@ -19,7 +19,7 @@ use crate::hot_deploy::{PersistedSlotBindings, SLOT_BINDINGS_FILE};
 pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result<()> {
     let slot_defaults = [
         ("flat_w5", Some("flat")),
-        ("thunder_locomotion_v0_0_8b_m1500", Some("stairs")),
+        ("thunder_locomotion_v0_0_10b_m1500", Some("stairs")),
         ("thunder_climb_v2_7c_m1751", Some("platform")),
         (
             "thunder_handstand_v3_0_2001_exactsym_wkd16_rl12",
@@ -275,7 +275,7 @@ mod tests {
 
         let expected_slots = [
             ("flat", "flat_w5_model89999_kp80_policy_zero_20260929"),
-            ("stairs", "thunder_locomotion_v0_0_8b_m1500"),
+            ("stairs", "thunder_locomotion_v0_0_10b_m1500"),
             ("platform", "thunder_climb_v2_7c_m1751"),
             (
                 "handstand",
@@ -297,7 +297,7 @@ mod tests {
         }
         assert_eq!(
             engine.policies.active_name(),
-            "thunder_locomotion_v0_0_8b_m1500"
+            "thunder_locomotion_v0_0_10b_m1500"
         );
         assert_eq!(
             engine.recovery.policy_name(),

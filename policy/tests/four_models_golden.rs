@@ -16,7 +16,7 @@ fn all_four_real_onnx_models_match_dart_brainstem_goldens_to_1e_5() {
     let root = packages_root();
     for pkg_name in [
         "flat_w5",
-        "thunder_locomotion_v0_0_8b_m1500",
+        "thunder_locomotion_v0_0_10b_m1500",
         "thunder_climb_v2_7c_m1751",
         "thunder_handstand_v3_0_2001_exactsym_wkd16_rl12",
         "thunder_jump_v0_0_19",

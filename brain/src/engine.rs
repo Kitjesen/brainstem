@@ -8400,7 +8400,7 @@ capabilities:
     fn height_mode_speed_limits_are_independent_of_global_speed_mode() {
         let pkg_dir = repo_root().join("models").join("packages");
         let pkg_v8b =
-            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_locomotion_v0_0_8b_m1500"))
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_locomotion_v0_0_10b_m1500"))
                 .unwrap();
         let pkg_height = LoadedPolicyPackage::load_from_dir(pkg_dir.join("height_th3f11")).unwrap();
         let pkg_bj =
