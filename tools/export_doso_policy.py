@@ -18,7 +18,7 @@ Usage examples:
 
   4. Legacy subcommands (pack / push / rollback):
      python tools/export_doso_policy.py pack --onnx ./policy.onnx --name parkour_v1 --template height --out-dir ./out/parkour_v1
-     python tools/export_doso_policy.py push --pkg-dir ./models/packages/height_th3f11 --admin-url http://192.168.66.13:5054 --slot height
+     python tools/export_doso_policy.py push --pkg-dir ./models/packages/thunder_height_v1_0_0 --admin-url http://192.168.66.13:5054 --slot height
      python tools/export_doso_policy.py rollback --admin-url http://192.168.66.13:5054 --slot height
 """
 

@@ -1,5 +1,5 @@
 schema_version: 2
-name: thunder_locomotion_v0_0_10b_m1500
+name: thunder_stairs_v0_0_10
 description: "Thunder V5 (49.15 kg) 15-Terrain Blind Locomotion v0.0.10b m1500 (bdb6a3a; 47,517 updates, 3.4x DC-bus regen power barrier on descents/e-stops, anti-nosedive braking, high-lift 50:50 symmetric pure-yaw trot rhythm & straight-stair corridor course-hold, bmm MatMul ONNX)"
 kind: locomotion
 robot: thunder_v4

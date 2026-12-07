@@ -1,5 +1,5 @@
 schema_version: 2
-name: thunder_handstand_v3_0_2001_exactsym_wkd16_rl12
+name: thunder_handstand_v3_0_0
 description: "Thunder V5 Unified 4-Action v3.0 iter2001 + ExactSym (1.9 rev/s Pose D' spin R=7.6cm, <85Nm 4-way switch, wkd=1.6, rl=12.0)"
 kind: locomotion
 robot: thunder_v4

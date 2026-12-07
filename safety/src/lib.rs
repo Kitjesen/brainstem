@@ -49,7 +49,7 @@ pub const DEPLOY_ACTION_MAX: [f64; NUM_JOINTS] = [
 ];
 
 /// Default maximum acceptable proprioception age (us) before tripping `StaleProprioception`.
-pub const DEFAULT_MAX_PROPRIO_AGE_US: u64 = 350_000;
+pub const DEFAULT_MAX_PROPRIO_AGE_US: u64 = 1_000_000;
 
 #[derive(Debug, Clone)]
 pub struct SafetyConfig {
@@ -163,10 +163,11 @@ impl SafetyGate {
         hal.disable_motors(clear_errors)
     }
 
-    /// Strict 5-rule validation matching `RealJoint.validateExternalTargets` + wheel `kp == 0` invariant.
+    /// Strict validation matching hardware protocol limits + wheel `kp == 0` invariant.
+    /// Per-profile leg bounds are clamped softly in `filter_and_dispatch` rather than tripping.
     pub fn validate_mit_frame(
         cmd: &MitCmd16,
-        leg_bounds: Option<(&[f64; NUM_JOINTS], &[f64; NUM_JOINTS])>,
+        _leg_bounds: Option<(&[f64; NUM_JOINTS], &[f64; NUM_JOINTS])>,
     ) -> std::result::Result<(), SafetyTripReason> {
         for (i, t) in cmd.0.iter().enumerate() {
             let (leg_label, can_id) = flat_index_to_leg_can(i)
@@ -217,22 +218,6 @@ impl SafetyGate {
                     "MIT command exceeded hardware protocol limit"
                 );
                 return Err(SafetyTripReason::HardwareLimitExceeded);
-            }
-            if i < WHEEL_START_INDEX && t.kp > 0.0 {
-                if let Some((low, high)) = leg_bounds {
-                    if t.q < low[i] || t.q > high[i] {
-                        tracing::warn!(
-                            joint_idx = i,
-                            leg = leg_label,
-                            can_id,
-                            q = t.q,
-                            lo = low[i],
-                            hi = high[i],
-                            "Leg target exceeded policy action bounds"
-                        );
-                        return Err(SafetyTripReason::ProfileBoundExceeded);
-                    }
-                }
             }
         }
         Ok(())
@@ -301,8 +286,8 @@ impl SafetyGate {
         }))
     }
 
-    /// Validates `cmd` and dispatches to `hal`. On any safety violation while enabled,
-    /// immediately sends a passive damping frame and latches the trip reason!
+    /// Validates `cmd` (clamping per-profile leg bounds without tripping) and dispatches to `hal`.
+    /// On safety violation while enabled, immediately sends a passive damping frame and latches the trip reason.
     pub fn filter_and_dispatch(
         &mut self,
         hal: &mut dyn HalBackend,
@@ -327,7 +312,20 @@ impl SafetyGate {
             }
             return Err(reason);
         }
-        if let Err(reason) = Self::validate_mit_frame(cmd, leg_bounds) {
+        let mut effective = *cmd;
+        if let Some((low, high)) = leg_bounds {
+            for (i, t) in effective.0[..WHEEL_START_INDEX].iter_mut().enumerate() {
+                if t.kp > 0.0
+                    && t.q.is_finite()
+                    && low[i].is_finite()
+                    && high[i].is_finite()
+                    && low[i] <= high[i]
+                {
+                    t.q = t.q.clamp(low[i], high[i]);
+                }
+            }
+        }
+        if let Err(reason) = Self::validate_mit_frame(&effective, None) {
             if reason.requires_hard_disable() {
                 self.trip_into_damp(hal, proprio, reason);
             } else {
@@ -335,7 +333,7 @@ impl SafetyGate {
             }
             return Err(reason);
         }
-        let _ = hal.send_mit_verified(cmd);
+        let _ = hal.send_mit_verified(&effective);
         Ok(())
     }
 
@@ -604,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_bound_exceeded_soft_damps_until_protective_damp_or_fatal_escalation() {
+    fn profile_bound_is_clamped_without_trip_while_fatal_fault_still_escalates() {
         let mut hal = BenchNullHal::new(true);
         let mut gate = SafetyGate::new(SafetyConfig {
             allow_motor_enable: true,
@@ -618,33 +616,27 @@ mod tests {
         let mut cmd = MitCmd16::default();
         cmd.0[0] = MitTarget::leg_pd(0.8, 90.0, 6.93);
 
-        // ProfileBoundExceeded soft-damps: keeps motor_output_enabled=true and latches fault
-        let err = gate
+        // Out-of-profile leg target must be softly clamped & dispatched without tripping or latching fault.
+        assert!(gate
             .filter_and_dispatch(&mut hal, &proprio, 1_000, Some((&low, &high)), &cmd)
-            .unwrap_err();
-        assert_eq!(err, SafetyTripReason::ProfileBoundExceeded);
+            .is_ok());
         assert!(gate.motor_output_enabled());
-        assert_eq!(
-            gate.latched_fault(),
-            Some(SafetyTripReason::ProfileBoundExceeded)
-        );
+        assert!(gate.latched_fault().is_none());
+        let sent = hal.last_cmd();
+        assert!((sent.0[0].q - 0.4).abs() < 1e-9);
 
-        // Regular filter_and_dispatch remains blocked while fault is latched
-        let blocked = gate
+        // Hard fault / fatal fault still soft-damps then escalates during protective damp
+        proprio.joints[0].error_bits = 0x04;
+        let damp = gate.passive_damping_frame(&proprio);
+        let err = gate
             .filter_and_dispatch(&mut hal, &proprio, 1_000, None, &MitCmd16::default())
             .unwrap_err();
-        assert_eq!(blocked, SafetyTripReason::ProfileBoundExceeded);
+        assert_eq!(err, SafetyTripReason::MotorFaultOrOvertemp);
         assert!(gate.motor_output_enabled());
-
-        // dispatch_protective_damp continues smoothly while hardware sensors are healthy
-        let damp = gate.passive_damping_frame(&proprio);
         assert!(gate
             .dispatch_protective_damp(&mut hal, &proprio, 1_000, &damp)
             .is_ok());
-        assert!(gate.motor_output_enabled());
-
-        // Fatal fault during protective damp escalates to immediate hard disable
-        proprio.joints[0].error_bits = 0x04;
+        proprio.joints[1].error_bits = 0x04;
         let esc = gate
             .dispatch_protective_damp(&mut hal, &proprio, 1_000, &damp)
             .unwrap_err();

@@ -142,7 +142,7 @@ gains:
     // Verify shipped Thunder packages match Dart stand_kd wheel & command_limits parity
     let root = models_root().join("packages");
     let flat_m = PolicyManifest::from_yaml_str(
-        &std::fs::read_to_string(root.join("flat_w5/policy.yaml")).unwrap(),
+        &std::fs::read_to_string(root.join("thunder_flat_v1_0_0/policy.yaml")).unwrap(),
     )
     .unwrap();
     assert_eq!(flat_m.gains.stand_kd[12], 5.0);
@@ -158,7 +158,7 @@ gains:
     assert_eq!(stairs_m.action_decode.leg_rate_limit_rad_s, Some(12.0));
 
     let th3f11_m = PolicyManifest::from_yaml_str(
-        &std::fs::read_to_string(root.join("height_th3f11/policy.yaml")).unwrap(),
+        &std::fs::read_to_string(root.join("thunder_height_v1_0_0/policy.yaml")).unwrap(),
     )
     .unwrap();
     assert_eq!(th3f11_m.gains.stand_kd[12], 1.0);
@@ -187,7 +187,8 @@ fn auto_at_index_input_binding_and_dim_breakdown_error_on_real_onnx() {
     let flat_onnx = std::fs::read(root.join("thunder_flat_w5_model89999_static_b1_arm64.onnx"))
         .expect("flat_w5 onnx");
     let flat_golden =
-        std::fs::read_to_string(root.join("packages/flat_w5/golden.json")).expect("flat_w5 golden");
+        std::fs::read_to_string(root.join("packages/thunder_flat_v1_0_0/golden.json"))
+            .expect("thunder_flat_v1_0_0 golden");
     let flat_at0_yaml = r#"
 schema_version: 2
 name: flat_w5_at0_test
@@ -604,7 +605,7 @@ fn thunder_jump_and_runjump_v019_packages_pass_rust_ort_and_golden_gate() {
 
     // Bundled canonical v0.0.19 packages MUST exist and pass Rust ORT + Golden Gate.
     for (dir_name, expect_rolling, expect_max_dx) in [
-        ("thunder_jump_v0_0_19", false, 0.66_f64),
+        ("thunder_broadjump_v0_0_19", false, 0.66_f64),
         ("thunder_runjump_v0_0_19", true, 2.2_f64),
     ] {
         let pkg_dir = bundled_root.join(dir_name);

@@ -1,5 +1,6 @@
 schema_version: 2
-name: flat_w5_model89999_kp80_policy_zero_20260929
+name: thunder_flat_v1_0_0
+description: "Thunder V4 flat-ground locomotion policy (origin: flat_w5_model89999_kp80_policy_zero_20260929)"
 kind: locomotion
 robot: thunder_v4
 joint_order: thunder_leg_major

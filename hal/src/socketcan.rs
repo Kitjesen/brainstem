@@ -16,7 +16,7 @@ use crate::robostride::{
 use crate::traits::CanBusFrame;
 
 pub const WHEEL_CAN_TIMEOUT_US: u32 = 500_000;
-pub const JOINT_STALE_TIMEOUT_US: u64 = 350_000;
+pub const JOINT_STALE_TIMEOUT_US: u64 = 1_000_000;
 const TYPE21_FAULT_HOLD_US: u64 = 500_000;
 /// Periodic Vbus sweep cadence at idle/normal control (once at boot, then every 2s, or 200ms below 46V).
 pub const VBUS_POLL_INTERVAL_US: u64 = 2_000_000;

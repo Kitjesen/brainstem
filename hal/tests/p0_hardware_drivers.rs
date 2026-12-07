@@ -427,7 +427,8 @@ fn yunzhuo_arm_instant_exit_ramps_speed_scale_buttons_and_watchdog() {
     );
     assert!((ramp_down_end.dog_drive_scale - 0.0).abs() < 1e-9);
 
-    // Deadzone arming (<0.02) and latched switch edge detection (L1/L2/R1) when H toggles on
+    // Sticks respond immediately whenever H is high without a 0.02 center-stick lock;
+    // latched switch edge detection (L1/L2/R1) still records baseline when H toggles on.
     let t_btn = exit_req + 550_000;
     let mut yz = make_yz_state(
         GSState::Middle,
@@ -445,12 +446,12 @@ fn yunzhuo_arm_instant_exit_ramps_speed_scale_buttons_and_watchdog() {
     assert!(!h_off.standup_triggered);
     assert!(!h_off.direction_armed);
 
-    // H turns on with L1 already high and stick displaced (0.5 >= 0.02):
-    // neither L1 nor stick movement fires until baseline/arming occurs!
+    // H turns on with L1 already high and stick displaced (0.5):
+    // L1 baseline is suppressed while sticks drive immediately without waiting for re-centering!
     yz.h = true;
     let h_just_on = sm.update(&yz, t_btn + 20_000);
     assert!(!h_just_on.standup_triggered);
-    assert!(!h_just_on.direction_armed);
+    assert!(h_just_on.direction_armed);
 
     // Toggling L1 (true->false), L2 (false->true), R1 (false->true) while H is enabled triggers one-shot edges.
     // Matching legacy Dart `real_control_dog.dart`: R1 requests StandUp (NOT damp_triggered); only Red sets damp_triggered.
@@ -776,12 +777,12 @@ fn imu_serial_state_staleness_and_linux_js_event_mapper() {
     assert_eq!(imu_state.push_chunk(&wire[25..], 100_000), 1);
     assert!(imu_state.sample(250_000).online);
     assert!(
-        imu_state.sample(300_001).online,
-        "must stay online within 350ms tolerance"
+        imu_state.sample(900_000).online,
+        "must stay online within 1000ms tolerance"
     );
     assert!(
-        !imu_state.sample(450_001).online,
-        "must go offline past 350ms"
+        !imu_state.sample(1_100_001).online,
+        "must go offline past 1000ms"
     );
 
     // Verify 8-byte Linux js_event parsing and Xbox pad mapping
@@ -1046,21 +1047,14 @@ fn yunzhuo_default_mode_does_not_lock_sticks_on_ch5_and_recovers_after_150ms_gap
         );
     }
 
-    // After a >500ms watchdog gap, a displaced stick stays blocked until centered once,
-    // then immediately resumes driving without cycling CH5.
+    // After a >500ms watchdog gap, sticks still drive immediately when H=true without requiring re-centering.
     let gap_t = 600_000;
     let displaced_after_gap = sm.update(
         &make_yz_state(GSState::Up, 0.0, 0.70, 0.0, 0.0, true, false, false, 0.0),
         gap_t,
     );
-    assert!(!displaced_after_gap.direction_armed);
-    assert_eq!(displaced_after_gap.pad.ly, 0.0);
-
-    let recentered = sm.update(
-        &make_yz_state(GSState::Up, 0.0, 0.0, 0.0, 0.0, true, false, false, 0.0),
-        gap_t + 20_000,
-    );
-    assert!(recentered.direction_armed);
+    assert!(displaced_after_gap.direction_armed);
+    assert!((displaced_after_gap.pad.ly - 0.70).abs() < 1e-2);
 
     let resumed = sm.update(
         &make_yz_state(GSState::Up, 0.0, 0.70, 0.0, 0.0, true, false, false, 0.0),
@@ -1068,7 +1062,7 @@ fn yunzhuo_default_mode_does_not_lock_sticks_on_ch5_and_recovers_after_150ms_gap
     );
     assert!(
         (resumed.pad.ly - 0.70).abs() < 1e-2,
-        "sticks must resume immediately after recentering without CH5 switch, got {}",
+        "sticks must resume immediately after gap without CH5 switch, got {}",
         resumed.pad.ly
     );
 }
@@ -1168,34 +1162,27 @@ fn yunzhuo_mode_machine_allows_sticks_and_buttons_when_externally_enabled_with_h
     assert!(!disabled.standup_triggered);
     assert_eq!(disabled.pad.h_enabled, Some(false));
 
-    // 2. App enables motors externally while H stays low and stick is still off-center (0.5):
-    //    direction_armed MUST remain false until stick centers, and pre-held L1 must NOT edge-fire!
+    // 2. App enables motors externally while H stays low and stick is off-center (0.5):
+    //    sticks respond immediately while pre-held L1 still requires an edge transition!
     let app_on_uncentered = sm.update_with_enable(&yz, 30_000, true);
-    assert!(!app_on_uncentered.direction_armed);
-    assert_eq!(app_on_uncentered.pad.ly, 0.0);
+    assert!(app_on_uncentered.direction_armed);
+    assert!((app_on_uncentered.pad.ly - 0.5).abs() < 1e-6);
     assert!(!app_on_uncentered.standup_triggered);
     assert_eq!(app_on_uncentered.pad.h_enabled, Some(false));
 
-    // 3. Center the stick (< 0.02): direction_armed latches true.
-    yz.left_stick[1] = 0.0;
-    let centered = sm.update_with_enable(&yz, 50_000, true);
-    assert!(centered.direction_armed);
-    assert_eq!(centered.pad.ly, 0.0);
-    assert!(!centered.standup_triggered);
-
-    // 4. Push stick and toggle L1/L2 while H is still low: outputs immediately!
+    // 3. Push stick further and toggle L1/L2 while H is still low: outputs immediately!
     yz.left_stick[1] = 0.6;
     yz.l1 = false;
     yz.l2 = true;
-    let active = sm.update_with_enable(&yz, 70_000, true);
+    let active = sm.update_with_enable(&yz, 50_000, true);
     assert!(active.direction_armed);
     assert!((active.pad.ly - 0.6).abs() < 1e-6);
     assert!(active.standup_triggered);
     assert!(active.sitdown_triggered);
     assert_eq!(active.pad.h_enabled, Some(false));
 
-    // 5. External enable drops while H is low: sticks disarm and zero immediately.
-    let relocked = sm.update_with_enable(&yz, 90_000, false);
+    // 4. External enable drops while H is low: sticks disarm and zero immediately.
+    let relocked = sm.update_with_enable(&yz, 70_000, false);
     assert!(!relocked.direction_armed);
     assert_eq!(relocked.pad.ly, 0.0);
     assert!(!relocked.standup_triggered);

@@ -160,7 +160,7 @@ async fn single_process_rust_brainstem_e2e_and_sub_second_hot_deploy() {
 
     let prof = client.motion().profile().await.unwrap();
     assert_eq!(
-        prof.current, "thunder_locomotion_v0_0_10b_m1500",
+        prof.current, "thunder_stairs_v0_0_10",
         "unexpected default stairs profile: {}",
         prof.current
     );
@@ -178,14 +178,14 @@ async fn single_process_rust_brainstem_e2e_and_sub_second_hot_deploy() {
     // Switch back to `flat` and verify Recovery session lifecycle
     client.motion().switch_profile("flat", None).await.unwrap();
     let baseline_flat_name = client.motion().profile().await.unwrap().current;
-    assert!(
-        baseline_flat_name.starts_with("flat_w5"),
+    assert_eq!(
+        baseline_flat_name, "thunder_flat_v1_0_0",
         "unexpected baseline flat profile: {baseline_flat_name}"
     );
     let rec0 = client.motion().recovery_status().await.unwrap();
     assert_eq!(
         rec0.availability, 2,
-        "thunder_recovery_v0_0_2_m2501 must be AVAILABLE when Grounded"
+        "thunder_recovery_v0_0_2 must be AVAILABLE when Grounded"
     );
     let rec_entered = client
         .motion()
@@ -208,7 +208,7 @@ async fn single_process_rust_brainstem_e2e_and_sub_second_hot_deploy() {
     assert!(!rec_exited.selected);
 
     // 6. Test Hot-Deploy Gate: corrupted Golden trajectory MUST be rejected with HTTP 422!
-    let flat_dir = pkgs.join("flat_w5");
+    let flat_dir = pkgs.join("thunder_flat_v1_0_0");
     let base_yaml = std::fs::read_to_string(flat_dir.join("policy.yaml")).unwrap();
     let parsed_manifest = doso_policy::PolicyManifest::from_yaml_str(&base_yaml).unwrap();
     let onnx_b64 = B64.encode(std::fs::read(flat_dir.join(&parsed_manifest.model.file)).unwrap());
@@ -487,10 +487,7 @@ async fn hot_deploy_persists_across_restart_health_gate_and_bearer_auth() {
     assert_eq!(health["brainstem_ready"], true);
     assert_eq!(health["strategy_ready"], true);
     assert_eq!(health["can_read_only"], true);
-    assert_eq!(
-        health["active_profile"],
-        "thunder_locomotion_v0_0_10b_m1500"
-    );
+    assert_eq!(health["active_profile"], "thunder_stairs_v0_0_10");
     assert!(health["uptime_s"].as_u64().is_some());
     assert_eq!(health["motor_output_enabled"], false);
     assert_eq!(health["cms_state"], "grounded");
@@ -515,7 +512,7 @@ async fn hot_deploy_persists_across_restart_health_gate_and_bearer_auth() {
     assert_eq!(ok_list_code, 200);
 
     // 3. Hot-push a policy with Bearer auth -> persists self-contained package + slot bindings to disk
-    let flat_dir = src_pkgs.join("flat_w5");
+    let flat_dir = src_pkgs.join("thunder_flat_v1_0_0");
     let base_yaml = std::fs::read_to_string(flat_dir.join("policy.yaml")).unwrap();
     let parsed_manifest = doso_policy::PolicyManifest::from_yaml_str(&base_yaml).unwrap();
     let onnx_b64 = B64.encode(std::fs::read(flat_dir.join(&parsed_manifest.model.file)).unwrap());
@@ -1044,7 +1041,7 @@ async fn single_process_rust_brainstem_native_zenoh_e2e_with_200hz_broadcast() {
     robot.motion().switch_profile("height", None).await.unwrap();
     assert_eq!(
         robot.motion().profile().await.unwrap().current,
-        "height_th3f11"
+        "thunder_height_v1_0_0"
     );
     let bh = robot.motion().set_body_height(0.32, None).await.unwrap();
     assert!(bh.supported);
@@ -1269,7 +1266,7 @@ async fn hot_deploy_activate_refused_when_motors_enabled_or_standing_before_muta
         let _ = axum::serve(listener, router).await;
     });
 
-    let flat_dir = src_pkgs.join("flat_w5");
+    let flat_dir = src_pkgs.join("thunder_flat_v1_0_0");
     let base_yaml = std::fs::read_to_string(flat_dir.join("policy.yaml")).unwrap();
     let parsed_manifest = doso_policy::PolicyManifest::from_yaml_str(&base_yaml).unwrap();
     let onnx_b64 = B64.encode(std::fs::read(flat_dir.join(&parsed_manifest.model.file)).unwrap());
@@ -1419,7 +1416,7 @@ async fn hot_deploy_previous_slots_rollback_survives_service_restart() {
         let _ = axum::serve(listener, router).await;
     });
 
-    let flat_dir = src_pkgs.join("flat_w5");
+    let flat_dir = src_pkgs.join("thunder_flat_v1_0_0");
     let base_yaml = std::fs::read_to_string(flat_dir.join("policy.yaml")).unwrap();
     let parsed_manifest = doso_policy::PolicyManifest::from_yaml_str(&base_yaml).unwrap();
     let onnx_b64 = B64.encode(std::fs::read(flat_dir.join(&parsed_manifest.model.file)).unwrap());

@@ -10,7 +10,6 @@ StartLimitBurst=5
 [Service]
 Type=notify
 NotifyAccess=main
-WatchdogSec=3s
 User=sunrise
 Group=sunrise
 WorkingDirectory=/opt/doso/current

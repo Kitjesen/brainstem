@@ -17,7 +17,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 class TestBrainstemPackagers(unittest.TestCase):
     def test_export_doso_policy_pack_ota_is_deterministic_and_self_contained(self) -> None:
         script = REPO_ROOT / "tools" / "export_doso_policy.py"
-        pkg_dir = REPO_ROOT / "models" / "packages" / "flat_w5"
+        pkg_dir = REPO_ROOT / "models" / "packages" / "thunder_flat_v1_0_0"
         with tempfile.TemporaryDirectory() as td:
             td_path = pathlib.Path(td)
             tar1 = td_path / "flat1.tar.gz"
@@ -119,23 +119,23 @@ class TestBrainstemPackagers(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            self.assertIn("ASSET_POLICY_FLAT_W5=", res.stdout)
+            self.assertIn("ASSET_POLICY_THUNDER_FLAT_V1_0_0=", res.stdout)
             for fname in (
                 "doso-brainstem-v0.0.99-linux-arm64.tar.gz",
-                "doso-policy-flat_w5-v0.0.99.tar.gz",
-                "doso-policy-thunder_locomotion_v0_0_10b_m1500-v0.0.99.tar.gz",
-                "doso-policy-thunder_climb_v2_7c_m1751-v0.0.99.tar.gz",
-                "doso-policy-thunder_handstand_v3_0_2001_exactsym_wkd16_rl12-v0.0.99.tar.gz",
-                "doso-policy-thunder_jump_v0_0_19-v0.0.99.tar.gz",
+                "doso-policy-thunder_flat_v1_0_0-v0.0.99.tar.gz",
+                "doso-policy-thunder_stairs_v0_0_10-v0.0.99.tar.gz",
+                "doso-policy-thunder_platform_v2_7_0-v0.0.99.tar.gz",
+                "doso-policy-thunder_handstand_v3_0_0-v0.0.99.tar.gz",
+                "doso-policy-thunder_broadjump_v0_0_19-v0.0.99.tar.gz",
                 "doso-policy-thunder_runjump_v0_0_19-v0.0.99.tar.gz",
-                "doso-policy-thunder_elbow_v0_2_5_m3501-v0.0.99.tar.gz",
-                "doso-policy-height_th3f11-v0.0.99.tar.gz",
-                "doso-policy-thunder_backflip_v5_gyro-v0.0.99.tar.gz",
-                "doso-policy-recovery_v0_0_2_m2501-v0.0.99.tar.gz",
+                "doso-policy-thunder_elbow_v0_2_5-v0.0.99.tar.gz",
+                "doso-policy-thunder_height_v1_0_0-v0.0.99.tar.gz",
+                "doso-policy-thunder_backflip_v5_0_0-v0.0.99.tar.gz",
+                "doso-policy-thunder_recovery_v0_0_2-v0.0.99.tar.gz",
             ):
                 self.assertTrue((dist_dir / fname).is_file(), f"missing {fname}")
             sums = (dist_dir / "SHA256SUMS.txt").read_text(encoding="utf-8")
-            self.assertIn("doso-policy-flat_w5-v0.0.99.tar.gz", sums)
+            self.assertIn("doso-policy-thunder_flat_v1_0_0-v0.0.99.tar.gz", sums)
 
 
 if __name__ == "__main__":

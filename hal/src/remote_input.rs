@@ -546,26 +546,18 @@ impl YunZhuoModeStateMachine {
         };
         let speed_scale = state.speed_scale();
 
-        // Deadzone arming (< 0.02) and stick direction gating when either hardware H is high
-        // OR motors are already enabled externally (e.g. via App gRPC), so YunZhuo physical sticks
-        // coexist seamlessly with App enable/stand while preserving center-stick arming safety.
-        // Matches legacy Dart `real_controller.dart` (`CH5 不再选择 dog/neutral/arm，不影响机器狗控制`):
-        // CH5 does not block dog stick output unless `ch5_gates_dog_drive` is explicitly enabled.
+        // Sticks drive immediately whenever hardware H is high OR motors are already enabled
+        // externally (e.g. via App gRPC), without locking behind a strict 0.02 stick-center gate.
         let control_enabled = state.h || externally_enabled;
         let (lx_out, ly_out, rx_out, ry_out) = if !control_enabled {
             self.direction_armed = false;
             (0.0, 0.0, 0.0, 0.0)
         } else {
+            self.direction_armed = true;
             let raw_lx = state.left_stick[0] * speed_scale;
             let raw_ly = state.left_stick[1] * speed_scale;
             let raw_yaw = (state.knob + state.right_stick[0]).clamp(-1.0, 1.0);
-            if raw_lx.abs() < self.arm_deadzone
-                && raw_ly.abs() < self.arm_deadzone
-                && raw_yaw.abs() < self.arm_deadzone
-            {
-                self.direction_armed = true;
-            }
-            if self.direction_armed && effective_drive_scale > 0.0 {
+            if effective_drive_scale > 0.0 {
                 (
                     raw_lx * effective_drive_scale,
                     raw_ly * effective_drive_scale,
