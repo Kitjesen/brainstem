@@ -1310,6 +1310,15 @@ fn default_jj_regen_power_cap_w() -> f64 {
 fn default_jj_regen_joint_cap_w() -> f64 {
     350.0
 }
+fn default_jj_landing_kp() -> [f64; 3] {
+    [68.0, 44.0, 44.0]
+}
+fn default_jj_landing_kd() -> [f64; 3] {
+    [8.5, 9.8, 9.8]
+}
+fn default_jj_landing_phase_window() -> [f64; 4] {
+    [0.34, 0.42, 0.58, 0.74]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct JoystickJumpSpec {
@@ -1331,6 +1340,18 @@ pub struct JoystickJumpSpec {
     pub rolling_cruise: bool,
     #[serde(default)]
     pub dynamic_landing_impedance: bool,
+    /// Target landing `[hip, thigh, calf]` Kp during the soft-landing window when
+    /// `dynamic_landing_impedance` is enabled. Defaults to `[68.0, 44.0, 44.0]`.
+    #[serde(default = "default_jj_landing_kp")]
+    pub landing_kp: [f64; 3],
+    /// Target landing `[hip, thigh, calf]` Kd during the soft-landing window when
+    /// `dynamic_landing_impedance` is enabled. Defaults to `[8.5, 9.8, 9.8]`.
+    #[serde(default = "default_jj_landing_kd")]
+    pub landing_kd: [f64; 3],
+    /// Normalized jump phase window `[ramp_in_start, hold_start, hold_end, ramp_out_end]`
+    /// for dynamic landing impedance. Defaults to `[0.34, 0.42, 0.58, 0.74]`.
+    #[serde(default = "default_jj_landing_phase_window")]
+    pub landing_phase_window: [f64; 4],
     #[serde(default)]
     pub axis_torque_caps_nm: Option<[f64; 3]>,
     /// Total 200Hz mechanical regenerative braking cap (W). Defaults to 1,050 W for legacy policies.
@@ -1363,6 +1384,9 @@ impl Default for JoystickJumpSpec {
             max_abs_roll_gy: default_jj_max_abs_roll_gy(),
             rolling_cruise: false,
             dynamic_landing_impedance: false,
+            landing_kp: default_jj_landing_kp(),
+            landing_kd: default_jj_landing_kd(),
+            landing_phase_window: default_jj_landing_phase_window(),
             axis_torque_caps_nm: None,
             regen_power_cap_w: default_jj_regen_power_cap_w(),
             regen_joint_cap_w: default_jj_regen_joint_cap_w(),
@@ -1695,6 +1719,21 @@ impl PolicyManifest {
             let motor_cap_ok = jj
                 .motor_power_cap_w
                 .is_none_or(|p| p.is_finite() && (400.0..=4_000.0).contains(&p));
+            let landing_kp_ok = jj
+                .landing_kp
+                .iter()
+                .all(|&kp| kp.is_finite() && (10.0..=200.0).contains(&kp));
+            let landing_kd_ok = jj
+                .landing_kd
+                .iter()
+                .all(|&kd| kd.is_finite() && (1.0..=20.0).contains(&kd));
+            let [p0, p1, p2, p3] = jj.landing_phase_window;
+            let landing_window_ok = jj.landing_phase_window.iter().all(|v| v.is_finite())
+                && p0 >= 0.0
+                && p0 < p1
+                && p1 <= p2
+                && p2 < p3
+                && p3 <= 1.0;
             if !jj.duration_s.is_finite()
                 || !(0.4..=5.0).contains(&jj.duration_s)
                 || !jj.max_dx_m.is_finite()
@@ -1709,6 +1748,9 @@ impl PolicyManifest {
                 || !(0.05..=0.8).contains(&jj.max_abs_roll_gy)
                 || !caps_ok
                 || !motor_cap_ok
+                || !landing_kp_ok
+                || !landing_kd_ok
+                || !landing_window_ok
                 || !jj.regen_power_cap_w.is_finite()
                 || !(100.0..=3_000.0).contains(&jj.regen_power_cap_w)
                 || !jj.regen_joint_cap_w.is_finite()

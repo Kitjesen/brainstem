@@ -2,7 +2,7 @@
 # Bind persistent udev symlinks (/dev/imu, /dev/yunzhuo) on RDK S100P.
 set -euo pipefail
 
-RULES_FILE="/etc/udev/rules.d/99-doso-hardware.rules"
+RULES_FILE="/etc/udev/rules.d/90-doso-hardware.rules"
 SYMLINK_NAME="yunzhuo"
 HINT="YUNZHUO"
 DRY_RUN=0
@@ -16,7 +16,8 @@ Options:
   --list            List detected ttyUSB/ttyACM devices with vid/pid/serial
   --name NAME       Symlink name under /dev/ (e.g. yunzhuo or imu; default: yunzhuo)
   --hint TEXT       Auto-match hint in udev properties (default: YUNZHUO)
-  --dry-run         Print rule without writing /etc/udev/rules.d/99-doso-hardware.rules
+  --rules-file PATH Target udev rules file (default: /etc/udev/rules.d/90-doso-hardware.rules)
+  --dry-run         Print rule without writing rules file
   -h, --help        Show this help
 
 Examples:
@@ -31,6 +32,7 @@ while [[ $# -gt 0 ]]; do
     --list) LIST_ONLY=1; shift ;;
     --name) SYMLINK_NAME="${2:-}"; shift 2 ;;
     --hint) HINT="${2:-}"; shift 2 ;;
+    --rules-file) RULES_FILE="${2:-}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 2 ;;

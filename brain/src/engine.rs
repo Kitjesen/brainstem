@@ -4361,18 +4361,25 @@ impl BrainEngine {
         self.broadjump.active_step.is_some() || self.broadjump.pending_delay_ticks > 0
     }
 
-    fn broadjump_soft_factor(active: bool, phase: f64) -> f64 {
-        if !active || !(0.34..0.74).contains(&phase) {
+    fn broadjump_soft_factor(active: bool, phase: f64, window: [f64; 4]) -> f64 {
+        let [p0, p1, p2, p3] = window;
+        if !(active
+            && phase.is_finite()
+            && p0 < p1
+            && p1 <= p2
+            && p2 < p3
+            && (p0..p3).contains(&phase))
+        {
             return 0.0;
         }
-        if phase < 0.42 {
-            let u = ((phase - 0.34) / 0.08).clamp(0.0, 1.0);
+        if phase < p1 {
+            let u = ((phase - p0) / (p1 - p0)).clamp(0.0, 1.0);
             return 0.5 * (1.0 - (std::f64::consts::PI * u).cos());
         }
-        if phase <= 0.58 {
+        if phase <= p2 {
             return 1.0;
         }
-        let u = ((phase - 0.58) / 0.16).clamp(0.0, 1.0);
+        let u = ((phase - p2) / (p3 - p2)).clamp(0.0, 1.0);
         0.5 * (1.0 + (std::f64::consts::PI * u).cos())
     }
 
@@ -4503,14 +4510,16 @@ impl BrainEngine {
     ) -> MitCmd16 {
         let mut out = *cmd;
         if spec.dynamic_landing_impedance {
-            let soft = Self::broadjump_soft_factor(bj_active, bj_phase);
+            let soft = Self::broadjump_soft_factor(bj_active, bj_phase, spec.landing_phase_window);
             if soft > 1e-6 {
                 for i in 0..WHEEL_START_INDEX {
-                    let is_hip = (i % 3) == 0;
-                    let kp_drop = if is_hip { 90.0 - 68.0 } else { 90.0 - 44.0 };
-                    let kd_boost = if is_hip { 8.5 - 6.93 } else { 9.8 - 6.93 };
-                    out.0[i].kp = (out.0[i].kp - soft * kp_drop).clamp(30.0, 120.0);
-                    out.0[i].kd = (out.0[i].kd + soft * kd_boost).clamp(2.0, 15.0);
+                    let axis = i % 3;
+                    let base_kp = out.0[i].kp;
+                    let base_kd = out.0[i].kd;
+                    let target_kp = spec.landing_kp[axis];
+                    let target_kd = spec.landing_kd[axis];
+                    out.0[i].kp = (base_kp + soft * (target_kp - base_kp)).clamp(10.0, 200.0);
+                    out.0[i].kd = (base_kd + soft * (target_kd - base_kd)).clamp(1.0, 20.0);
                 }
             }
         }
@@ -7742,6 +7751,50 @@ capabilities:
             p_pos_after >= 1_250.0,
             "motoring hard-lock overly conservative: {p_pos_after}"
         );
+
+        // 4. Custom configurable landing_kp / landing_kd / landing_phase_window in policy.yaml
+        //    with non-90 nominal gains (kp=80, kd=5.0) must smoothly blend to exact custom targets.
+        let mut cmd_custom = doso_core::MitCmd16::default();
+        for i in 0..WHEEL_START_INDEX {
+            cmd_custom.0[i] = doso_core::MitTarget {
+                q: p_mild.joints[i].q + 0.05,
+                dq: 0.0,
+                kp: 80.0,
+                kd: 5.0,
+                tau: 0.0,
+            };
+        }
+        let spec_custom = doso_policy::JoystickJumpSpec {
+            dynamic_landing_impedance: true,
+            landing_kp: [60.0, 36.0, 38.0],
+            landing_kd: [9.0, 11.2, 10.5],
+            landing_phase_window: [0.20, 0.30, 0.50, 0.65],
+            ..spec
+        };
+        let custom_hold = BrainEngine::apply_broadjump_hw_guard(
+            &cmd_custom,
+            &p_mild,
+            spec_custom,
+            true,
+            0.40,
+            Some((&low, &high)),
+        );
+        assert!((custom_hold.0[0].kp - 60.0).abs() < 1e-6);
+        assert!((custom_hold.0[1].kp - 36.0).abs() < 1e-6);
+        assert!((custom_hold.0[2].kp - 38.0).abs() < 1e-6);
+        assert!((custom_hold.0[0].kd - 9.0).abs() < 1e-6);
+        assert!((custom_hold.0[1].kd - 11.2).abs() < 1e-6);
+        assert!((custom_hold.0[2].kd - 10.5).abs() < 1e-6);
+        let custom_outside = BrainEngine::apply_broadjump_hw_guard(
+            &cmd_custom,
+            &p_mild,
+            spec_custom,
+            true,
+            0.70,
+            Some((&low, &high)),
+        );
+        assert!((custom_outside.0[1].kp - 80.0).abs() < 1e-6);
+        assert!((custom_outside.0[1].kd - 5.0).abs() < 1e-6);
     }
 
     #[test]
@@ -8351,9 +8404,9 @@ capabilities:
                 .unwrap();
         let pkg_height = LoadedPolicyPackage::load_from_dir(pkg_dir.join("height_th3f11")).unwrap();
         let pkg_bj =
-            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_jump_v0_0_17")).unwrap();
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_jump_v0_0_19")).unwrap();
         let pkg_rj =
-            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_runjump_v0_0_18")).unwrap();
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_runjump_v0_0_19")).unwrap();
 
         let mut engine = BrainEngine::new(
             Box::new(BenchNullHal::new(true)),
@@ -8443,7 +8496,7 @@ capabilities:
             engine.step_with_inputs(standing_proprio(now_us, 50.4, 30.0), sw.pad, now_us, true);
         }
 
-        for (slot, exp_vx) in [("broadjump", 0.66_f64), ("runjump", 2.0_f64)] {
+        for (slot, exp_vx) in [("broadjump", 0.66_f64), ("runjump", 2.2_f64)] {
             engine.switch_profile(slot).unwrap();
             for _ in 0..100 {
                 now_us += 20_000;

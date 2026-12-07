@@ -31,8 +31,8 @@ ACTIVE_POLICY_PACKAGES = (
     "thunder_locomotion_v0_0_8b_m1500",
     "thunder_climb_v2_7c_m1751",
     "thunder_handstand_v3_0_2001_exactsym_wkd16_rl12",
-    "thunder_jump_v0_0_17",
-    "thunder_runjump_v0_0_18",
+    "thunder_jump_v0_0_19",
+    "thunder_runjump_v0_0_19",
     "thunder_elbow_v0_2_5_m3501",
     "height_th3f11",
     "thunder_backflip_v5_gyro",
@@ -317,7 +317,7 @@ def main() -> int:
 |---|---|---|
 | `{bs_tar_name}` | `bin/doso-brainstem`, `bin/doso-cli`, `data/gestures/{{index,library}}.json`, `manifest.json`, `release.json`, `SHA256SUMS` | `{bs_tar_sha}` |
 | `{gestures_tar_name}` | 35 onboard gestures (`data/gestures/{{index,library}}.json`, LF) | `{gestures_tar_sha}` |
-| `{models_tar_name}` | 10 active RL policy packages (`flat_w5`, `thunder_locomotion_v0_0_8b_m1500` [default], `thunder_climb_v2_7c_m1751`, `thunder_handstand_v3_0_2001_exactsym_wkd16_rl12`, `thunder_jump_v0_0_17`, `thunder_runjump_v0_0_18`, `thunder_elbow_v0_2_5_m3501`, `height_th3f11`, `thunder_backflip_v5_gyro`, `recovery_v0_0_2_m2501`) | `{models_tar_sha}` |
+| `{models_tar_name}` | 10 active RL policy packages (`flat_w5`, `thunder_locomotion_v0_0_8b_m1500` [default], `thunder_climb_v2_7c_m1751`, `thunder_handstand_v3_0_2001_exactsym_wkd16_rl12`, `thunder_jump_v0_0_19`, `thunder_runjump_v0_0_19`, `thunder_elbow_v0_2_5_m3501`, `height_th3f11`, `thunder_backflip_v5_gyro`, `recovery_v0_0_2_m2501`) | `{models_tar_sha}` |
 {policy_notes_rows}| `SHA256SUMS.txt` | Top-level archive checksums | — |
 
 ### Embedded Binary Checksums

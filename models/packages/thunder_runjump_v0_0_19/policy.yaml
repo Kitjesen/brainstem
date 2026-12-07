@@ -1,13 +1,13 @@
 schema_version: 2
-name: thunder_jump_v0_0_17
-description: Thunder V5 (49.15 kg) v0.0.17 Half-Load ([45,65,65] Nm) + 200Hz Dynamic
-  Kp/Kd Cat-Paw Cushion Jump (<=1,550W, mu>=0.28)
+name: thunder_runjump_v0_0_19
+description: Thunder V5 (49.15 kg) v0.0.19 RunJump (0..2.2 m/s) 30A(1200W)/900W Constant-Power
+  Long-Stroke + Dynamic Kp/Kd
 kind: locomotion
 robot: thunder_v4
 joint_order: thunder_leg_major
 model:
   file: model.onnx
-  sha256: a2c618551a73cab754cc0140589cdfef5642109481d08dbddf12bc26818e291d
+  sha256: a1cf6744b40bd37ec5441a46348808d5b1876c312cc473b2829b03616732db8c
   step_dt_s: 0.02
 kinematics:
   standing_pose:
@@ -134,7 +134,7 @@ gains:
     calf: 8.0
     wheel: 5.0
 command_limits:
-  vx_max: 0.66
+  vx_max: 2.2
   vy_max: 0.4
   yaw_max: 1.0
   forward_min: 0.0
@@ -143,17 +143,31 @@ command_limits:
 capabilities:
   joystick_jump:
     duration_s: 1.6
-    max_dx_m: 0.66
-    max_dy_m: 0.4
-    cooldown_s: 1.5
+    max_dx_m: 2.2
+    max_dy_m: 0.2
+    cooldown_s: 1.2
     entry_settle_ticks: 25
     min_upright_cos: 0.9
     max_abs_roll_gy: 0.22
-    rolling_cruise: false
+    rolling_cruise: true
     dynamic_landing_impedance: true
+    landing_kp:
+    - 68.0
+    - 44.0
+    - 44.0
+    landing_kd:
+    - 8.5
+    - 9.8
+    - 9.8
+    landing_phase_window:
+    - 0.34
+    - 0.42
+    - 0.58
+    - 0.74
     axis_torque_caps_nm:
     - 45.0
     - 65.0
     - 65.0
-    regen_power_cap_w: 1550.0
-    regen_joint_cap_w: 480.0
+    regen_power_cap_w: 900.0
+    regen_joint_cap_w: 340.0
+    motor_power_cap_w: 1200.0

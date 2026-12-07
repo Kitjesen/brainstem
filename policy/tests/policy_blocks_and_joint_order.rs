@@ -589,21 +589,72 @@ fn thunder_backflip_v5_gyro_590d_package_passes_rust_ort_and_golden_gate() {
 }
 
 #[test]
-fn thunder_jump_v017_and_runjump_v018_packages_pass_rust_ort_and_golden_gate() {
+fn thunder_jump_and_runjump_v019_packages_pass_rust_ort_and_golden_gate() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let bundled_root = manifest_dir
+        .parent()
+        .unwrap()
+        .join("models")
+        .join("packages");
     let deploy_root = manifest_dir
         .parent()
         .and_then(|p| p.parent())
         .map(|p| p.join("reinfore").join("deploy_packages"))
         .unwrap_or_default();
 
-    for (dir_name, expect_rolling, expect_max_dx, expect_pmot, expect_preg) in [
+    // Bundled canonical v0.0.19 packages MUST exist and pass Rust ORT + Golden Gate.
+    for (dir_name, expect_rolling, expect_max_dx) in [
+        ("thunder_jump_v0_0_19", false, 0.66_f64),
+        ("thunder_runjump_v0_0_19", true, 2.2_f64),
+    ] {
+        let pkg_dir = bundled_root.join(dir_name);
+        let pkg = LoadedPolicyPackage::load_from_dir(&pkg_dir)
+            .unwrap_or_else(|e| panic!("bundled {dir_name} failed Rust ORT / Golden gate: {e:#}"));
+        let m = pkg.graph.manifest();
+        assert_eq!(m.inputs[0].total_dim(), 255);
+        let jj = m
+            .capabilities
+            .joystick_jump
+            .expect("joystick_jump capability required");
+        assert_eq!(jj.is_rolling_cruise(), expect_rolling);
+        assert!((jj.max_dx_m - expect_max_dx).abs() < 1e-6);
+        assert!(jj.dynamic_landing_impedance);
+        assert_eq!(jj.landing_kp, [68.0, 44.0, 44.0]);
+        assert_eq!(jj.landing_kd, [8.5, 9.8, 9.8]);
+        assert_eq!(jj.landing_phase_window, [0.34, 0.42, 0.58, 0.74]);
+        assert_eq!(jj.axis_torque_caps_nm, Some([45.0, 65.0, 65.0]));
+        assert_eq!(jj.motor_power_cap_w, Some(1_200.0));
+        assert!((jj.regen_power_cap_w - 900.0).abs() < 1e-6);
+        assert!((jj.regen_joint_cap_w - 340.0).abs() < 1e-6);
+        assert!(
+            pkg.report.golden_steps_checked >= 5,
+            "{dir_name}: expected >=5 golden steps, checked {}",
+            pkg.report.golden_steps_checked
+        );
+        assert!(
+            pkg.report.golden_max_abs_err < 1e-4,
+            "{dir_name}: golden err {} exceeded 1e-4",
+            pkg.report.golden_max_abs_err
+        );
+        println!(
+            "[PASS] bundled {dir_name} rolling={} total_dim={} golden_steps={} max_err={:.3e} sha256={}",
+            jj.is_rolling_cruise(),
+            m.inputs[0].total_dim(),
+            pkg.report.golden_steps_checked,
+            pkg.report.golden_max_abs_err,
+            pkg.report.sha256
+        );
+    }
+
+    // Also validate sibling archived v0.0.17/v0.0.18 packages when present locally.
+    for (dir_name, expect_rolling, expect_max_dx, expect_pmot, expect_preg, expect_pjnt) in [
         (
             "thunder_jump_v0_0_17",
             false,
             0.66_f64,
             1_400.0_f64,
             1_200.0_f64,
+            420.0_f64,
         ),
         (
             "thunder_runjump_v0_0_18",
@@ -611,6 +662,7 @@ fn thunder_jump_v017_and_runjump_v018_packages_pass_rust_ort_and_golden_gate() {
             2.0_f64,
             1_200.0_f64,
             1_200.0_f64,
+            420.0_f64,
         ),
     ] {
         let pkg_dir = deploy_root.join(dir_name);
@@ -628,27 +680,73 @@ fn thunder_jump_v017_and_runjump_v018_packages_pass_rust_ort_and_golden_gate() {
         assert_eq!(jj.is_rolling_cruise(), expect_rolling);
         assert!((jj.max_dx_m - expect_max_dx).abs() < 1e-6);
         assert!(jj.dynamic_landing_impedance);
+        assert_eq!(jj.landing_kp, [68.0, 44.0, 44.0]);
+        assert_eq!(jj.landing_kd, [8.5, 9.8, 9.8]);
+        assert_eq!(jj.landing_phase_window, [0.34, 0.42, 0.58, 0.74]);
         assert_eq!(jj.axis_torque_caps_nm, Some([45.0, 65.0, 65.0]));
         assert_eq!(jj.motor_power_cap_w, Some(expect_pmot));
         assert!((jj.regen_power_cap_w - expect_preg).abs() < 1e-6);
-        assert!((jj.regen_joint_cap_w - 420.0).abs() < 1e-6);
-        assert!(
-            pkg.report.golden_steps_checked >= 5,
-            "{dir_name}: expected >=5 golden steps, checked {}",
-            pkg.report.golden_steps_checked
-        );
-        assert!(
-            pkg.report.golden_max_abs_err < 1e-4,
-            "{dir_name}: golden err {} exceeded 1e-4",
-            pkg.report.golden_max_abs_err
-        );
-        println!(
-            "[PASS] {dir_name} rolling={} total_dim={} golden_steps={} max_err={:.3e} sha256={}",
-            jj.is_rolling_cruise(),
-            m.inputs[0].total_dim(),
-            pkg.report.golden_steps_checked,
-            pkg.report.golden_max_abs_err,
-            pkg.report.sha256
-        );
+        assert!((jj.regen_joint_cap_w - expect_pjnt).abs() < 1e-6);
+        assert!(pkg.report.golden_steps_checked >= 5);
+        assert!(pkg.report.golden_max_abs_err < 1e-4);
     }
+}
+
+#[test]
+fn joystick_jump_landing_gains_and_window_validate_in_manifest() {
+    let base_yaml = |extra: &str| {
+        format!(
+            r#"
+schema_version: 2
+name: jj_landing_cfg_test
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: "mock.onnx"
+inputs:
+  - tensor: obs
+    obs:
+      - gravity
+      - ang_vel
+      - dof_pos_12
+      - dof_vel_16
+      - last_action
+    tail_obs:
+      - cmd_joystick_jump
+outputs:
+  action_tensor: actions
+action_decode:
+  scale_per_group: [0.15, 0.5, 0.5, 5.0]
+gains:
+  kp: {{ hip: 90.0, thigh: 90.0, calf: 90.0 }}
+  kd: {{ hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }}
+capabilities:
+  joystick_jump:
+    dynamic_landing_impedance: true
+{extra}
+"#
+        )
+    };
+
+    // Valid custom gains & window
+    let ok = PolicyManifest::from_yaml_str(&base_yaml(
+        "    landing_kp: [62.0, 40.0, 42.0]\n    landing_kd: [8.0, 10.5, 10.0]\n    landing_phase_window: [0.30, 0.40, 0.60, 0.78]",
+    ))
+    .expect("valid custom landing gains must parse & validate");
+    let jj = ok.capabilities.joystick_jump.unwrap();
+    assert_eq!(jj.landing_kp, [62.0, 40.0, 42.0]);
+    assert_eq!(jj.landing_kd, [8.0, 10.5, 10.0]);
+    assert_eq!(jj.landing_phase_window, [0.30, 0.40, 0.60, 0.78]);
+
+    // Invalid Kp (< 10.0) rejected
+    assert!(
+        PolicyManifest::from_yaml_str(&base_yaml("    landing_kp: [5.0, 44.0, 44.0]")).is_err()
+    );
+    // Invalid Kd (> 20.0) rejected
+    assert!(PolicyManifest::from_yaml_str(&base_yaml("    landing_kd: [8.5, 25.0, 9.8]")).is_err());
+    // Non-monotonic phase window rejected
+    assert!(PolicyManifest::from_yaml_str(&base_yaml(
+        "    landing_phase_window: [0.42, 0.34, 0.58, 0.74]"
+    ))
+    .is_err());
 }
