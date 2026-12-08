@@ -2257,7 +2257,11 @@ async fn hot_deploy_overwrite_active_refused_and_activation_failure_rolls_back_s
     {
         let guard = shared.lock_engine();
         assert_eq!(
-            guard.policies.slots().get("custom_slot").map(String::as_str),
+            guard
+                .policies
+                .slots()
+                .get("custom_slot")
+                .map(String::as_str),
             Some("custom_v1")
         );
         assert!(guard.policies.get("custom_v1").is_some());
@@ -2293,7 +2297,13 @@ async fn local_status_grpc_serves_readonly_queries_and_rejects_mutations() {
         .await
         .unwrap();
     assert_eq!(
-        client.get_voltage(()).await.unwrap().into_inner().values.len(),
+        client
+            .get_voltage(())
+            .await
+            .unwrap()
+            .into_inner()
+            .values
+            .len(),
         NUM_JOINTS
     );
     assert_eq!(

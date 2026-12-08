@@ -1555,5 +1555,7 @@ fn socketcan_preserves_faults_while_enabled_merges_error_bits_and_retries_stale_
     let mut probe_tx = Vec::new();
     let _ = core_unseen.sample_proprio_step(3_500_000, |f| probe_tx.push(f));
     let expected_rpt = RsEvent::set_reporting(1, true).encode().unwrap();
-    assert!(probe_tx.iter().any(|f| f.leg == LegId::Fr && f.frame == expected_rpt));
+    assert!(probe_tx
+        .iter()
+        .any(|f| f.leg == LegId::Fr && f.frame == expected_rpt));
 }

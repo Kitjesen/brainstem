@@ -40,6 +40,11 @@ fn all_four_real_onnx_models_match_dart_brainstem_goldens_to_1e_5() {
             "{pkg_name} max_abs_err={:.3e} exceeded 1e-5!",
             loaded.report.golden_max_abs_err
         );
+        assert_eq!(
+            loaded.graph.manifest().kinematics.sitting_pose,
+            [0.0; 16],
+            "{pkg_name} sitting_pose must stay flat-prone [0.0; 16]"
+        );
 
         // Verify zero-risk Shadow Mode evaluator runs 20 frames cleanly
         let dummy_frames = vec![ProprioFrame::default(); 20];

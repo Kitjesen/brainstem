@@ -539,7 +539,11 @@ impl SocketCanCore {
                 for idx in 0..NUM_JOINTS {
                     let j = &self.joints[idx];
                     if !j.online && now_us >= self.offline_report_next_us[idx] {
-                        let interval_us = if j.last_seen_us > 0 { 500_000 } else { 1_000_000 };
+                        let interval_us = if j.last_seen_us > 0 {
+                            500_000
+                        } else {
+                            1_000_000
+                        };
                         self.offline_report_next_us[idx] = now_us.saturating_add(interval_us);
                         let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
                         if let Ok(frame) = RsEvent::set_reporting(can_id, true).encode() {

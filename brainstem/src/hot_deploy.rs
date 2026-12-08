@@ -1046,7 +1046,10 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
     let (core, battery_alert, low_voltage_lockout) = if let Some(res) = locked_result {
         res
     } else {
-        let proprio = state.shared.latest_proprio_nonblocking().unwrap_or_default();
+        let proprio = state
+            .shared
+            .latest_proprio_nonblocking()
+            .unwrap_or_default();
         let online_mask = proprio.online_mask();
         let imu_fresh = proprio.imu.online
             && now.saturating_sub(proprio.imu.timestamp_us)
@@ -1173,14 +1176,16 @@ async fn handle_push_policy(
     let t0 = Instant::now();
     // serde_yaml parses standard JSON payloads natively (JSON is a subset of YAML 1.2).
     // Offload YAML parsing and Base64 decoding onto the blocking pool.
-    let parsed_res = tokio::task::spawn_blocking(move || -> std::result::Result<(PushPolicyRequest, Vec<u8>), String> {
-        let req: PushPolicyRequest =
-            serde_yaml::from_slice(&body).map_err(|e| format!("invalid request payload: {e}"))?;
-        let onnx_bytes = B64
-            .decode(req.onnx_base64.trim())
-            .map_err(|e| format!("invalid base64 ONNX: {e}"))?;
-        Ok((req, onnx_bytes))
-    })
+    let parsed_res = tokio::task::spawn_blocking(
+        move || -> std::result::Result<(PushPolicyRequest, Vec<u8>), String> {
+            let req: PushPolicyRequest = serde_yaml::from_slice(&body)
+                .map_err(|e| format!("invalid request payload: {e}"))?;
+            let onnx_bytes = B64
+                .decode(req.onnx_base64.trim())
+                .map_err(|e| format!("invalid base64 ONNX: {e}"))?;
+            Ok((req, onnx_bytes))
+        },
+    )
     .await;
 
     let (req, onnx_bytes) = match parsed_res {
@@ -1596,26 +1601,27 @@ async fn handle_rollback_policy(
         return down.into_response();
     }
 
-    let req: RollbackRequest =
-        match tokio::task::spawn_blocking(move || serde_yaml::from_slice::<RollbackRequest>(&body))
-            .await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                return json_resp(
-                    StatusCode::BAD_REQUEST,
-                    serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
-                )
-                .into_response();
-            }
-            Err(e) => {
-                return json_resp(
+    let req: RollbackRequest = match tokio::task::spawn_blocking(move || {
+        serde_yaml::from_slice::<RollbackRequest>(&body)
+    })
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+            )
+            .into_response();
+        }
+        Err(e) => {
+            return json_resp(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     serde_json::json!({ "ok": false, "error": format!("decode worker join failed: {e}") }).to_string(),
                 )
                 .into_response();
-            }
-        };
+        }
+    };
     let _persist_guard = state.persist_lock.lock().await;
     let (restored, active_after, slots_snapshot, previous_slots_snapshot) = {
         let mut guard = state

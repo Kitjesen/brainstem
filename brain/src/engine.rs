@@ -864,7 +864,9 @@ impl BrainEngine {
             || self.external.active
             || self.is_jump_active()
         {
-            bail!("Policy rollback refused during shutdown, Recovery, ExternalControl, or MotionJump");
+            bail!(
+                "Policy rollback refused during shutdown, Recovery, ExternalControl, or MotionJump"
+            );
         }
         let affects_active = slot == "recovery"
             || self
@@ -872,7 +874,8 @@ impl BrainEngine {
                 .slots()
                 .get(slot)
                 .is_some_and(|cur| cur == self.policies.active_name());
-        if affects_active && (self.fsm != FsmState::Grounded || self.safety.motor_output_enabled()) {
+        if affects_active && (self.fsm != FsmState::Grounded || self.safety.motor_output_enabled())
+        {
             bail!("Active policy rollback requires Grounded state and disabled motors");
         }
         let prev = self.policies.rollback_slot(slot)?;
@@ -1185,8 +1188,7 @@ impl BrainEngine {
             }
             if self.height.supported {
                 self.height.anchor_height(self.height.max_m);
-                self.height
-                    .start_handover(hold_pose, stand_kp, stand_kd);
+                self.height.start_handover(hold_pose, stand_kp, stand_kd);
             }
             self.fsm = FsmState::Standing;
             tracing::info!("Recovery exited cleanly from Standing -> handed over to Standing");
@@ -1202,7 +1204,10 @@ impl BrainEngine {
         {
             self.recovery.exit(token)?;
             self.enter_damp();
-            tracing::info!(?phase, "Recovery exited during active motion -> cushioned Damping");
+            tracing::info!(
+                ?phase,
+                "Recovery exited during active motion -> cushioned Damping"
+            );
         } else {
             let _ = self.disable_motors(false);
             self.recovery.exit(token)?;
@@ -2862,7 +2867,15 @@ impl BrainEngine {
                     self.last_commanded_kp = kp;
                     self.last_commanded_kd = kd;
                     if is_policy_tick {
-                        self.record_history(now_us, &proprio, prev_action, pose, kp, kd, Vec::new());
+                        self.record_history(
+                            now_us,
+                            &proprio,
+                            prev_action,
+                            pose,
+                            kp,
+                            kd,
+                            Vec::new(),
+                        );
                     }
                 } else if is_policy_tick {
                     self.record_history(
@@ -2947,8 +2960,9 @@ impl BrainEngine {
                             }
                             Ok(None) => {
                                 if self.recovery.phase() == RecoveryPhase::Failed {
-                                    self.recovery
-                                        .set_motor_disable_confirmed(self.hal.motor_disable_confirmed());
+                                    self.recovery.set_motor_disable_confirmed(
+                                        self.hal.motor_disable_confirmed(),
+                                    );
                                 }
                             }
                             Err(err) => {
@@ -2958,7 +2972,8 @@ impl BrainEngine {
                                     self.recovery.abort_to_failed(false);
                                 } else {
                                     let _ = self.safety.disable_motors(self.hal.as_mut(), false);
-                                    self.recovery.abort_to_failed(self.hal.motor_disable_confirmed());
+                                    self.recovery
+                                        .abort_to_failed(self.hal.motor_disable_confirmed());
                                 }
                             }
                         }
@@ -3293,9 +3308,8 @@ impl BrainEngine {
                                             .active()
                                             .map(|pkg| pkg.graph.manifest().kinematics.clone())
                                         {
-                                            let sit_target =
-                                                JointVec16(kinematics.sitting_pose)
-                                                    .discard_wheels();
+                                            let sit_target = JointVec16(kinematics.sitting_pose)
+                                                .discard_wheels();
                                             self.begin_sit_down_from(
                                                 sit_start,
                                                 sit_target,
@@ -3304,8 +3318,7 @@ impl BrainEngine {
                                         } else {
                                             self.fsm = FsmState::Standing;
                                         }
-                                    } else if let Some(flip_target) =
-                                        pending_stance_flip_to.take()
+                                    } else if let Some(flip_target) = pending_stance_flip_to.take()
                                     {
                                         let dir = self
                                             .policies
@@ -4390,18 +4403,17 @@ impl BrainEngine {
                     match pkg.step(&ctx) {
                         Ok(out) => {
                             obs_vec = pkg.graph.packed_input_f64(0).to_vec();
-                            let mut blended = if self.broadjump.active_step.is_some()
-                                || self.handstand_cmd
-                            {
-                                out.target_action
-                            } else {
-                                blend_walk_entry(
-                                    &entry_pose,
-                                    &out.target_action,
-                                    entry_frame,
-                                    WALK_ENTRY_BLEND_FRAMES,
-                                )
-                            };
+                            let mut blended =
+                                if self.broadjump.active_step.is_some() || self.handstand_cmd {
+                                    out.target_action
+                                } else {
+                                    blend_walk_entry(
+                                        &entry_pose,
+                                        &out.target_action,
+                                        entry_frame,
+                                        WALK_ENTRY_BLEND_FRAMES,
+                                    )
+                                };
                             for i in 0..NUM_JOINTS {
                                 blended.0[i] = blended.0[i].clamp(lower[i], upper[i]);
                             }
@@ -4443,7 +4455,13 @@ impl BrainEngine {
                                 Self::extract_cmd_vectors(&dispatched);
                             self.maybe_log_trace10(&proprio, &hist_pose, &hist_kp, &hist_kd);
                             self.record_history(
-                                now_us, &proprio, prev_action, hist_pose, hist_kp, hist_kd, obs_vec,
+                                now_us,
+                                &proprio,
+                                prev_action,
+                                hist_pose,
+                                hist_kp,
+                                hist_kd,
+                                obs_vec,
                             );
                         }
                         Err(_) => {
@@ -9464,7 +9482,9 @@ gains:
         )
         .unwrap();
         engine.register_policy(rec_pkg, Some("recovery")).unwrap();
-        let rtok = engine.recovery_enter("op-check", t_ext_exit + 5_000).unwrap();
+        let rtok = engine
+            .recovery_enter("op-check", t_ext_exit + 5_000)
+            .unwrap();
         engine
             .recovery_enable_motors(&rtok, t_ext_exit + 10_000)
             .unwrap();
@@ -9549,7 +9569,9 @@ gains:
             repo_root().join("models/packages/thunder_elbow_v0_2_5"),
         )
         .unwrap();
-        flip_engine.register_policy(elbow_pkg, Some("elbow")).unwrap();
+        flip_engine
+            .register_policy(elbow_pkg, Some("elbow"))
+            .unwrap();
         let t_flip = 200_000u64;
         flip_engine.step_with_inputs(
             standing_proprio(t_flip, 52.0, 30.0),
@@ -9762,7 +9784,11 @@ capabilities:
 
         let make_renamed = |raw_yaml: &str, bytes: &[u8], new_name: &str| {
             let m = doso_policy::PolicyManifest::from_yaml_str(raw_yaml).unwrap();
-            let yaml = raw_yaml.replacen(&format!("name: {}", m.name), &format!("name: {new_name}"), 1);
+            let yaml = raw_yaml.replacen(
+                &format!("name: {}", m.name),
+                &format!("name: {new_name}"),
+                1,
+            );
             LoadedPolicyPackage::load_and_verify(&yaml, bytes, None, None).unwrap()
         };
 
@@ -9774,10 +9800,16 @@ capabilities:
             },
         );
         engine
-            .register_policy(make_renamed(&flat_yaml, &flat_onnx, "flat_v1"), Some("flat"))
+            .register_policy(
+                make_renamed(&flat_yaml, &flat_onnx, "flat_v1"),
+                Some("flat"),
+            )
             .unwrap();
         engine
-            .register_policy(make_renamed(&flat_yaml, &flat_onnx, "flat_v2"), Some("flat"))
+            .register_policy(
+                make_renamed(&flat_yaml, &flat_onnx, "flat_v2"),
+                Some("flat"),
+            )
             .unwrap();
         engine
             .register_policy(

@@ -126,11 +126,7 @@ fn fallback_systemd_notify(cfg: &WatchdogConfig, state: &str) -> Result<()> {
                 if let Some(mut stderr) = child.stderr.take() {
                     let _ = std::io::Read::read_to_string(&mut stderr, &mut err_buf);
                 }
-                bail!(
-                    "{} failed ({status}): {}",
-                    cfg.notify_bin,
-                    err_buf.trim()
-                );
+                bail!("{} failed ({status}): {}", cfg.notify_bin, err_buf.trim());
             }
             return Ok(());
         }

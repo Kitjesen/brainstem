@@ -950,8 +950,10 @@ impl InferenceBackend for OrtDynamicMultiBackend {
                         bail!("ORT output tensor {} is null", o);
                     }
                     let mut is_tensor: c_int = 0;
-                    let is_t_st =
-                        Self::slot::<IsTensorFn>(api_table, SLOT_IS_TENSOR)(out_val, &mut is_tensor);
+                    let is_t_st = Self::slot::<IsTensorFn>(api_table, SLOT_IS_TENSOR)(
+                        out_val,
+                        &mut is_tensor,
+                    );
                     Self::check_status(api_table, is_t_st, "IsTensor")?;
                     if is_tensor == 0 {
                         bail!("ORT output {} is not a tensor OrtValue", o);

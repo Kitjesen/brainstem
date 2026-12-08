@@ -1646,7 +1646,8 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
             for (name, leg_idx) in targets {
                 match open_raw_bus(args.backend, &name, leg_idx) {
                     Ok(mut raw_bus) => {
-                        match run_scan_bus(raw_bus.as_mut(), min_id, max_id, delay_ms, !no_version) {
+                        match run_scan_bus(raw_bus.as_mut(), min_id, max_id, delay_ms, !no_version)
+                        {
                             Ok(found) => {
                                 for item in found {
                                     total += 1;
