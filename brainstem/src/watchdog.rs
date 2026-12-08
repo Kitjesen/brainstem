@@ -108,20 +108,39 @@ fn fallback_systemd_notify(cfg: &WatchdogConfig, state: &str) -> Result<()> {
     use anyhow::Context;
 
     let args = build_systemd_notify_args(std::process::id(), state);
-    let output = std::process::Command::new(&cfg.notify_bin)
+    let mut child = std::process::Command::new(&cfg.notify_bin)
         .env("NOTIFY_SOCKET", &cfg.notify_socket)
         .args(&args)
-        .output()
-        .with_context(|| format!("failed to execute fallback {}", cfg.notify_bin))?;
-    if !output.status.success() {
-        bail!(
-            "{} failed ({}): {}",
-            cfg.notify_bin,
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn fallback {}", cfg.notify_bin))?;
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("failed waiting for systemd-notify fallback")?
+        {
+            if !status.success() {
+                let mut err_buf = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut stderr, &mut err_buf);
+                }
+                bail!(
+                    "{} failed ({status}): {}",
+                    cfg.notify_bin,
+                    err_buf.trim()
+                );
+            }
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{} timed out after 1.5s", cfg.notify_bin);
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
 }
 
 pub fn default_sd_notify(cfg: &WatchdogConfig, state: &str) -> Result<()> {
@@ -130,11 +149,11 @@ pub fn default_sd_notify(cfg: &WatchdogConfig, state: &str) -> Result<()> {
         match try_unix_datagram(&cfg.notify_socket, state) {
             Ok(()) => Ok(()),
             Err(dgram_err) => {
-                tracing::debug!(
+                warn!(
                     error = %dgram_err,
                     socket = %cfg.notify_socket,
                     fallback = %cfg.notify_bin,
-                    "UnixDatagram sd_notify failed; falling back to systemd-notify binary"
+                    "UnixDatagram sd_notify failed; falling back to systemd-notify binary (under non-root NotifyAccess=main, child PID may be ignored by systemd)"
                 );
                 fallback_systemd_notify(cfg, state)
             }

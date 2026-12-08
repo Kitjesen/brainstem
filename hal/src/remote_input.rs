@@ -867,6 +867,7 @@ mod linux_reader {
             mut on_frame: impl FnMut(&[u16; 16], u8, YunZhuoWireProtocol),
         ) -> Option<SerialMode> {
             let mut decoded_any = false;
+            let was_locked = self.locked;
             match self.mode {
                 SerialMode::Subs115200_8N1 => {
                     self.subs_decoder
@@ -883,8 +884,8 @@ mod linux_reader {
 
             if decoded_any {
                 self.first_unmatched_rx = None;
-                if !self.locked {
-                    self.locked = true;
+                self.locked = true;
+                if !was_locked {
                     tracing::info!(
                         protocol = self.mode.label(),
                         "Yunzhuo serial protocol locked"
@@ -1142,7 +1143,7 @@ mod linux_reader {
             unsafe {
                 let fd = libc::open(
                     c_path.as_ptr(),
-                    libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK,
+                    libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
                 );
                 if fd < 0 {
                     return Err(std::io::Error::last_os_error());
@@ -1189,7 +1190,12 @@ mod linux_reader {
                 let Ok(c_path) = CString::new(path.as_str()) else {
                     continue;
                 };
-                let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+                let fd = unsafe {
+                    libc::open(
+                        c_path.as_ptr(),
+                        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                };
                 if fd >= 0 {
                     return (fd, Some(path));
                 }

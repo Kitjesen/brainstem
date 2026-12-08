@@ -8,7 +8,7 @@ use crate::brainstem_grpc::SharedBrain;
 
 fn emergency_disable_motors_with_attempts(shared: &SharedBrain, attempts: usize) -> bool {
     let mut guard_opt = None;
-    for _ in 0..attempts {
+    for attempt in 0..attempts {
         match shared.engine.try_lock() {
             Ok(guard) => {
                 guard_opt = Some(guard);
@@ -19,7 +19,9 @@ fn emergency_disable_motors_with_attempts(shared: &SharedBrain, attempts: usize)
                 break;
             }
             Err(TryLockError::WouldBlock) => {
-                std::thread::sleep(Duration::from_micros(250));
+                if attempt + 1 < attempts {
+                    std::thread::sleep(Duration::from_micros(250));
+                }
             }
         }
     }
@@ -65,7 +67,7 @@ pub fn install_panic_motor_kill_hook(shared: Arc<SharedBrain>) {
                 let _ = std::thread::Builder::new()
                     .name("doso-panic-kill".into())
                     .spawn(move || {
-                        let _ = emergency_disable_motors_with_attempts(&deferred, 400);
+                        let _ = emergency_disable_motors_with_attempts(&deferred, 4000);
                     });
             }
             eprintln!(

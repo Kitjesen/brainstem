@@ -97,8 +97,8 @@ impl Default for RecoveryRuntime {
 }
 
 impl RecoveryRuntime {
-    pub const LEASE_TIMEOUT_US: u64 = 300_000;
-    pub const UPRIGHT_REQUIRED_TICKS: usize = 25;
+    pub const LEASE_TIMEOUT_US: u64 = 1_500_000;
+    pub const UPRIGHT_REQUIRED_TICKS: usize = 15;
     pub const RECOVERING_TIMEOUT_TICKS: usize = 500;
     pub const BALANCED_HOLD_TICKS: usize = 15;
     pub const LOWERING_TICKS: usize = 50;
@@ -281,10 +281,17 @@ impl RecoveryRuntime {
         }
     }
 
+    pub fn set_motor_disable_confirmed(&mut self, confirmed: bool) {
+        self.motor_disable_confirmed = confirmed;
+    }
+
+    pub fn hold_pose(&self) -> JointVec16 {
+        self.hold_pose
+    }
+
     pub fn cancel(&mut self, token: &str) -> Result<()> {
         self.verify_token(token)?;
         self.phase = RecoveryPhase::Failed;
-        self.motor_disable_confirmed = true;
         Ok(())
     }
 
@@ -319,7 +326,6 @@ impl RecoveryRuntime {
         }
         if now_us >= self.expires_us {
             self.phase = RecoveryPhase::Failed;
-            self.motor_disable_confirmed = true;
             bail!("Recovery session heartbeat expired");
         }
 
@@ -347,7 +353,6 @@ impl RecoveryRuntime {
             RecoveryPhase::Recovering => {
                 if self.recovering_ticks >= Self::RECOVERING_TIMEOUT_TICKS {
                     self.phase = RecoveryPhase::Failed;
-                    self.motor_disable_confirmed = true;
                     bail!(
                         "Recovery timed out after {} ticks (10s)",
                         Self::RECOVERING_TIMEOUT_TICKS
@@ -365,7 +370,6 @@ impl RecoveryRuntime {
                     Ok(out) => out,
                     Err(e) => {
                         self.phase = RecoveryPhase::Failed;
-                        self.motor_disable_confirmed = true;
                         return Err(e);
                     }
                 };
@@ -377,9 +381,8 @@ impl RecoveryRuntime {
                 self.hold_pose = target.discard_wheels();
                 self.recovering_ticks += 1;
 
-                // Upright stability check: `-projected_gravity[2] >= 0.94` and `gyro_norm_sq <= 0.04` for 25 consecutive ticks.
                 let gyro_norm_sq: f64 = proprio.imu.gyro_rad_s.iter().map(|w| w * w).sum();
-                let upright = (-proprio.imu.projected_gravity[2]) >= 0.94 && gyro_norm_sq <= 0.04;
+                let upright = (-proprio.imu.projected_gravity[2]) >= 0.88 && gyro_norm_sq <= 0.25;
                 if upright {
                     self.upright_ticks += 1;
                     if self.upright_ticks >= Self::UPRIGHT_REQUIRED_TICKS {
@@ -387,7 +390,7 @@ impl RecoveryRuntime {
                         self.phase_ticks = 0;
                     }
                 } else {
-                    self.upright_ticks = 0;
+                    self.upright_ticks = self.upright_ticks.saturating_sub(1);
                 }
                 Ok(Some(MitCmd16::from_action_and_gains(
                     &target, &rec_kp, &rec_kd,

@@ -204,7 +204,7 @@ mod linux_reader {
             unsafe {
                 let fd = libc::open(
                     c_path.as_ptr(),
-                    libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK,
+                    libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
                 );
                 if fd < 0 {
                     bail!(
@@ -232,12 +232,12 @@ mod linux_reader {
                 // (VMIN=0 causes Linux n_tty read() to return 0 on empty buffer, mimicking EOF).
                 tty.c_cc[libc::VMIN] = 1;
                 tty.c_cc[libc::VTIME] = 0;
-                libc::tcflush(fd, libc::TCIFLUSH);
                 if libc::tcsetattr(fd, libc::TCSANOW, &tty) != 0 {
                     let err = std::io::Error::last_os_error();
                     libc::close(fd);
                     bail!("tcsetattr({port_path}) failed: {err}");
                 }
+                libc::tcflush(fd, libc::TCIFLUSH);
                 Ok(fd)
             }
         }

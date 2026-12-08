@@ -571,34 +571,48 @@ struct PingMotorRow {
     warning_bits: u32,
 }
 
+#[cfg(test)]
 pub fn run_ping_buses(
     buses: &mut [Option<Box<dyn RawCanBus>>; 4],
     ifaces: &[String; 4],
     timeout_ms: u64,
     allow_partial: bool,
 ) -> Result<usize> {
+    run_ping_buses_with_mode(buses, ifaces, timeout_ms, allow_partial, false)
+}
+
+pub fn run_ping_buses_with_mode(
+    buses: &mut [Option<Box<dyn RawCanBus>>; 4],
+    ifaces: &[String; 4],
+    timeout_ms: u64,
+    allow_partial: bool,
+    force_passive: bool,
+) -> Result<usize> {
     let mut rows: [PingMotorRow; NUM_JOINTS] = std::array::from_fn(|_| PingMotorRow::default());
 
-    // Sniff briefly to see whether active reporting is already running (e.g. doso-brainstem daemon)
-    // so we preserve it on exit instead of silencing an active controller.
-    let mut was_reporting = [false; 4];
+    // Sniff 60ms to see whether active reporting or any motion frame (0x02/0x18) is already
+    // present (e.g. doso-brainstem daemon) so we preserve it without transmitting Type-4/0x04/Type-24.
+    let mut was_reporting = [force_passive; 4];
     for slot in buses.iter_mut() {
         if let Some(bus) = slot.as_deref_mut() {
             let _ = drain_bus_rx(bus);
         }
     }
-    thread::sleep(Duration::from_millis(25));
+    thread::sleep(Duration::from_millis(60));
     for (leg_idx, slot) in buses.iter_mut().enumerate() {
+        if was_reporting[leg_idx] {
+            continue;
+        }
         if let Some(bus) = slot.as_deref_mut() {
             for ev in drain_bus_rx(bus) {
-                if matches!(ev, RsDecodedState::Motion(m) if m.is_report) {
+                if matches!(ev, RsDecodedState::Motion(_)) {
                     was_reporting[leg_idx] = true;
                 }
             }
         }
     }
 
-    // Step 1: Type-0 GetDeviceId + Type-26 GetVersion across all open buses
+    // Step 1: Type-0 GetDeviceId (+ Type-26 GetVersion on idle buses only; active buses skip 0x04 traffic)
     for (leg_idx, slot) in buses.iter_mut().enumerate() {
         let Some(bus) = slot.as_deref_mut() else {
             continue;
@@ -611,7 +625,11 @@ pub fn run_ping_buses(
             Duration::from_millis(2),
             Duration::from_millis(120),
         )?;
-        let vers = query_versions_on_bus(bus, &ids, Duration::from_millis(120))?;
+        let vers = if was_reporting[leg_idx] {
+            BTreeMap::new()
+        } else {
+            query_versions_on_bus(bus, &ids, Duration::from_millis(120))?
+        };
         for id in ids {
             let flat = leg_can_to_flat_index(leg, id).unwrap();
             rows[flat].device = devs.get(&id).copied();
@@ -625,16 +643,26 @@ pub fn run_ping_buses(
             continue;
         };
         let pre_active = was_reporting[leg_idx];
+        let mut tx_count = 0usize;
+        let pace_tx = |count: &mut usize| {
+            *count += 1;
+            if count.is_multiple_of(4) {
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
         for id in 1u8..=4u8 {
             if !pre_active {
                 let _ = bus.send(RsEvent::disable(id, false).encode()?);
+                pace_tx(&mut tx_count);
             }
             let _ = bus.send(RsEvent::get_vbus(id).encode()?);
+            pace_tx(&mut tx_count);
         }
         if !pre_active {
             for _ in 0..3 {
                 for id in 1u8..=4u8 {
                     let _ = bus.send(RsEvent::set_reporting(id, true).encode()?);
+                    pace_tx(&mut tx_count);
                 }
             }
         }
@@ -1554,9 +1582,9 @@ pub fn run_joint_jog(
     Ok(())
 }
 
-fn ensure_brainstem_inactive(backend: HwBackendKind) -> Result<()> {
+fn detect_active_brainstem(backend: HwBackendKind) -> Option<&'static str> {
     if matches!(backend, HwBackendKind::Bench) {
-        return Ok(());
+        return None;
     }
     #[cfg(target_os = "linux")]
     {
@@ -1565,17 +1593,28 @@ fn ensure_brainstem_inactive(backend: HwBackendKind) -> Result<()> {
             .status()
         {
             if st.success() {
-                bail!(
-                    "Refusing direct SocketCAN write while doso-brainstem.service is active (run `sudo systemctl stop doso-brainstem.service` first)"
+                return Some(
+                    "Refusing direct SocketCAN/serial access while doso-brainstem.service is active (run `sudo systemctl stop doso-brainstem.service` first)",
                 );
             }
         }
         let admin_addr: std::net::SocketAddr = ([127, 0, 0, 1], 5054).into();
         if std::net::TcpStream::connect_timeout(&admin_addr, Duration::from_millis(100)).is_ok() {
-            bail!(
-                "Refusing direct SocketCAN write while a local doso-brainstem instance is listening on 127.0.0.1:5054 (stop brainstem first)"
+            return Some(
+                "Refusing direct SocketCAN/serial access while a local doso-brainstem instance is listening on 127.0.0.1:5054 (stop brainstem first)",
             );
         }
+    }
+    None
+}
+
+fn is_brainstem_active(backend: HwBackendKind) -> bool {
+    detect_active_brainstem(backend).is_some()
+}
+
+fn ensure_brainstem_inactive(backend: HwBackendKind) -> Result<()> {
+    if let Some(reason) = detect_active_brainstem(backend) {
+        bail!("{reason}");
     }
     Ok(())
 }
@@ -1607,20 +1646,25 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
             for (name, leg_idx) in targets {
                 match open_raw_bus(args.backend, &name, leg_idx) {
                     Ok(mut raw_bus) => {
-                        let found =
-                            run_scan_bus(raw_bus.as_mut(), min_id, max_id, delay_ms, !no_version)?;
-                        for item in found {
-                            total += 1;
-                            println!(
-                                "{:<8} {:<6} {:<18} {:<24} {}",
-                                item.bus,
-                                item.device.can_id,
-                                item.device.mcu_hex(),
-                                item.device.mcu_dart_decimal(),
-                                item.version
-                                    .map(|v| v.display_string())
-                                    .unwrap_or_else(|| "-".to_string())
-                            );
+                        match run_scan_bus(raw_bus.as_mut(), min_id, max_id, delay_ms, !no_version) {
+                            Ok(found) => {
+                                for item in found {
+                                    total += 1;
+                                    println!(
+                                        "{:<8} {:<6} {:<18} {:<24} {}",
+                                        item.bus,
+                                        item.device.can_id,
+                                        item.device.mcu_hex(),
+                                        item.device.mcu_dart_decimal(),
+                                        item.version
+                                            .map(|v| v.display_string())
+                                            .unwrap_or_else(|| "-".to_string())
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("WARN: scan failed on {name}: {e}");
+                            }
                         }
                     }
                     Err(e) => {
@@ -1669,7 +1713,13 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
             if !opened_any {
                 bail!("Failed to open any CAN interface from {:?}", ifaces);
             }
-            run_ping_buses(&mut buses, &ifaces, timeout_ms, allow_partial)?;
+            run_ping_buses_with_mode(
+                &mut buses,
+                &ifaces,
+                timeout_ms,
+                allow_partial,
+                is_brainstem_active(args.backend),
+            )?;
         }
         HwCommand::Param { bus, id, op } => {
             if matches!(op, ParamAction::Set { .. }) {
@@ -1689,16 +1739,32 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
                 let mut single_bus = [Some(raw_bus)];
                 run_clear_fault_buses(&mut single_bus, &ids)?;
             } else {
-                let mut buses: Vec<Option<Box<dyn RawCanBus>>> = ifaces
-                    .iter()
-                    .enumerate()
-                    .map(|(i, iface)| open_raw_bus(args.backend, iface, i as u8).ok())
-                    .collect();
+                let mut buses: Vec<Option<Box<dyn RawCanBus>>> = Vec::with_capacity(ifaces.len());
+                let mut open_failures = Vec::new();
+                for (i, iface) in ifaces.iter().enumerate() {
+                    match open_raw_bus(args.backend, iface, i as u8) {
+                        Ok(b) => buses.push(Some(b)),
+                        Err(e) => {
+                            eprintln!(
+                                "WARN: cannot open {} ({iface}) for clear-fault: {e}",
+                                LegId::from_index(i).unwrap().label()
+                            );
+                            open_failures.push(format!("{iface}: {e}"));
+                            buses.push(None);
+                        }
+                    }
+                }
                 let ids: Vec<u8> = match id {
                     Some(single) => vec![single],
                     None => vec![1, 2, 3, 4],
                 };
                 run_clear_fault_buses(&mut buses, &ids)?;
+                if !open_failures.is_empty() {
+                    bail!(
+                        "Clear-fault skipped failed CAN bus(es): {}",
+                        open_failures.join("; ")
+                    );
+                }
             }
         }
         HwCommand::Joints {
@@ -1706,11 +1772,13 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
             hz,
             continuous,
         } => {
+            ensure_brainstem_inactive(args.backend)?;
             let mut hal = open_hal(args.backend, &ifaces, true)?;
             let _ = hal.disable_motors(false);
             run_joints(hal.as_mut(), &ifaces, count, hz, continuous)?;
         }
         HwCommand::Voltage { samples } => {
+            ensure_brainstem_inactive(args.backend)?;
             let mut hal = open_hal(args.backend, &ifaces, true)?;
             let _ = hal.disable_motors(false);
             run_voltage(hal.as_mut(), &ifaces, samples)?;
@@ -1719,6 +1787,7 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
             threshold_rad,
             timeout_s,
         } => {
+            ensure_brainstem_inactive(args.backend)?;
             let mut hal = open_hal(args.backend, &ifaces, true)?;
             let _ = hal.disable_motors(false);
             run_verify_legs(hal.as_mut(), &ifaces, threshold_rad, timeout_s)?;
@@ -1770,6 +1839,7 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
             count,
             hz,
         } => {
+            ensure_brainstem_inactive(args.backend)?;
             let period = Duration::from_secs_f64((1.0 / hz.clamp(1.0, 100.0)).max(0.01));
             let t0 = Instant::now();
             match args.backend {
@@ -1841,6 +1911,7 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
             count,
             hz,
         } => {
+            ensure_brainstem_inactive(args.backend)?;
             let period = Duration::from_secs_f64((1.0 / hz.clamp(1.0, 100.0)).max(0.01));
             let t0 = Instant::now();
             match args.backend {

@@ -88,7 +88,8 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
         for p in extra_dirs {
             match LoadedPolicyPackage::load_from_dir(&p) {
                 Ok(pkg) => {
-                    let r = engine.register_policy(pkg, None)?;
+                    let (r, prev) = engine.register_package_only(pkg);
+drop(prev);
                     info!(policy = %r.name, warmup_us = r.warmup_last_us, "loaded extra policy package");
                 }
                 Err(e) => {

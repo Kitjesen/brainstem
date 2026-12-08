@@ -142,7 +142,7 @@ def oss_request(
     try:
         url_path = "/" + urllib.parse.quote(clean_key, safe="/-_.~")
         if body_path is not None:
-            conn.putrequest(method, url_path)
+            conn.putrequest(method, url_path, skip_host=True)
             for k, v in headers.items():
                 conn.putheader(k, v)
             conn.endheaders()
@@ -353,9 +353,11 @@ def main() -> int:
     sequence = args.sequence if args.sequence > 0 else max(max_seq + 1, 201)
 
     if existing_same:
-        # Release ID exists with a different artifact hash; keep history immutable by suffixing sequence.
-        release_id = sanitize_release_id(f"{release_id}-s{sequence}")
-        object_key = f"firmware/{channel}/{release_id}/brainstem.tar.gz"
+        raise SystemExit(
+            f"Cloud release {release_id!r} already exists with different sha256 "
+            f"({str(existing_same.get('artifactSha256', ''))[:12]} != {sha256[:12]}). "
+            "Bump the release tag or rebuild the tarball with a matching release_id instead of mutating it."
+        )
 
     changelog = (args.changelog or os.environ.get("DOSO_RELEASE_CHANGELOG") or "").strip()
     if not changelog:

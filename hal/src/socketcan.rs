@@ -17,7 +17,7 @@ use crate::traits::CanBusFrame;
 
 pub const WHEEL_CAN_TIMEOUT_US: u32 = 500_000;
 pub const JOINT_STALE_TIMEOUT_US: u64 = 1_000_000;
-const TYPE21_FAULT_HOLD_US: u64 = 250_000;
+const TYPE21_FAULT_HOLD_US: u64 = 40_000;
 const DISABLE_PENDING_TIMEOUT_US: u64 = 300_000;
 /// Periodic Vbus sweep cadence at idle/normal control (once at boot, then every 2s, or 200ms below 46V).
 pub const VBUS_POLL_INTERVAL_US: u64 = 2_000_000;
@@ -265,7 +265,7 @@ impl SocketCanCore {
             vbus_sweep_remaining: NUM_JOINTS,
             vbus_next_sweep_us: 0,
             vbus_high_rate: false,
-            offline_report_next_us: [0; NUM_JOINTS],
+            offline_report_next_us: [3_000_000; NUM_JOINTS],
             stale_disable_retry_next_us: [0; NUM_JOINTS],
             fault_last_seen_us: [0; NUM_JOINTS],
             seq: 0,
@@ -402,7 +402,9 @@ impl SocketCanCore {
                 if let (Some(flat_idx), Some(v)) =
                     (leg_can_to_flat_index(leg, can_id), value.as_f32())
                 {
-                    self.joints[flat_idx].vbus_v = v;
+                    if v.is_finite() {
+                        self.joints[flat_idx].vbus_v = v;
+                    }
                 }
             }
             RsDecodedState::FirmwareVersion(v) => {
@@ -434,7 +436,12 @@ impl SocketCanCore {
                         );
                     }
                     slot.fault_bits = fault_bits;
-                    slot.error_bits |= folded;
+                    if fault_bits == 0 {
+                        // Clear synthetic Type-21 extension bits (`0x40` overVoltage, `0x80` otherFault)
+                        slot.error_bits &= 0x3F;
+                    } else {
+                        slot.error_bits |= folded;
+                    }
                     self.fault_last_seen_us[flat_idx] = if fault_bits != 0 { now_us } else { 0 };
                     slot.last_seen_us = now_us;
                     slot.online = true;
@@ -528,12 +535,12 @@ impl SocketCanCore {
                         on_tx(CanBusFrame { leg, frame });
                     }
                 }
-                // Auto-recover active reporting for at most 1 previously-seen joint that went stale
+                // Auto-recover active reporting for at most 1 offline joint per tick (500ms if seen before, 1s if powered on after boot)
                 for idx in 0..NUM_JOINTS {
                     let j = &self.joints[idx];
-                    if j.last_seen_us > 0 && !j.online && now_us >= self.offline_report_next_us[idx]
-                    {
-                        self.offline_report_next_us[idx] = now_us.saturating_add(500_000);
+                    if !j.online && now_us >= self.offline_report_next_us[idx] {
+                        let interval_us = if j.last_seen_us > 0 { 500_000 } else { 1_000_000 };
+                        self.offline_report_next_us[idx] = now_us.saturating_add(interval_us);
                         let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
                         if let Ok(frame) = RsEvent::set_reporting(can_id, true).encode() {
                             on_tx(CanBusFrame { leg, frame });
@@ -590,6 +597,10 @@ impl SocketCanCore {
         Ok(out)
     }
 
+    pub fn set_motors_enabled_state(&mut self, enabled: bool) {
+        self.motors_enabled = enabled;
+    }
+
     pub fn disable_motors(&mut self, clear_errors: bool) -> Result<Vec<CanBusFrame>> {
         let was_enabled = self.motors_enabled;
         let was_pending = self.disable_pending;
@@ -598,6 +609,17 @@ impl SocketCanCore {
             self.disable_clear_errors || clear_errors
         } else {
             clear_errors
+        };
+        let had_fault_mask: u16 = if clear_errors {
+            let mut m = 0u16;
+            for (idx, j) in self.joints.iter().enumerate() {
+                if j.error_bits != 0 || j.fault_bits != 0 {
+                    m |= 1u16 << idx;
+                }
+            }
+            m
+        } else {
+            0
         };
         if clear_errors {
             for j in &mut self.joints {
@@ -616,7 +638,8 @@ impl SocketCanCore {
 
         let mut mask = self.pending_disable_mask;
         for (idx, j) in self.joints.iter().enumerate() {
-            if j.online && (j.status_code != 0 || was_enabled) {
+            let prior_fault = (had_fault_mask & (1u16 << idx)) != 0;
+            if j.online && (j.status_code != 0 || was_enabled || prior_fault) {
                 mask |= 1u16 << idx;
             }
         }
@@ -626,12 +649,13 @@ impl SocketCanCore {
             self.disable_pending_since_us = None;
         }
 
+        let effective_clear = self.disable_clear_errors;
         let mut out = Vec::with_capacity(16);
         for leg in LegId::ALL {
             for can_id in 1..=4 {
                 out.push(CanBusFrame {
                     leg,
-                    frame: RsEvent::disable(can_id, clear_errors).encode()?,
+                    frame: RsEvent::disable(can_id, effective_clear).encode()?,
                 });
             }
         }
@@ -1005,6 +1029,7 @@ mod linux_hal {
         remote_reader: Option<LinuxRemoteInputReader>,
         tx_frames: u64,
         tx_dropped: u64,
+        rx_err_counts: [u64; 4],
     }
 
     impl SocketCanHal {
@@ -1053,6 +1078,7 @@ mod linux_hal {
                 remote_reader,
                 tx_frames: 0,
                 tx_dropped: 0,
+                rx_err_counts: [0; 4],
             };
             hal.send_startup_batch(&startup_frames);
             Ok(hal)
@@ -1121,7 +1147,13 @@ mod linux_hal {
             }
             // Pace batches slightly across the 100-frame sequence so hardware CAN TX queues never drop
             for (idx, item) in frames.iter().enumerate() {
-                self.send_raw(item.leg, item.frame);
+                if !self.send_raw_retry_transient(item.leg, item.frame) {
+                    tracing::warn!(
+                        leg = ?item.leg,
+                        frame_idx = idx,
+                        "SocketCAN startup frame dropped after transient TX retries"
+                    );
+                }
                 if idx == 15 || idx == 31 || idx == 47 || idx == 51 || idx == 67 || idx == 83 {
                     thread::sleep(Duration::from_millis(10));
                 }
@@ -1130,7 +1162,11 @@ mod linux_hal {
 
         fn open_one(ifname: &str) -> Result<i32> {
             unsafe {
-                let fd = libc::socket(Self::AF_CAN, Self::SOCK_RAW, Self::CAN_RAW);
+                let fd = libc::socket(
+                    Self::AF_CAN,
+                    Self::SOCK_RAW | libc::SOCK_CLOEXEC,
+                    Self::CAN_RAW,
+                );
                 if fd < 0 {
                     bail!(
                         "socket(AF_CAN) failed for {ifname}: {}",
@@ -1180,20 +1216,34 @@ mod linux_hal {
                     bail!("bind(AF_CAN) failed for {ifname}: {err}");
                 }
                 let buf_sz: i32 = 262_144;
-                libc::setsockopt(
+                if libc::setsockopt(
                     fd,
                     libc::SOL_SOCKET,
                     libc::SO_RCVBUF,
                     (&buf_sz as *const i32).cast(),
                     std::mem::size_of::<i32>() as libc::socklen_t,
-                );
-                libc::setsockopt(
+                ) < 0
+                {
+                    tracing::warn!(
+                        ifname,
+                        error = %std::io::Error::last_os_error(),
+                        "setsockopt(SO_RCVBUF) failed on SocketCAN socket"
+                    );
+                }
+                if libc::setsockopt(
                     fd,
                     libc::SOL_SOCKET,
                     libc::SO_SNDBUF,
                     (&buf_sz as *const i32).cast(),
                     std::mem::size_of::<i32>() as libc::socklen_t,
-                );
+                ) < 0
+                {
+                    tracing::warn!(
+                        ifname,
+                        error = %std::io::Error::last_os_error(),
+                        "setsockopt(SO_SNDBUF) failed on SocketCAN socket"
+                    );
+                }
                 Ok(fd)
             }
         }
@@ -1235,7 +1285,17 @@ mod linux_hal {
                             && errno != Some(libc::EWOULDBLOCK)
                             && errno != Some(libc::EINTR)
                         {
-                            tracing::warn!(?leg, error = %err, "SocketCAN recvmmsg error");
+                            self.rx_err_counts[leg_idx] =
+                                self.rx_err_counts[leg_idx].saturating_add(1);
+                            let err_n = self.rx_err_counts[leg_idx];
+                            if err_n == 1 || err_n.is_multiple_of(200) {
+                                tracing::warn!(
+                                    ?leg,
+                                    err_count = err_n,
+                                    error = %err,
+                                    "SocketCAN recvmmsg error"
+                                );
+                            }
                         }
                         break;
                     }
@@ -1302,21 +1362,39 @@ mod linux_hal {
                     hdr_slot.msg_hdr.msg_iovlen = 1;
                 }
 
-                let rc = unsafe {
-                    libc::sendmmsg(
-                        fd,
-                        hdrs.as_mut_ptr(),
-                        batch_len as libc::c_uint,
-                        libc::MSG_DONTWAIT,
-                    )
-                };
-                let (sent, errno) = if rc > 0 {
-                    ((rc as usize).min(batch_len), None)
-                } else {
-                    (0, Some(std::io::Error::last_os_error()))
-                };
-                self.tx_frames += sent as u64;
-                let dropped = batch_len - sent;
+                let mut offset = 0usize;
+                let mut last_errno = None;
+                for _attempt in 0..3 {
+                    if offset >= batch_len {
+                        break;
+                    }
+                    let rc = unsafe {
+                        libc::sendmmsg(
+                            fd,
+                            hdrs[offset..batch_len].as_mut_ptr(),
+                            (batch_len - offset) as libc::c_uint,
+                            libc::MSG_DONTWAIT,
+                        )
+                    };
+                    if rc > 0 {
+                        let chunk_sent = (rc as usize).min(batch_len - offset);
+                        self.tx_frames += chunk_sent as u64;
+                        offset += chunk_sent;
+                        last_errno = None;
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        let code = err.raw_os_error();
+                        let transient = code == Some(libc::EAGAIN)
+                            || code == Some(libc::EWOULDBLOCK)
+                            || code == Some(libc::ENOBUFS)
+                            || code == Some(libc::EINTR);
+                        last_errno = Some(err);
+                        if !transient {
+                            break;
+                        }
+                    }
+                }
+                let dropped = batch_len.saturating_sub(offset);
                 self.tx_dropped += dropped as u64;
                 if dropped > 0
                     && (self.tx_dropped == dropped as u64 || self.tx_dropped.is_multiple_of(50))
@@ -1325,7 +1403,7 @@ mod linux_hal {
                         ?leg,
                         dropped,
                         total_dropped = self.tx_dropped,
-                        errno = ?errno,
+                        errno = ?last_errno,
                         "SocketCAN sendmmsg dropped TX frames"
                     );
                 }
@@ -1403,7 +1481,8 @@ mod linux_hal {
                 let errno = std::io::Error::last_os_error().raw_os_error();
                 let transient = errno == Some(libc::EAGAIN)
                     || errno == Some(libc::EWOULDBLOCK)
-                    || errno == Some(libc::ENOBUFS);
+                    || errno == Some(libc::ENOBUFS)
+                    || errno == Some(libc::EINTR);
                 if attempt < 9 && transient {
                     thread::sleep(Duration::from_millis(1));
                     continue;
@@ -1469,7 +1548,15 @@ mod linux_hal {
         fn enable_motors(&mut self) -> Result<()> {
             let frames = self.core.enable_motors()?;
             for item in frames {
-                self.send_raw(item.leg, item.frame);
+                if !self.send_raw_retry_transient(item.leg, item.frame) {
+                    tracing::warn!(
+                        leg = ?item.leg,
+                        "SocketCAN motor enable frame dropped after transient TX retries; reverting enable"
+                    );
+                    self.core.set_motors_enabled_state(false);
+                    let _ = self.disable_motors(false);
+                    bail!("Failed transmitting Enable frame on {:?}", item.leg);
+                }
             }
             if let Some(ref reader) = self.remote_reader {
                 reader.set_motors_enabled(true);
@@ -1483,7 +1570,12 @@ mod linux_hal {
             }
             let frames = self.core.disable_motors(clear_errors)?;
             for item in frames {
-                self.send_raw(item.leg, item.frame);
+                if !self.send_raw_retry_transient(item.leg, item.frame) {
+                    tracing::warn!(
+                        leg = ?item.leg,
+                        "SocketCAN motor disable frame dropped after transient TX retries"
+                    );
+                }
             }
             Ok(())
         }
@@ -1574,23 +1666,39 @@ mod linux_hal {
                 len8_dlc: 0,
                 data: raw.data,
             };
-            let written = unsafe {
-                libc::send(
-                    self.fd,
-                    (&cf as *const LinuxCanFrame).cast(),
-                    std::mem::size_of::<LinuxCanFrame>(),
-                    libc::MSG_DONTWAIT,
-                )
-            };
-            if written == std::mem::size_of::<LinuxCanFrame>() as isize {
-                Ok(())
-            } else {
-                bail!(
-                    "SocketCAN send failed on {}: {}",
-                    self.iface,
-                    std::io::Error::last_os_error()
-                )
+            let mut last_err = None;
+            for attempt in 0..10 {
+                let written = unsafe {
+                    libc::send(
+                        self.fd,
+                        (&cf as *const LinuxCanFrame).cast(),
+                        std::mem::size_of::<LinuxCanFrame>(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if written == std::mem::size_of::<LinuxCanFrame>() as isize {
+                    return Ok(());
+                }
+                let err = std::io::Error::last_os_error();
+                let errno = err.raw_os_error();
+                let transient = errno == Some(libc::EAGAIN)
+                    || errno == Some(libc::EWOULDBLOCK)
+                    || errno == Some(libc::ENOBUFS)
+                    || errno == Some(libc::EINTR);
+                last_err = Some(err);
+                if attempt < 9 && transient {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                break;
             }
+            bail!(
+                "SocketCAN send failed on {}: {}",
+                self.iface,
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown TX error".to_string())
+            )
         }
 
         fn recv_nonblocking(&mut self) -> Result<Option<RawCanFrame>> {

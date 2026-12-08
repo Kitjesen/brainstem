@@ -397,6 +397,15 @@ impl PolicyRegistry {
         self.packages.get_mut(name)
     }
 
+    pub fn remove_package(&mut self, name: &str) -> Option<LoadedPolicyPackage> {
+        self.packages.remove(name)
+    }
+
+    pub fn restore_package(&mut self, pkg: LoadedPolicyPackage) -> Option<LoadedPolicyPackage> {
+        let name = pkg.report.name.clone();
+        self.packages.insert(name, pkg)
+    }
+
     pub fn locomotion_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .packages

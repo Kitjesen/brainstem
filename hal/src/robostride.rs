@@ -58,7 +58,11 @@ impl RsDataFrame {
 /// Exact match to `floatToUint16` in `robo_device_proto/lib/src/robostride/internal.dart`.
 #[inline]
 pub fn float_to_u16(value: f64, min: f64, max: f64) -> u16 {
-    let clamped = value.clamp(min, max);
+    if !min.is_finite() || !max.is_finite() || min >= max {
+        return 0;
+    }
+    let finite = if value.is_finite() { value } else { 0.0 };
+    let clamped = finite.clamp(min, max);
     let scaled = ((clamped - min) / (max - min)) * 65535.0;
     (scaled.round() as i64).clamp(0, 65535) as u16
 }
@@ -767,6 +771,16 @@ impl RsEvent {
                 kp,
                 kd,
             } => {
+                if !torque.is_finite()
+                    || !position.is_finite()
+                    || !velocity.is_finite()
+                    || !kp.is_finite()
+                    || !kd.is_finite()
+                {
+                    bail!(
+                        "Non-finite MIT control field for can_id={can_id}: tau={torque}, q={position}, dq={velocity}, kp={kp}, kd={kd}"
+                    );
+                }
                 let limits = match model_override {
                     Some(m) => m.limits(),
                     None => limits_for_can_id(can_id)?,
@@ -1053,13 +1067,24 @@ pub fn decode_rs_frame_with_model(
 ) -> Result<RsDecodedState> {
     let df = RsDataFrame::from_can_frame(raw);
     match df.mode {
-        0x00 => Ok(RsDecodedState::DeviceId(RsDeviceId {
-            can_id: (df.data2 & 0xFF) as u8,
-            mcu_id: df.data1,
-        })),
+        0x00 => {
+            if df.can_id != 0xFE {
+                bail!(
+                    "Ignoring non-broadcast/host TX mode 0x00 frame (can_id=0x{:02x})",
+                    df.can_id
+                );
+            }
+            Ok(RsDecodedState::DeviceId(RsDeviceId {
+                can_id: (df.data2 & 0xFF) as u8,
+                mcu_id: df.data1,
+            }))
+        }
         // Only decode Type-2 / Type-24 motor responses/reports as feedback; never decode
-        // Type-1 (0x01) host TX frames (targets) if echoed back on the CAN bus.
+        // Type-1 (0x01) host TX frames (targets) or host SetReporting TX loopbacks.
         0x02 | 0x18 => {
+            if df.mode == 0x18 && df.data1[0..6] == [1, 2, 3, 4, 5, 6] {
+                bail!("Ignoring host TX SetReporting loopback frame");
+            }
             let can_id = (df.data2 & 0xFF) as u8;
             let status_code = ((df.data2 >> 14) & 0x03) as u8;
             let error_bits = ((df.data2 >> 8) & 0x3F) as u8;

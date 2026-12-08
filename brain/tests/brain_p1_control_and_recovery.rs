@@ -107,7 +107,10 @@ impl HalBackend for ControllableHal {
     }
 
     fn disable_motors(&mut self, clear_errors: bool) -> Result<()> {
-        self.state.lock().unwrap().motors_enabled = false;
+        let mut st = self.state.lock().unwrap();
+        st.motors_enabled = false;
+        st.disable_confirmed = true;
+        drop(st);
         self.inner.disable_motors(clear_errors)
     }
 
@@ -258,9 +261,9 @@ fn full_11_phase_recovery_progression_with_real_onnx() {
         assert_eq!(engine.recovery.phase(), RecoveryPhase::Recovering);
     }
 
-    // Upright gravity (-grav.z = 0.98 >= 0.94) but excessive gyro (0.3^2 = 0.09 > 0.04) must NOT count as stable
+    // Upright gravity (-grav.z = 0.98 >= 0.88) but excessive gyro (0.6^2 = 0.36 > 0.25) must NOT count as stable
     mock_state.lock().unwrap().imu_override = Some(ImuState {
-        gyro_rad_s: [0.3, 0.0, 0.0],
+        gyro_rad_s: [0.6, 0.0, 0.0],
         accel_m_s2: [0.0, 0.0, 9.80665],
         quat_wxyz: [1.0, 0.0, 0.0, 0.0],
         projected_gravity: [0.0, 0.0, -0.98],
@@ -272,7 +275,7 @@ fn full_11_phase_recovery_progression_with_real_onnx() {
         assert_eq!(engine.recovery.phase(), RecoveryPhase::Recovering);
     }
 
-    // 4. Upright & stable (-grav.z = 0.98 >= 0.94, gyro_norm_sq = 0.0075 <= 0.04) for 25 ticks -> Balanced (5)
+    // 4. Upright & stable (-grav.z = 0.98 >= 0.88, gyro_norm_sq = 0.0075 <= 0.25) for UPRIGHT_REQUIRED_TICKS (15) -> Balanced (5)
     mock_state.lock().unwrap().imu_override = Some(ImuState {
         gyro_rad_s: [0.05, -0.05, 0.05],
         accel_m_s2: [0.0, 0.0, 9.80665],
@@ -281,9 +284,9 @@ fn full_11_phase_recovery_progression_with_real_onnx() {
         timestamp_us: now_us,
         online: true,
     });
-    for i in 1..=25 {
+    for i in 1..=RecoveryRuntime::UPRIGHT_REQUIRED_TICKS {
         step_50hz(&mut engine, &mut now_us, &tok);
-        if i < 25 {
+        if i < RecoveryRuntime::UPRIGHT_REQUIRED_TICKS {
             assert_eq!(engine.recovery.phase(), RecoveryPhase::Recovering);
         } else {
             assert_eq!(engine.recovery.phase(), RecoveryPhase::Balanced);
@@ -432,10 +435,23 @@ fn recovery_timeout_exceeding_500_ticks_fails_and_disables_motors() {
     }
     assert_eq!(engine.recovery.phase(), RecoveryPhase::Recovering);
 
-    // 501st 50Hz tick exceeds 500 ticks -> Failed + motor_disable_confirmed = true + motors disabled
+    // 501st 50Hz tick exceeds 500 ticks -> Failed + cushioned Damping; once damped to Grounded -> motor_disable_confirmed = true + motors disabled
     engine.recovery.heartbeat(&tok, now_us).unwrap();
     engine.tick_200hz(now_us);
     assert_eq!(engine.recovery.phase(), RecoveryPhase::Failed);
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Damping);
+    for _ in 0..300 {
+        for _ in 0..4 {
+            now_us += 5_000;
+            engine.tick_200hz(now_us);
+        }
+        if engine.status_snapshot(now_us).fsm_state == FsmState::Grounded
+            && !engine.safety.motor_output_enabled()
+        {
+            break;
+        }
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Grounded);
     assert!(engine.recovery_status().motor_disable_confirmed);
     assert!(!engine.safety.motor_output_enabled());
     assert!(!mock_state.lock().unwrap().motors_enabled);
@@ -1202,8 +1218,8 @@ fn walk_zero_lease_expiry_stand_up_exit_and_damp_wheel_kd_parity() {
     for _ in 0..25 {
         step_50hz(&mut engine, &mut now_us);
     }
-    // Jump past 350ms lease expiry without renewal
-    now_us += 400_000;
+    // Jump past 1000ms gRPC lease expiry without renewal
+    now_us += 1_100_000;
     step_50hz(&mut engine, &mut now_us);
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
     assert_eq!(
@@ -2083,7 +2099,7 @@ fn dart_parity_arbiter_expiry_preserves_wheel_balance_and_hard_stop_resumes_dire
         })
         .unwrap();
     tick4(&mut engine, &mut now_us);
-    now_us += 400_000;
+    now_us += 1_100_000;
     tick4(&mut engine, &mut now_us);
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
     assert_eq!(

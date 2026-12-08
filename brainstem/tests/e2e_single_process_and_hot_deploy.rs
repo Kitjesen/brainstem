@@ -910,7 +910,14 @@ async fn single_process_rust_brainstem_native_zenoh_e2e_with_200hz_broadcast() {
     );
     let pkgs = packages_root();
     preload_packages(&mut engine, &pkgs).expect("all 4 Thunder baseline packages must preload");
-    preload_gestures(&mut engine, None, None, None);
+    let gestures_dir = packages_root()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("data")
+        .join("gestures");
+    preload_gestures(&mut engine, Some(&gestures_dir), None, None);
 
     let shared = Arc::new(SharedBrain::new(engine));
 
@@ -1988,4 +1995,383 @@ async fn health_vbus_uses_pack_median_ignoring_single_stale_low_motor() {
         "expected pack median 51.0V ignoring single 9.5V outlier, got {}",
         health["vbus_min_v"]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_control_empty_token_and_walk_yunzhuo_preemption() {
+    let mut engine = BrainEngine::new(
+        Box::new(BenchNullHal::new(true)),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    preload_packages(&mut engine, &packages_root()).expect("preload packages");
+    engine.switch_profile("flat").unwrap();
+    let mut now_us = 10_000u64;
+    let mut frame = ProprioFrame {
+        sequence: 1,
+        monotonic_us: now_us,
+        imu: ImuState {
+            projected_gravity: [0.0, 0.0, -1.0],
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            timestamp_us: now_us,
+            online: true,
+            ..ImuState::default()
+        },
+        joints: [JointFeedback {
+            vbus_v: 51.0,
+            temp_c: 28.0,
+            last_seen_us: now_us,
+            online: true,
+            ..JointFeedback::default()
+        }; NUM_JOINTS],
+    };
+    engine.inject_sim_state(frame);
+    engine.enable_motors().unwrap();
+    engine.stand_up().unwrap();
+    for _ in 0..800 {
+        now_us += 5_000;
+        frame.sequence += 1;
+        frame.monotonic_us = now_us;
+        frame.imu.timestamp_us = now_us;
+        for j in &mut frame.joints {
+            j.last_seen_us = now_us;
+        }
+        engine.inject_sim_state(frame);
+        engine.tick_200hz(now_us);
+        if engine.status_snapshot(now_us).fsm_state == doso_core::FsmState::Standing {
+            break;
+        }
+    }
+    assert_eq!(
+        engine.status_snapshot(now_us).fsm_state,
+        doso_core::FsmState::Standing
+    );
+
+    let shared = Arc::new(SharedBrain::new(engine));
+    let bs_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bs_addr = bs_listener.local_addr().unwrap();
+    let bs_svc = Arc::new(BrainstemGrpcServer {
+        shared: shared.clone(),
+    });
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(RobotControlServer::from_arc(bs_svc))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(bs_listener))
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut ctrl = RobotControlClient::connect(format!("http://{bs_addr}"))
+        .await
+        .unwrap();
+
+    // Empty client_id acquires "local-grpc@bsrl1", and empty token releases it cleanly.
+    let lease = ctrl
+        .acquire_control(rpc::AcquireControlRequest {
+            client_id: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(lease.accepted);
+    assert_eq!(lease.token, "local-grpc@bsrl1");
+    let rel = ctrl
+        .release_control(rpc::ControlLeaseRequest {
+            token: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!rel.grpc_lease_active);
+
+    // Preempt to YunZhuo on non-handstand policy ("flat"): gRPC walk() and walk_checked() must yield.
+    {
+        let t = shared.now_us();
+        let mut guard = shared.lock_engine();
+        guard.arbiter.preempt_yunzhuo(t);
+        guard
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: 0.7,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+    }
+    ctrl.walk(rpc::Vector3 {
+        x: -0.4,
+        y: 0.2,
+        z: 0.5,
+    })
+    .await
+    .unwrap();
+    assert!(
+        (shared.lock_engine().walk_command().vx - 0.7).abs() < 1e-6,
+        "non-handstand gRPC walk() must yield to YunZhuo"
+    );
+    let ack = ctrl
+        .walk_checked(rpc::WalkRequest {
+            token: "local-grpc@bsrl1".into(),
+            sequence: 1,
+            direction: Some(rpc::Vector3 {
+                x: -0.4,
+                y: 0.0,
+                z: 0.0,
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!ack.accepted);
+    assert_eq!(ack.reason, rpc::CommandRejectReason::Preempted as i32);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_deploy_overwrite_active_refused_and_activation_failure_rolls_back_slot() {
+    let tmp_dir = tempfile::tempdir().expect("temp packages dir");
+    let src_pkgs = packages_root();
+
+    let mut engine = BrainEngine::new(
+        Box::new(BenchNullHal::new(true)),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    preload_packages(&mut engine, &src_pkgs).expect("preload packages");
+    engine.switch_profile("flat").unwrap();
+    let active_name = engine.policies.active_name().to_string();
+
+    let shared = Arc::new(SharedBrain::new(engine));
+    let cfg = HotDeployConfig {
+        packages_dir: Some(tmp_dir.path().to_path_buf()),
+        admin_token: Some("tok".into()),
+        ..HotDeployConfig::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_hot_deploy_router_with_config(shared.clone(), cfg);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let flat_dir = src_pkgs.join("thunder_flat_v1_0_0");
+    let base_yaml = std::fs::read_to_string(flat_dir.join("policy.yaml")).unwrap();
+    let parsed_manifest = doso_policy::PolicyManifest::from_yaml_str(&base_yaml).unwrap();
+    let onnx_b64 = B64.encode(std::fs::read(flat_dir.join(&parsed_manifest.model.file)).unwrap());
+    let good_golden = std::fs::read_to_string(flat_dir.join("golden.json")).unwrap();
+
+    // 1. Seed custom_v1 into custom_slot while Grounded and disabled.
+    let yaml_v1 = base_yaml.replacen(
+        &format!("name: {}", parsed_manifest.name),
+        "name: custom_v1",
+        1,
+    );
+    let payload_v1 = serde_json::json!({
+        "manifest_yaml": yaml_v1,
+        "onnx_base64": onnx_b64,
+        "golden_json": good_golden,
+        "slot": "custom_slot",
+        "shadow_frames": 0,
+        "activate": true,
+    })
+    .to_string();
+    let (c1, b1) = admin_http_with_auth(
+        "POST",
+        addr,
+        "/v1/policies/push",
+        Some(&payload_v1),
+        Some("tok"),
+    )
+    .await;
+    assert_eq!(c1, 200, "custom_v1 push failed: {b1}");
+
+    // Switch back to flat so `active_name` is active and enable motors -> activate:false overwriting `active_name` must refuse.
+    {
+        let now = shared.now_us();
+        let mut guard = shared.lock_engine();
+        guard.switch_profile(&active_name).unwrap();
+        guard.tick_200hz(now);
+        guard.enable_motors().unwrap();
+    }
+    let overwrite_payload = serde_json::json!({
+        "manifest_yaml": base_yaml,
+        "onnx_base64": onnx_b64,
+        "golden_json": good_golden,
+        "shadow_frames": 0,
+        "activate": false,
+    })
+    .to_string();
+    let (code_ow, body_ow) = admin_http_with_auth(
+        "POST",
+        addr,
+        "/v1/policies/push",
+        Some(&overwrite_payload),
+        Some("tok"),
+    )
+    .await;
+    assert_eq!(
+        code_ow, 409,
+        "activate:false overwriting active policy must fail: {body_ow}"
+    );
+    let v_ow: serde_json::Value = serde_json::from_str(&body_ow).unwrap();
+    assert_eq!(v_ow["stage"], "safety_gate");
+
+    // 2. Disable motors (Grounded), push a non-locomotion (`kind: custom`) candidate to `custom_slot`
+    //    with `activate: true` -> passes safety_gate, fails switch_profile, and rolls back slot to `custom_v1`.
+    {
+        let mut guard = shared.lock_engine();
+        guard.disable_motors(false).unwrap();
+    }
+    let yaml_v2 = base_yaml
+        .replacen(
+            &format!("name: {}", parsed_manifest.name),
+            "name: custom_v2",
+            1,
+        )
+        .replacen("kind: locomotion", "kind: custom", 1);
+    let payload_v2 = serde_json::json!({
+        "manifest_yaml": yaml_v2,
+        "onnx_base64": onnx_b64,
+        "golden_json": good_golden,
+        "slot": "custom_slot",
+        "shadow_frames": 0,
+        "activate": true,
+    })
+    .to_string();
+    let (c2, b2) = admin_http_with_auth(
+        "POST",
+        addr,
+        "/v1/policies/push",
+        Some(&payload_v2),
+        Some("tok"),
+    )
+    .await;
+    assert_eq!(
+        c2, 409,
+        "asymmetric rear knee must fail switch_profile during activate: {b2}"
+    );
+    let v2: serde_json::Value = serde_json::from_str(&b2).unwrap();
+    assert_eq!(v2["stage"], "activate");
+    {
+        let guard = shared.lock_engine();
+        assert_eq!(
+            guard.policies.slots().get("custom_slot").map(String::as_str),
+            Some("custom_v1")
+        );
+        assert!(guard.policies.get("custom_v1").is_some());
+        assert!(guard.policies.get("custom_v2").is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_status_grpc_serves_readonly_queries_and_rejects_mutations() {
+    let mut engine = BrainEngine::new(Box::new(BenchNullHal::new(false)), SafetyConfig::default());
+    preload_packages(&mut engine, &packages_root()).expect("preload baseline packages");
+    let gestures_dir = packages_root()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("data")
+        .join("gestures");
+    preload_gestures(&mut engine, Some(&gestures_dir), None, None);
+
+    let shared = Arc::new(SharedBrain::new(engine));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let svc = Arc::new(LocalStatusGrpcServer { shared });
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(RobotControlServer::from_arc(svc))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await;
+    });
+
+    let mut client = RobotControlClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    assert_eq!(
+        client.get_voltage(()).await.unwrap().into_inner().values.len(),
+        NUM_JOINTS
+    );
+    assert_eq!(
+        client
+            .get_motor_status(())
+            .await
+            .unwrap()
+            .into_inner()
+            .motors
+            .len(),
+        NUM_JOINTS
+    );
+    assert!(
+        client
+            .list_gestures(())
+            .await
+            .unwrap()
+            .into_inner()
+            .gestures
+            .len()
+            >= 30
+    );
+    assert!(client
+        .get_params(())
+        .await
+        .unwrap()
+        .into_inner()
+        .robot
+        .is_some());
+    assert_eq!(
+        client
+            .play_gesture(rpc::GestureRequest {
+                name: "play_bow".into()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+}
+
+#[test]
+fn proprio_snapshot_ring_concurrent_publish_and_read() {
+    use doso_brainstem::brainstem_grpc::ProprioSnapshotRing;
+
+    let ring = Arc::new(ProprioSnapshotRing::new(ProprioFrame::default()));
+    assert!(ring.read_latest().is_none());
+
+    let done = Arc::new(AtomicBool::new(false));
+    let ring_w = Arc::clone(&ring);
+    let done_w = Arc::clone(&done);
+    let writer = std::thread::spawn(move || {
+        for seq in 1..=10_000u64 {
+            let mut f = ProprioFrame {
+                sequence: seq,
+                monotonic_us: seq * 5_000,
+                ..ProprioFrame::default()
+            };
+            for (i, j) in f.joints.iter_mut().enumerate() {
+                j.q = seq as f64 + i as f64 * 0.01;
+            }
+            ring_w.publish(f);
+        }
+        done_w.store(true, Ordering::Release);
+    });
+
+    let mut prev_seq = 0u64;
+    while !done.load(Ordering::Acquire) {
+        if let Some(f) = ring.read_latest() {
+            assert!(f.sequence >= prev_seq);
+            assert_eq!(f.monotonic_us, f.sequence * 5_000);
+            for (i, j) in f.joints.iter().enumerate() {
+                assert!((j.q - (f.sequence as f64 + i as f64 * 0.01)).abs() < 1e-9);
+            }
+            prev_seq = f.sequence;
+        }
+    }
+    writer.join().unwrap();
+    let final_frame = ring.read_latest().expect("final snapshot present");
+    assert_eq!(final_frame.sequence, 10_000);
 }

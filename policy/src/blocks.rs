@@ -1368,7 +1368,7 @@ pub struct JoystickJumpSpec {
 
 impl JoystickJumpSpec {
     pub fn is_rolling_cruise(&self) -> bool {
-        self.rolling_cruise || self.max_dx_m > 1.0
+        self.rolling_cruise
     }
 }
 
@@ -1581,6 +1581,18 @@ impl PolicyManifest {
         if self.inputs.is_empty() {
             bail!("policy must declare at least 1 input tensor");
         }
+        if self.inputs.len() > 4 {
+            bail!(
+                "policy declares {} inputs (max supported: 4)",
+                self.inputs.len()
+            );
+        }
+        if 1 + self.outputs.aux_tensors.len() > 4 {
+            bail!(
+                "policy declares {} outputs (max supported: 4)",
+                1 + self.outputs.aux_tensors.len()
+            );
+        }
         let check_pre_clip = |clip: Option<[f64; 2]>, ctx: &str| -> Result<()> {
             if let Some([lo, hi]) = clip {
                 if !lo.is_finite() || !hi.is_finite() || lo > hi {
@@ -1691,6 +1703,15 @@ impl PolicyManifest {
             if !stand_q.is_finite() || !sit_q.is_finite() {
                 bail!("non-finite kinematics pose element at joint {i}");
             }
+            let limits = doso_core::kinematics::motor_limits_for_flat_index(i)
+                .ok_or_else(|| anyhow::anyhow!("Missing motor limits for joint {i}"))?;
+            if stand_q.abs() > limits.position_max || sit_q.abs() > limits.position_max {
+                bail!(
+                    "kinematics pose out of hardware protocol limits [-{}, {}] at joint {i}",
+                    limits.position_max,
+                    limits.position_max
+                );
+            }
         }
         if let Some([lo, hi]) = self.action_decode.raw_clip {
             if !lo.is_finite() || !hi.is_finite() || lo > hi {
@@ -1703,7 +1724,7 @@ impl PolicyManifest {
             }
         }
         if let Some(r) = self.action_decode.leg_rate_limit_rad_s {
-            if !r.is_finite() || r < 0.0 {
+            if !r.is_finite() || r <= 0.0 {
                 bail!("invalid action_decode.leg_rate_limit_rad_s {r}");
             }
         }
@@ -1723,6 +1744,16 @@ impl PolicyManifest {
             }
             let limits = doso_core::kinematics::motor_limits_for_flat_index(i)
                 .ok_or_else(|| anyhow::anyhow!("Missing motor limits for joint {i}"))?;
+            let max_hw_bound = if i < WHEEL_START_INDEX {
+                limits.position_max
+            } else {
+                limits.velocity_max
+            };
+            if lo < -max_hw_bound || hi > max_hw_bound {
+                bail!(
+                    "action_decode bounds [{lo}, {hi}] exceed hardware protocol range [-{max_hw_bound}, {max_hw_bound}] at joint {i}"
+                );
+            }
             for (label, kp, kd) in [
                 ("infer", self.gains.infer_kp[i], self.gains.infer_kd[i]),
                 ("stand", self.gains.stand_kp[i], self.gains.stand_kd[i]),

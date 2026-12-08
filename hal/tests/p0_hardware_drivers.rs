@@ -1243,7 +1243,7 @@ fn type21_overvoltage_survives_interleaved_type2_and_clears_after_hold_or_clear_
     assert_eq!(core.joints()[idx].error_bits, 0x40);
     assert!(core.joints()[idx].online);
 
-    // Interleaved clean Type-2 feedback within the 250ms hold window preserves Type-21 overVoltage
+    // Interleaved clean Type-2 feedback within the 40ms hold window preserves Type-21 overVoltage
     // and keeps error_bits folded via fault_bits_to_error_u8.
     let clean_type2 = RsDataFrame {
         mode: 0x02,
@@ -1252,12 +1252,12 @@ fn type21_overvoltage_survives_interleaved_type2_and_clears_after_hold_or_clear_
         data1: [0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x04],
     }
     .to_can_frame();
-    core.ingest_rx_frame(LegId::Fr, clean_type2, 150_000);
+    core.ingest_rx_frame(LegId::Fr, clean_type2, 120_000);
     assert_eq!(core.joints()[idx].fault_bits, ROBSTRIDE_FAULT_OVERVOLTAGE);
     assert_eq!(core.joints()[idx].error_bits, 0x40);
 
-    // Clean Type-2 feedback strictly after the 250ms hold window clears fault_bits and folded error_bits.
-    core.ingest_rx_frame(LegId::Fr, clean_type2, 360_000);
+    // Clean Type-2 feedback strictly after the 40ms hold window (< SafetyGate 150ms debounce) clears fault_bits and folded error_bits.
+    core.ingest_rx_frame(LegId::Fr, clean_type2, 150_000);
     assert_eq!(core.joints()[idx].fault_bits, 0);
     assert_eq!(core.joints()[idx].error_bits, 0);
 
@@ -1410,15 +1410,53 @@ fn hipnuc_decoder_rejects_oversized_and_nan_payloads_and_clears_buffer() {
     dec.push_and_decode(&good, |_| after_clear += 1);
     assert_eq!(after_clear, 1);
 
-    // Non-finite Hi91 float fields must fail decode instead of propagating NaN/Inf.
+    // Non-finite MIT control fields must be rejected instead of clamping NaN to min (-max).
+    assert!(RsEvent::Control {
+        can_id: 1,
+        torque: f64::NAN,
+        position: 0.0,
+        velocity: 0.0,
+        kp: 0.0,
+        kd: 0.0,
+    }
+    .encode()
+    .is_err());
+
+    // Host TX GetDeviceId (mode=0x00, can_id != 0xFE) and SetReporting (mode=0x18, [1..6]) loopbacks must be ignored.
+    let tx_get_id = RsEvent::get_device_id(1).encode().unwrap();
+    assert!(decode_rs_frame(tx_get_id).is_err());
+    let tx_report = RsEvent::set_reporting(1, true).encode().unwrap();
+    assert!(decode_rs_frame(tx_report).is_err());
+
+    // Non-finite Hi91 float fields, wrong packet tag, and degenerate zero quaternions must fail decode.
     let mut nan_payload = [0u8; HI91_PAYLOAD_LEN];
+    nan_payload[0] = 0x91;
     nan_payload[60..64].copy_from_slice(&1.0_f32.to_le_bytes());
     assert!(decode_hi91_payload(&nan_payload, 10_000).is_ok());
+
+    let mut bad_tag_payload = nan_payload;
+    bad_tag_payload[0] = 0x00;
+    assert!(decode_hi91_payload(&bad_tag_payload, 12_000).is_err());
+
+    let mut zero_quat_payload = nan_payload;
+    zero_quat_payload[60..64].copy_from_slice(&0.0_f32.to_le_bytes());
+    assert!(decode_hi91_payload(&zero_quat_payload, 15_000).is_err());
+
     nan_payload[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(decode_hi91_payload(&nan_payload, 20_000).is_err());
     nan_payload[12..16].copy_from_slice(&0.0_f32.to_le_bytes());
     nan_payload[64..68].copy_from_slice(&f32::INFINITY.to_le_bytes());
     assert!(decode_hi91_payload(&nan_payload, 30_000).is_err());
+
+    // Non-finite torque/position in float_to_u16 must encode neutral 0.0 (not minimum -max!).
+    assert_eq!(
+        doso_hal::robostride::float_to_u16(f64::NAN, -120.0, 120.0),
+        doso_hal::robostride::float_to_u16(0.0, -120.0, 120.0)
+    );
+    assert_eq!(
+        doso_hal::robostride::float_to_u16(f64::INFINITY, 0.0, 500.0),
+        0
+    );
 }
 
 #[test]
@@ -1457,19 +1495,31 @@ fn socketcan_preserves_faults_while_enabled_merges_error_bits_and_retries_stale_
     );
 
     // Calling disable_motors while enabled even if status_code==0 must keep pending via was_enabled,
-    // preserve clear_errors=true across subsequent disable(false), and clear fault_bits past 250ms once disabled.
+    // preserve clear_errors=true across subsequent disable(false), and clear fault_bits past 40ms once disabled.
     core.disable_motors(true).unwrap();
     assert!(core.disable_pending());
     core.disable_motors(false).unwrap();
     core.ingest_rx_frame(leg0, make_fault(cid0, ROBSTRIDE_FAULT_OVERVOLTAGE), 510_000);
-    core.ingest_rx_frame(leg0, make_motion(cid0, 0, 0), 650_000); // within 250ms hold -> preserved
+    core.ingest_rx_frame(leg0, make_motion(cid0, 0, 0), 530_000); // within 40ms hold -> preserved
     assert_eq!(
-        core.sample_proprio_step(650_000, |_| {}).joints[0].fault_bits,
+        core.sample_proprio_step(530_000, |_| {}).joints[0].fault_bits,
         ROBSTRIDE_FAULT_OVERVOLTAGE
     );
-    core.ingest_rx_frame(leg0, make_motion(cid0, 0, 0), 800_000); // past 250ms while disabled -> clears
+    core.ingest_rx_frame(leg0, make_motion(cid0, 0, 0), 560_000); // past 40ms (< 150ms SafetyGate debounce) -> clears
     assert_eq!(
-        core.sample_proprio_step(800_000, |_| {}).joints[0].fault_bits,
+        core.sample_proprio_step(560_000, |_| {}).joints[0].fault_bits,
+        0
+    );
+
+    // Explicitly sending Type-21 fault_bits=0 clears synthetic 0x40/0x80 bits immediately.
+    core.ingest_rx_frame(leg0, make_fault(cid0, ROBSTRIDE_FAULT_OVERVOLTAGE), 570_000);
+    assert_ne!(
+        core.sample_proprio_step(575_000, |_| {}).joints[0].error_bits & 0x40,
+        0
+    );
+    core.ingest_rx_frame(leg0, make_fault(cid0, 0), 580_000);
+    assert_eq!(
+        core.sample_proprio_step(585_000, |_| {}).joints[0].error_bits & 0xC0,
         0
     );
 
@@ -1495,4 +1545,15 @@ fn socketcan_preserves_faults_while_enabled_merges_error_bits_and_retries_stale_
     let mut tx3 = Vec::new();
     core.sample_proprio_step(865_000, |f| tx3.push(f));
     assert!(tx3.iter().any(|f| f.leg == leg0 && f.frame == expected_dis));
+
+    // A never-seen motor (last_seen_us == 0, powered on post-boot) still gets periodic set_reporting probes.
+    let (mut core_unseen, _) = SocketCanCore::new(true).unwrap();
+    // Drain boot vbus sweep (16 ticks) so set_reporting probe stands out clearly.
+    for s in 0..NUM_JOINTS {
+        let _ = core_unseen.sample_proprio_step(1_000 + (s as u64) * 5_000, |_| {});
+    }
+    let mut probe_tx = Vec::new();
+    let _ = core_unseen.sample_proprio_step(3_500_000, |f| probe_tx.push(f));
+    let expected_rpt = RsEvent::set_reporting(1, true).encode().unwrap();
+    assert!(probe_tx.iter().any(|f| f.leg == LegId::Fr && f.frame == expected_rpt));
 }

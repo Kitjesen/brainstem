@@ -642,7 +642,14 @@ impl CompiledPolicyGraph {
     }
 
     pub fn seed_previous_target(&mut self, pos: JointVec16) {
-        self.previous_target = pos;
+        let sanitized = std::array::from_fn(|i| {
+            if pos.0[i].is_finite() {
+                pos.0[i]
+            } else {
+                self.manifest.kinematics.standing_pose[i]
+            }
+        });
+        self.previous_target = JointVec16(sanitized);
     }
 
     pub fn packed_input(&self, idx: usize) -> &[f32] {
@@ -759,11 +766,13 @@ impl CompiledPolicyGraph {
 
         if let Some(rate_rad_s) = dec.leg_rate_limit_rad_s {
             let max_delta = rate_rad_s * step_dt;
-            for (t, &prev) in target[..WHEEL_START_INDEX]
+            for (i, (t, &prev)) in target[..WHEEL_START_INDEX]
                 .iter_mut()
                 .zip(self.previous_target.0[..WHEEL_START_INDEX].iter())
+                .enumerate()
             {
-                *t = prev + (*t - prev).clamp(-max_delta, max_delta);
+                *t = (prev + (*t - prev).clamp(-max_delta, max_delta))
+                    .clamp(dec.lower_limits[i], dec.upper_limits[i]);
             }
         }
 
@@ -945,12 +954,17 @@ pub fn step_gyro_gravity(
                     imu_pg[1] / imu_norm,
                     imu_pg[2] / imu_norm,
                 ];
-                let alpha = dt_s / (LOCK_TAU_S + dt_s);
-                g = normalize_vec3_gravity([
-                    (1.0 - alpha) * g[0] + alpha * imu_u[0],
-                    (1.0 - alpha) * g[1] + alpha * imu_u[1],
-                    (1.0 - alpha) * g[2] + alpha * imu_u[2],
-                ]);
+                let dot = g[0] * imu_u[0] + g[1] * imu_u[1] + g[2] * imu_u[2];
+                if dot < -0.99 {
+                    g = imu_u;
+                } else {
+                    let alpha = dt_s / (LOCK_TAU_S + dt_s);
+                    g = normalize_vec3_gravity([
+                        (1.0 - alpha) * g[0] + alpha * imu_u[0],
+                        (1.0 - alpha) * g[1] + alpha * imu_u[1],
+                        (1.0 - alpha) * g[2] + alpha * imu_u[2],
+                    ]);
+                }
             }
         }
     }
@@ -1269,9 +1283,40 @@ gains:
             )
             .is_err());
 
-        let mut g_blowup = CompiledPolicyGraph::new(m);
+        let mut g_blowup = CompiledPolicyGraph::new(m.clone());
         assert!(g_blowup
             .step(&PolicyEvalContext::default(), &mut FixedRawBackend(1500.0))
             .is_err());
+
+        // Seeding non-finite or out-of-range previous_target under leg_rate_limit_rad_s stays bounded.
+        let yaml_slew = r#"
+schema_version: 2
+name: slew_clamp_unit
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: "mock.onnx"
+inputs:
+  - tensor: obs
+    obs: [gravity]
+action_decode:
+  scale_per_group: [0.15, 0.5, 0.5, 5.0]
+  leg_rate_limit_rad_s: 5.0
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+"#;
+        let m_slew = PolicyManifest::from_yaml_str(yaml_slew).unwrap();
+        let mut g_slew = CompiledPolicyGraph::new(m_slew.clone());
+        let mut seed = JointVec16(m_slew.kinematics.standing_pose);
+        seed.0[0] = f64::NAN;
+        seed.0[1] = -9.0; // out of lower_limits
+        g_slew.seed_previous_target(seed);
+        let out_slew = g_slew
+            .step(&PolicyEvalContext::default(), &mut FixedRawBackend(0.0))
+            .unwrap();
+        assert!(out_slew.target_action.0[0].is_finite());
+        assert!(out_slew.target_action.0[1] >= m_slew.action_decode.lower_limits[1]);
+        assert!(out_slew.target_action.0[1] <= m_slew.action_decode.upper_limits[1]);
     }
 }

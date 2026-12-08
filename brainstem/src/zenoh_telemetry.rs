@@ -208,6 +208,7 @@ pub async fn spawn_zenoh_telemetry_broadcaster(
 
         loop {
             tokio::select! {
+                biased;
                 _ = &mut shutdown => break,
                 _ = ticks.tick() => {
                     if let Some(frame) = reader.read_latest() {

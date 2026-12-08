@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, TryLockError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static TMP_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -265,6 +266,11 @@ pub fn build_hot_deploy_router_with_config(
         persist_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
+    let push_router = Router::new()
+        .route("/v1/policies/push", post(handle_push_policy))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .with_state(state.clone());
+
     Router::new()
         .route("/health", get(handle_health))
         .route("/v1/remote/state", get(handle_remote_state))
@@ -281,10 +287,10 @@ pub fn build_hot_deploy_router_with_config(
         .route("/v1/jump/arm", post(handle_jump_arm))
         .route("/v1/policies", get(handle_list_policies))
         .route("/v1/policies/switch", post(handle_switch_profile))
-        .route("/v1/policies/push", post(handle_push_policy))
         .route("/v1/policies/rollback", post(handle_rollback_policy))
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
         .with_state(state)
+        .merge(push_router)
 }
 
 fn json_resp(
@@ -385,6 +391,13 @@ struct StagedPolicyDir {
     prev_dir: PathBuf,
 }
 
+fn write_file_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 fn stage_policy_package_atomic(
     packages_dir: &Path,
     policy_name: &str,
@@ -404,10 +417,10 @@ fn stage_policy_package_atomic(
 
     let write_res = (|| -> Result<()> {
         std::fs::create_dir_all(&tmp_dir)?;
-        std::fs::write(tmp_dir.join("policy.yaml"), normalized_yaml.as_bytes())?;
-        std::fs::write(tmp_dir.join("model.onnx"), onnx_bytes)?;
+        write_file_synced(&tmp_dir.join("policy.yaml"), normalized_yaml.as_bytes())?;
+        write_file_synced(&tmp_dir.join("model.onnx"), onnx_bytes)?;
         if let Some(golden) = golden_json {
-            std::fs::write(tmp_dir.join("golden.json"), golden.as_bytes())?;
+            write_file_synced(&tmp_dir.join("golden.json"), golden.as_bytes())?;
         }
         Ok(())
     })();
@@ -501,8 +514,11 @@ fn persist_slot_bindings(
         next_tmp_nonce()
     ));
     let dst = packages_dir.join(SLOT_BINDINGS_FILE);
-    std::fs::write(&tmp, payload)?;
-    std::fs::rename(&tmp, &dst)?;
+    write_file_synced(&tmp, &payload)?;
+    if let Err(err) = std::fs::rename(&tmp, &dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -973,47 +989,88 @@ async fn handle_jump_trigger(
 async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse {
     let rt_alive = state.shared.is_rt_alive(500_000);
     let shutting_down = state.shared.is_shutting_down();
-    let (core, battery_alert, low_voltage_lockout) = {
-        let now = state.shared.now_us();
-        let guard = state
-            .shared
-            .engine
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let st = guard.status_snapshot(now);
-        let proprio = guard.latest_proprio();
-        let active_profile = guard.policies.active_name().to_string();
-        let strategy_ready = !active_profile.is_empty();
-        let brainstem_ready =
-            strategy_ready && !st.critical_motor_fault && rt_alive && !shutting_down;
-        let can_read_only = !guard.hal.tx_enabled();
-        let uptime_s = state.shared.boot_instant.elapsed().as_secs();
+    let now = state.shared.now_us();
+    let mut locked_result = None;
+    for attempt in 0..20usize {
+        {
+            let guard_opt = match state.shared.engine.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            if let Some(guard) = guard_opt {
+                let st = guard.status_snapshot(now);
+                let proprio = guard.latest_proprio();
+                let active_profile = guard.policies.active_name().to_string();
+                let strategy_ready = !active_profile.is_empty();
+                let brainstem_ready =
+                    strategy_ready && !st.critical_motor_fault && rt_alive && !shutting_down;
+                let can_read_only = !guard.hal.tx_enabled();
+                let uptime_s = state.shared.boot_instant.elapsed().as_secs();
+                let online_mask = proprio.online_mask();
+                let imu_fresh = proprio.imu.online
+                    && now.saturating_sub(proprio.imu.timestamp_us)
+                        <= guard.safety.config().max_proprio_age_us;
+                let vbus_min_v = doso_brain::BrainEngine::pack_vbus_v(proprio).unwrap_or(0.0);
+                let battery_alert = guard.battery_alert().as_str();
+                let low_voltage_lockout = guard.low_voltage_lockout();
+                locked_result = Some((
+                    HealthCorePayload {
+                        ok: brainstem_ready,
+                        boot_id: state.cfg.boot_id.clone(),
+                        version: state.cfg.version.clone(),
+                        release_id: state.cfg.release_id.clone(),
+                        brainstem_ready,
+                        strategy_ready,
+                        can_read_only,
+                        active_profile,
+                        uptime_s,
+                        motor_output_enabled: st.motor_output_enabled,
+                        cms_state: cms_state_label(st.fsm_state).to_string(),
+                        online_mask,
+                        imu_fresh,
+                        vbus_min_v,
+                    },
+                    battery_alert,
+                    low_voltage_lockout,
+                ));
+            }
+        }
+        if locked_result.is_some() {
+            break;
+        }
+        if attempt + 1 < 20 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    let (core, battery_alert, low_voltage_lockout) = if let Some(res) = locked_result {
+        res
+    } else {
+        let proprio = state.shared.latest_proprio_nonblocking().unwrap_or_default();
         let online_mask = proprio.online_mask();
         let imu_fresh = proprio.imu.online
             && now.saturating_sub(proprio.imu.timestamp_us)
-                <= guard.safety.config().max_proprio_age_us;
-        let vbus_min_v = doso_brain::BrainEngine::pack_vbus_v(proprio).unwrap_or(0.0);
-        let battery_alert = guard.battery_alert().as_str();
-        let low_voltage_lockout = guard.low_voltage_lockout();
+                <= doso_safety::DEFAULT_MAX_PROPRIO_AGE_US;
+        let vbus_min_v = doso_brain::BrainEngine::pack_vbus_v(&proprio).unwrap_or(0.0);
         (
             HealthCorePayload {
-                ok: brainstem_ready,
+                ok: false,
                 boot_id: state.cfg.boot_id.clone(),
                 version: state.cfg.version.clone(),
                 release_id: state.cfg.release_id.clone(),
-                brainstem_ready,
-                strategy_ready,
-                can_read_only,
-                active_profile,
-                uptime_s,
-                motor_output_enabled: st.motor_output_enabled,
-                cms_state: cms_state_label(st.fsm_state).to_string(),
+                brainstem_ready: false,
+                strategy_ready: false,
+                can_read_only: false,
+                active_profile: String::new(),
+                uptime_s: state.shared.boot_instant.elapsed().as_secs(),
+                motor_output_enabled: false,
+                cms_state: "contended".to_string(),
                 online_mask,
                 imu_fresh,
                 vbus_min_v,
             },
-            battery_alert,
-            low_voltage_lockout,
+            "unknown",
+            false,
         )
     };
     let ok = core.ok;
@@ -1115,29 +1172,36 @@ async fn handle_push_policy(
 
     let t0 = Instant::now();
     // serde_yaml parses standard JSON payloads natively (JSON is a subset of YAML 1.2).
-    let req: PushPolicyRequest = match serde_yaml::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => {
+    // Offload YAML parsing and Base64 decoding onto the blocking pool.
+    let parsed_res = tokio::task::spawn_blocking(move || -> std::result::Result<(PushPolicyRequest, Vec<u8>), String> {
+        let req: PushPolicyRequest =
+            serde_yaml::from_slice(&body).map_err(|e| format!("invalid request payload: {e}"))?;
+        let onnx_bytes = B64
+            .decode(req.onnx_base64.trim())
+            .map_err(|e| format!("invalid base64 ONNX: {e}"))?;
+        Ok((req, onnx_bytes))
+    })
+    .await;
+
+    let (req, onnx_bytes) = match parsed_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(msg)) => {
             return json_resp(
                 StatusCode::BAD_REQUEST,
                 serde_json::json!({
                     "ok": false,
-                    "error": format!("invalid request payload: {e}")
+                    "error": msg
                 })
                 .to_string(),
             )
             .into_response();
         }
-    };
-
-    let onnx_bytes = match B64.decode(req.onnx_base64.trim()) {
-        Ok(b) => b,
         Err(e) => {
             return json_resp(
-                StatusCode::BAD_REQUEST,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::json!({
                     "ok": false,
-                    "error": format!("invalid base64 ONNX: {e}")
+                    "error": format!("decode worker join failed: {e}")
                 })
                 .to_string(),
             )
@@ -1243,8 +1307,9 @@ async fn handle_push_policy(
         serde_json::Value::Null
     };
 
-    // 2.5 Hard motion safety pre-check before touching disk when immediate activation is requested.
-    if req.activate {
+    // 2.5 Hard motion safety pre-check before touching disk when activating OR overwriting
+    // an active locomotion or recovery policy.
+    {
         let safety_err = {
             let now = state.shared.now_us();
             let guard = state
@@ -1252,7 +1317,14 @@ async fn handle_push_policy(
                 .engine
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            check_policy_activation_safety(&guard, now).err()
+            let touches_active = req.activate
+                || guard.policies.active_name() == pkg.report.name
+                || guard.recovery.policy_name() == Some(pkg.report.name.as_str());
+            if touches_active {
+                check_policy_activation_safety(&guard, now).err()
+            } else {
+                None
+            }
         };
         if let Some(err_msg) = safety_err {
             return json_resp(
@@ -1317,40 +1389,101 @@ async fn handle_push_policy(
 
     // 4. Briefly acquire lock for safety re-check + in-memory registration + optional activation,
     //    rolling back on activation failure and dropping displaced policies OFF-LOCK.
-    let (report, active_after, slots_snapshot, previous_slots_snapshot) = {
+    enum PushInMemoryOutcome {
+        Applied {
+            report: doso_policy::PolicyLoadReport,
+            active_after: String,
+            slots_snapshot: BTreeMap<String, String>,
+            previous_slots_snapshot: BTreeMap<String, String>,
+        },
+        Rejected(StatusCode, String),
+    }
+    let in_memory_res = {
         let now = state.shared.now_us();
         let mut guard = state
             .shared
             .engine
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if req.activate {
-            if let Err(err_msg) = check_policy_activation_safety(&guard, now) {
-                drop(guard);
-                if let Some(s) = staged {
-                    let _ = std::fs::remove_dir_all(&s.tmp_dir);
-                }
-                return json_resp(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({
-                        "ok": false,
-                        "stage": "safety_gate",
-                        "error": err_msg
-                    })
-                    .to_string(),
-                )
-                .into_response();
-            }
-        }
-        let (report, displaced_pkg) =
+        let touches_active = req.activate
+            || guard.policies.active_name() == pkg.report.name
+            || guard.recovery.policy_name() == Some(pkg.report.name.as_str());
+        let outcome = if touches_active {
+            check_policy_activation_safety(&guard, now).err()
+        } else {
+            None
+        };
+        if let Some(err_msg) = outcome {
+            PushInMemoryOutcome::Rejected(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "ok": false,
+                    "stage": "safety_gate",
+                    "error": err_msg
+                })
+                .to_string(),
+            )
+        } else {
             match guard.register_policy_returning_prev(pkg, req.slot.as_deref()) {
-                Ok(pair) => pair,
+                Ok((report, displaced_pkg)) => {
+                    let dropped_extra;
+                    let mut rejected_body = None;
+                    if req.activate {
+                        let target = req.slot.as_deref().unwrap_or(&report.name);
+                        if let Err(e) = guard.switch_profile(target) {
+                            if let Some(s) = req.slot.as_deref() {
+                                let _ = guard.policies.rollback_slot(s);
+                            }
+                            dropped_extra = if let Some(prev) = displaced_pkg {
+                                guard.policies.restore_package(prev)
+                            } else {
+                                guard.policies.remove_package(&report.name)
+                            };
+                            rejected_body = Some(
+                                serde_json::json!({
+                                    "ok": false,
+                                    "stage": "activate",
+                                    "error": e.to_string()
+                                })
+                                .to_string(),
+                            );
+                        } else {
+                            dropped_extra = displaced_pkg;
+                        }
+                    } else {
+                        dropped_extra = displaced_pkg;
+                    }
+                    if let Some(body) = rejected_body {
+                        drop(guard);
+                        drop(dropped_extra);
+                        PushInMemoryOutcome::Rejected(StatusCode::CONFLICT, body)
+                    } else {
+                        let active_after = guard.policies.active_name().to_string();
+                        let slots_snapshot: BTreeMap<String, String> = guard
+                            .policies
+                            .slots()
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        let previous_slots_snapshot: BTreeMap<String, String> = guard
+                            .policies
+                            .previous_slots()
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        drop(guard);
+                        drop(dropped_extra);
+                        PushInMemoryOutcome::Applied {
+                            report,
+                            active_after,
+                            slots_snapshot,
+                            previous_slots_snapshot,
+                        }
+                    }
+                }
                 Err(e) => {
                     drop(guard);
-                    if let Some(s) = staged {
-                        let _ = std::fs::remove_dir_all(&s.tmp_dir);
-                    }
-                    return json_resp(
+                    PushInMemoryOutcome::Rejected(
                         StatusCode::BAD_REQUEST,
                         serde_json::json!({
                             "ok": false,
@@ -1359,56 +1492,31 @@ async fn handle_push_policy(
                         })
                         .to_string(),
                     )
-                    .into_response();
                 }
-            };
-
-        if req.activate {
-            let target = req.slot.as_deref().unwrap_or(&report.name);
-            if let Err(e) = guard.switch_profile(target) {
-                if let Some(s) = req.slot.as_deref() {
-                    let _ = guard.rollback_slot(s);
-                }
-                if let Some(prev) = displaced_pkg {
-                    let _ = guard.register_policy(prev, req.slot.as_deref());
-                }
-                drop(guard);
-                if let Some(s) = staged {
-                    let _ = std::fs::remove_dir_all(&s.tmp_dir);
-                }
-                return json_resp(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({
-                        "ok": false,
-                        "stage": "activate",
-                        "error": e.to_string()
-                    })
-                    .to_string(),
-                )
-                .into_response();
             }
         }
-        let active_after = guard.policies.active_name().to_string();
-        let slots_snapshot: BTreeMap<String, String> = guard
-            .policies
-            .slots()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let previous_slots_snapshot: BTreeMap<String, String> = guard
-            .policies
-            .previous_slots()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        drop(guard);
-        drop(displaced_pkg);
-        (
+    };
+    let (report, active_after, slots_snapshot, previous_slots_snapshot) = match in_memory_res {
+        PushInMemoryOutcome::Applied {
             report,
             active_after,
             slots_snapshot,
             previous_slots_snapshot,
-        )
+        } => (
+            report,
+            active_after,
+            slots_snapshot,
+            previous_slots_snapshot,
+        ),
+        PushInMemoryOutcome::Rejected(code, body) => {
+            if let Some(s) = staged {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(&s.tmp_dir);
+                })
+                .await;
+            }
+            return json_resp(code, body).into_response();
+        }
     };
 
     let persisted_path: Option<String> = match staged {
@@ -1416,12 +1524,28 @@ async fn handle_push_policy(
             match tokio::task::spawn_blocking(move || promote_staged_policy_package(s)).await {
                 Ok(Ok(path)) => Some(path.display().to_string()),
                 Ok(Err(e)) => {
-                    warn!(error = %e, "Failed promoting staged hot-pushed policy package");
-                    None
+                    return json_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({
+                            "ok": false,
+                            "stage": "persist",
+                            "error": format!("failed promoting staged hot-pushed policy package: {e:#}")
+                        })
+                        .to_string(),
+                    )
+                    .into_response();
                 }
                 Err(e) => {
-                    warn!(error = %e, "Promote worker join failed");
-                    None
+                    return json_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({
+                            "ok": false,
+                            "stage": "persist",
+                            "error": format!("promote worker join failed: {e}")
+                        })
+                        .to_string(),
+                    )
+                    .into_response();
                 }
             }
         }
@@ -1472,32 +1596,33 @@ async fn handle_rollback_policy(
         return down.into_response();
     }
 
-    let req: RollbackRequest = match serde_yaml::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => {
-            return json_resp(
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
-            )
-            .into_response();
-        }
-    };
+    let req: RollbackRequest =
+        match tokio::task::spawn_blocking(move || serde_yaml::from_slice::<RollbackRequest>(&body))
+            .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+                )
+                .into_response();
+            }
+            Err(e) => {
+                return json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "ok": false, "error": format!("decode worker join failed: {e}") }).to_string(),
+                )
+                .into_response();
+            }
+        };
     let _persist_guard = state.persist_lock.lock().await;
     let (restored, active_after, slots_snapshot, previous_slots_snapshot) = {
-        let now = state.shared.now_us();
         let mut guard = state
             .shared
             .engine
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Err(err_msg) = check_policy_activation_safety(&guard, now) {
-            return json_resp(
-                StatusCode::CONFLICT,
-                serde_json::json!({ "ok": false, "stage": "safety_gate", "error": err_msg })
-                    .to_string(),
-            )
-            .into_response();
-        }
         match guard.rollback_slot(&req.slot) {
             Ok(restored) => {
                 let active_after = guard.policies.active_name().to_string();

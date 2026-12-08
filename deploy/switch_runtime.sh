@@ -133,6 +133,7 @@ case "${TARGET}" in
     ${SUDO} ln -sfn "${CURRENT_LINK}" "${LEGACY_CURRENT_LINK}"
     ${SUDO} systemctl daemon-reload
     ${SUDO} systemctl enable doso-brainstem.service >/dev/null
+    ${SUDO} systemctl reset-failed doso-brainstem.service || true
     ${SUDO} systemctl restart doso-brainstem.service
 
     wait_for_service_health "doso-brainstem.service" 1

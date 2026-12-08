@@ -103,7 +103,9 @@ pub struct SafetyGate {
     motor_output_enabled: bool,
     latched_fault: Option<SafetyTripReason>,
     rejected_frames: u64,
-    soft_damp_fault_mask: u16,
+    soft_damp_fault_bits: [u32; NUM_JOINTS],
+    soft_damp_error_bits: [u8; NUM_JOINTS],
+    soft_damp_overtemp_mask: u16,
     soft_damp_allow_proprio_fault: bool,
     bus_voltage_fault_since_us: [Option<u64>; NUM_JOINTS],
 }
@@ -115,7 +117,9 @@ impl SafetyGate {
             motor_output_enabled: false,
             latched_fault: None,
             rejected_frames: 0,
-            soft_damp_fault_mask: 0,
+            soft_damp_fault_bits: [0; NUM_JOINTS],
+            soft_damp_error_bits: [0; NUM_JOINTS],
+            soft_damp_overtemp_mask: 0,
             soft_damp_allow_proprio_fault: false,
             bus_voltage_fault_since_us: [None; NUM_JOINTS],
         }
@@ -141,12 +145,31 @@ impl SafetyGate {
         self.rejected_frames
     }
 
+    fn clear_soft_damp_fault_snapshot(&mut self) {
+        self.soft_damp_fault_bits = [0; NUM_JOINTS];
+        self.soft_damp_error_bits = [0; NUM_JOINTS];
+        self.soft_damp_overtemp_mask = 0;
+        self.soft_damp_allow_proprio_fault = false;
+        self.bus_voltage_fault_since_us = [None; NUM_JOINTS];
+    }
+
+    fn record_soft_damp_fault_snapshot(&mut self, proprio: &ProprioFrame) {
+        self.soft_damp_fault_bits = [0; NUM_JOINTS];
+        self.soft_damp_error_bits = [0; NUM_JOINTS];
+        self.soft_damp_overtemp_mask = 0;
+        for (idx, j) in proprio.joints.iter().enumerate() {
+            self.soft_damp_fault_bits[idx] = j.fault_bits;
+            self.soft_damp_error_bits[idx] = j.error_bits;
+            if !j.temp_c.is_finite() || j.temp_c > self.cfg.max_temp_c {
+                self.soft_damp_overtemp_mask |= 1u16 << idx;
+            }
+        }
+    }
+
     pub fn clear_fault(&mut self, hal: &mut dyn HalBackend) -> Result<()> {
         self.latched_fault = None;
         self.motor_output_enabled = false;
-        self.soft_damp_fault_mask = 0;
-        self.soft_damp_allow_proprio_fault = false;
-        self.bus_voltage_fault_since_us = [None; NUM_JOINTS];
+        self.clear_soft_damp_fault_snapshot();
         hal.disable_motors(true)
     }
 
@@ -160,17 +183,13 @@ impl SafetyGate {
         }
         hal.enable_motors()?;
         self.motor_output_enabled = true;
-        self.soft_damp_fault_mask = 0;
-        self.soft_damp_allow_proprio_fault = false;
-        self.bus_voltage_fault_since_us = [None; NUM_JOINTS];
+        self.clear_soft_damp_fault_snapshot();
         Ok(())
     }
 
     pub fn disable_motors(&mut self, hal: &mut dyn HalBackend, clear_errors: bool) -> Result<()> {
         self.motor_output_enabled = false;
-        self.soft_damp_fault_mask = 0;
-        self.soft_damp_allow_proprio_fault = false;
-        self.bus_voltage_fault_since_us = [None; NUM_JOINTS];
+        self.clear_soft_damp_fault_snapshot();
         hal.disable_motors(clear_errors)
     }
 
@@ -269,7 +288,11 @@ impl SafetyGate {
                 );
                 return Err(SafetyTripReason::StaleProprioception);
             }
-            if j.error_bits == 0 && j.fault_bits == 0 && j.temp_c <= self.cfg.max_temp_c {
+            if j.error_bits == 0
+                && j.fault_bits == 0
+                && j.temp_c.is_finite()
+                && j.temp_c <= self.cfg.max_temp_c
+            {
                 self.bus_voltage_fault_since_us[idx] = None;
                 continue;
             }
@@ -309,11 +332,16 @@ impl SafetyGate {
         Ok(())
     }
 
-    /// Pure passive damping frame (`kp=0`, legs hold current q with `kd=damp_kd_leg`, wheels `dq=0, kd=damp_kd_wheel`).
+    /// Pure passive damping frame (`kp=0`, legs hold sanitized current q with `kd=damp_kd_leg`, wheels `dq=0, kd=damp_kd_wheel`).
     pub fn passive_damping_frame(&self, proprio: &ProprioFrame) -> MitCmd16 {
         MitCmd16(std::array::from_fn(|i| {
             if i < WHEEL_START_INDEX {
-                MitTarget::leg_pd(proprio.joints[i].q, 0.0, self.cfg.damp_kd_leg)
+                let raw_q = proprio.joints[i].q;
+                let finite_q = if raw_q.is_finite() { raw_q } else { 0.0 };
+                let safe_q = motor_limits_for_flat_index(i)
+                    .map(|l| finite_q.clamp(-l.position_max, l.position_max))
+                    .unwrap_or(finite_q);
+                MitTarget::leg_pd(safe_q, 0.0, self.cfg.damp_kd_leg)
             } else {
                 MitTarget::wheel_vel(0.0, self.cfg.damp_kd_wheel)
             }
@@ -372,7 +400,10 @@ impl SafetyGate {
     }
 
     pub fn is_bus_voltage_only_fault(j: &JointFeedback, max_temp_c: f32) -> bool {
-        if j.temp_c > max_temp_c || (j.fault_bits == 0 && j.error_bits == 0) {
+        if !j.temp_c.is_finite()
+            || j.temp_c > max_temp_c
+            || (j.fault_bits == 0 && j.error_bits == 0)
+        {
             return false;
         }
         (j.fault_bits & !ROBSTRIDE_FAULT_BUS_VOLTAGE_MASK) == 0
@@ -380,13 +411,7 @@ impl SafetyGate {
     }
 
     pub fn enter_cushioned_damp(&mut self, proprio: &ProprioFrame) {
-        let mut mask = 0u16;
-        for (idx, j) in proprio.joints.iter().enumerate() {
-            if j.error_bits != 0 || j.fault_bits != 0 || j.temp_c > self.cfg.max_temp_c {
-                mask |= 1u16 << idx;
-            }
-        }
-        self.soft_damp_fault_mask = mask;
+        self.record_soft_damp_fault_snapshot(proprio);
         self.soft_damp_allow_proprio_fault = true;
     }
 
@@ -422,14 +447,21 @@ impl SafetyGate {
             }
         } else {
             for (idx, j) in proprio.joints.iter().enumerate() {
-                if (j.error_bits != 0 || j.fault_bits != 0 || j.temp_c > self.cfg.max_temp_c)
-                    && (self.soft_damp_fault_mask & (1u16 << idx)) == 0
-                {
+                let new_fault_bits = j.fault_bits & !self.soft_damp_fault_bits[idx];
+                let new_error_bits = j.error_bits & !self.soft_damp_error_bits[idx];
+                let overtemp_now = !j.temp_c.is_finite() || j.temp_c > self.cfg.max_temp_c;
+                let new_overtemp =
+                    overtemp_now && (self.soft_damp_overtemp_mask & (1u16 << idx)) == 0;
+                if new_fault_bits != 0 || new_error_bits != 0 || new_overtemp {
                     let (leg_label, can_id) = flat_index_to_leg_can(idx)
                         .map(|(l, id)| (l.label(), id))
                         .unwrap_or(("?", 0));
-                    if Self::is_bus_voltage_only_fault(j, self.cfg.max_temp_c) {
-                        self.soft_damp_fault_mask |= 1u16 << idx;
+                    if !overtemp_now
+                        && (new_fault_bits & !ROBSTRIDE_FAULT_BUS_VOLTAGE_MASK) == 0
+                        && (new_error_bits & !COMPRESSED_BUS_VOLTAGE_MASK) == 0
+                    {
+                        self.soft_damp_fault_bits[idx] |= new_fault_bits;
+                        self.soft_damp_error_bits[idx] |= new_error_bits;
                         tracing::warn!(
                             joint_idx = idx,
                             leg = leg_label,
@@ -449,7 +481,7 @@ impl SafetyGate {
                         fault_bits = format_args!("0x{:08x}", j.fault_bits),
                         temp_c = j.temp_c,
                         vbus_v = j.vbus_v,
-                        "New motor fault during cushioned Damping; escalating to hard disable"
+                        "New motor fault or overtemperature during cushioned Damping; escalating to hard disable"
                     );
                     self.trip_into_damp(hal, proprio, SafetyTripReason::MotorFaultOrOvertemp);
                     return Err(SafetyTripReason::MotorFaultOrOvertemp);
@@ -460,12 +492,11 @@ impl SafetyGate {
         Ok(())
     }
 
-    /// Dispatches a gesture MIT frame without tilt trips or hard motor-disable fault latches.
+    /// Dispatches a gesture MIT frame without tilt or profile-bound trips.
     ///
-    /// Command finiteness, zero wheel stiffness, and CAN numeric ranges are still validated so
-    /// malformed frames are never sent to hardware; if proprioception reports an anomaly while a
-    /// gesture is running, a warning is logged while keeping motors energized under controlled PD
-    /// so the robot never drops power mid-gesture.
+    /// Command finiteness, zero wheel stiffness, and CAN numeric ranges are still validated
+    /// (malformed frames reject without hard-disabling motors), while real proprioception staleness
+    /// or sustained hardware faults trip cleanly into cushioned passive damping.
     pub fn dispatch_gesture_frame(
         &mut self,
         hal: &mut dyn HalBackend,
@@ -476,6 +507,11 @@ impl SafetyGate {
         if !self.motor_output_enabled {
             return Ok(());
         }
+        if let Some(latched) = self.latched_fault {
+            let damp = self.passive_damping_frame(proprio);
+            let _ = hal.send_mit_verified(&damp);
+            return Err(latched);
+        }
         if let Err(reason) = Self::validate_mit_frame(cmd, None) {
             self.rejected_frames += 1;
             tracing::warn!(
@@ -485,12 +521,12 @@ impl SafetyGate {
             return Err(reason);
         }
         if let Err(reason) = self.check_proprio_health(proprio, now_us) {
-            tracing::warn!(
-                ?reason,
-                online_mask = format_args!("0x{:04x}", proprio.online_mask()),
-                imu_online = proprio.imu.online,
-                "Proprioception warning during gesture playback (no hard disable)"
-            );
+            if reason.requires_hard_disable() {
+                self.trip_into_damp(hal, proprio, reason);
+            } else {
+                self.trip_into_soft_damp(hal, proprio, reason);
+            }
+            return Err(reason);
         }
         let _ = hal.send_mit_verified(cmd);
         Ok(())
@@ -512,15 +548,11 @@ impl SafetyGate {
         self.rejected_frames += 1;
         self.latched_fault = Some(reason);
         if matches!(reason, SafetyTripReason::MotorFaultOrOvertemp) {
-            let mut mask = 0u16;
-            for (idx, j) in proprio.joints.iter().enumerate() {
-                if j.error_bits != 0 || j.fault_bits != 0 || j.temp_c > self.cfg.max_temp_c {
-                    mask |= 1u16 << idx;
-                }
-            }
-            self.soft_damp_fault_mask = mask;
+            self.record_soft_damp_fault_snapshot(proprio);
         } else {
-            self.soft_damp_fault_mask = 0;
+            self.soft_damp_fault_bits = [0; NUM_JOINTS];
+            self.soft_damp_error_bits = [0; NUM_JOINTS];
+            self.soft_damp_overtemp_mask = 0;
         }
         self.soft_damp_allow_proprio_fault = matches!(
             reason,
@@ -864,5 +896,75 @@ mod tests {
             SafetyTripReason::MotorFaultOrOvertemp
         );
         assert!(!gate.motor_output_enabled());
+    }
+
+    #[test]
+    fn nan_temp_passive_damp_sanitization_same_motor_escalation_and_gesture_trip() {
+        use doso_core::ROBSTRIDE_FAULT_OVERVOLTAGE;
+
+        let mut hal = BenchNullHal::new(true);
+        let mut gate = SafetyGate::new(SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        });
+        gate.enable_motors(&mut hal).unwrap();
+        let cmd = MitCmd16::default();
+
+        // 1. passive_damping_frame sanitizes NaN / Inf / out-of-range joint angles.
+        let mut corrupt = hal.sample_proprio(1_000);
+        corrupt.joints[0].q = f64::NAN;
+        corrupt.joints[1].q = f64::INFINITY;
+        corrupt.joints[2].q = -99.0;
+        let sanitized = gate.passive_damping_frame(&corrupt);
+        assert_eq!(sanitized.0[0].q, 0.0);
+        assert_eq!(sanitized.0[1].q, 0.0);
+        assert!(SafetyGate::validate_mit_frame(&sanitized, None).is_ok());
+
+        // 2. NaN temperature combined with bus overVoltage is NOT debounced; trips immediately.
+        let mut p_nan = hal.sample_proprio(2_000);
+        p_nan.joints[0].fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE;
+        p_nan.joints[0].error_bits = 0x40;
+        p_nan.joints[0].temp_c = f32::NAN;
+        assert_eq!(
+            gate.filter_and_dispatch(&mut hal, &p_nan, 2_000, None, &cmd)
+                .unwrap_err(),
+            SafetyTripReason::MotorFaultOrOvertemp
+        );
+
+        // 3. Same motor gaining a new fatal fault bit or overtemp during cushioned damp escalates.
+        gate.clear_fault(&mut hal).unwrap();
+        gate.enable_motors(&mut hal).unwrap();
+        let mut p_same = hal.sample_proprio(10_000);
+        p_same.joints[0].fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE;
+        p_same.joints[0].error_bits = 0x40;
+        gate.enter_cushioned_damp(&p_same);
+        let damp = gate.passive_damping_frame(&p_same);
+        assert!(gate
+            .dispatch_protective_damp(&mut hal, &p_same, 11_000, &damp)
+            .is_ok());
+        // Adding bit 1 (threePhaseCurrentFault) to the SAME motor (joint 0) must escalate!
+        p_same.joints[0].error_bits |= 0x02;
+        assert_eq!(
+            gate.dispatch_protective_damp(&mut hal, &p_same, 12_000, &damp)
+                .unwrap_err(),
+            SafetyTripReason::MotorFaultOrOvertemp
+        );
+        assert!(!gate.motor_output_enabled());
+
+        // 4. dispatch_gesture_frame trips into cushioned soft damp on sustained hardware fault.
+        gate.clear_fault(&mut hal).unwrap();
+        gate.enable_motors(&mut hal).unwrap();
+        let mut p_gest = hal.sample_proprio(20_000);
+        p_gest.joints[4].error_bits = 0x08;
+        assert_eq!(
+            gate.dispatch_gesture_frame(&mut hal, &p_gest, 20_000, &cmd)
+                .unwrap_err(),
+            SafetyTripReason::MotorFaultOrOvertemp
+        );
+        assert!(gate.motor_output_enabled());
+        assert_eq!(
+            gate.latched_fault(),
+            Some(SafetyTripReason::MotorFaultOrOvertemp)
+        );
     }
 }

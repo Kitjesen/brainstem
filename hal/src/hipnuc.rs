@@ -112,6 +112,12 @@ pub fn decode_hi91_payload(bytes: &[u8], monotonic_us: u64) -> Result<ImuState> 
             HI91_PAYLOAD_LEN
         );
     }
+    if bytes[0] != 0x91 {
+        bail!(
+            "Unexpected Hipnuc packet tag 0x{:02x}; expected Hi91 (0x91)",
+            bytes[0]
+        );
+    }
     let f32_at = |off: usize| -> f64 {
         f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as f64
     };
@@ -134,6 +140,11 @@ pub fn decode_hi91_payload(bytes: &[u8], monotonic_us: u64) -> Result<ImuState> 
         .any(|v| !v.is_finite())
     {
         bail!("Hi91 payload contains non-finite IMU values");
+    }
+
+    let q_norm_sq = qw * qw + qx * qx + qy * qy + qz * qz;
+    if q_norm_sq < 0.25 {
+        bail!("Hi91 payload contains degenerate quaternion norm^2={q_norm_sq:.6}");
     }
 
     let projected_gravity = rotate_unit_neg_z_by_quat(qw, qx, qy, qz);

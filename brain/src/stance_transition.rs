@@ -12,6 +12,7 @@
 //!   - Rear knee branch (`RR_calf < -PI && RL_calf > +PI`) is NEVER crossed via linear joint lerp.
 
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 use doso_core::{JointVec16, MitCmd16, MitTarget, NUM_JOINTS, WHEEL_START_INDEX};
 
@@ -687,7 +688,11 @@ impl StanceTransitionController {
         target_wheel_kd: [f64; 4],
         pitch_init: f64,
     ) -> Self {
-        let (mut q_grid, mut feet_grid) = build_4wheel_x_to_elbow_manifold(241);
+        type Manifold241Cache = (Vec<[f64; 12]>, Vec<[[f64; 3]; 4]>);
+        static MANIFOLD_241: OnceLock<Manifold241Cache> = OnceLock::new();
+        let (base_q, base_feet) =
+            MANIFOLD_241.get_or_init(|| build_4wheel_x_to_elbow_manifold(241));
+        let (mut q_grid, mut feet_grid) = (base_q.clone(), base_feet.clone());
         if direction == StanceDirection::ElbowToX {
             q_grid.reverse();
             feet_grid.reverse();

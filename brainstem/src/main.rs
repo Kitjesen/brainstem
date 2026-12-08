@@ -313,11 +313,16 @@ fn prepare_linux_cpu_isolation(requested_rt_cpus: &[usize]) -> Vec<usize> {
         );
         return Vec::new();
     }
-    let max_cpus = libc::CPU_SETSIZE as usize;
+    let nproc = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) };
+    let max_cpus = if nproc > 0 {
+        (nproc as usize).min(libc::CPU_SETSIZE as usize)
+    } else {
+        libc::CPU_SETSIZE as usize
+    };
     let active_rt: Vec<usize> = requested_rt_cpus
         .iter()
         .copied()
-        .filter(|&cpu| cpu < max_cpus && unsafe { libc::CPU_ISSET(cpu, &orig_set) })
+        .filter(|&cpu| cpu < max_cpus)
         .collect();
     if active_rt.is_empty() {
         info!(
@@ -918,6 +923,8 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
             let mut shm_cmd_reader: Option<ExternalCmdReader> = None;
             let mut last_shm_cmd_seq = 0u64;
             let mut shm_session_id = String::new();
+            let mut last_external_active = false;
+            let mut last_shm_open_attempt: Option<Instant> = None;
 
             pin_rt_thread_cpus_best_effort(&active_rt_cpus);
             lock_process_memory_best_effort();
@@ -925,6 +932,27 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
             let _ = rt_ready_tx.send(());
 
             run_rt_loop_paced(&rt_stop, || {
+                if shm_enabled
+                    && last_external_active
+                    && shm_cmd_reader.is_none()
+                    && last_shm_open_attempt
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+                {
+                    last_shm_open_attempt = Some(Instant::now());
+                    #[cfg(target_os = "linux")]
+                    let shm_ready = {
+                        let clean = shm_cmd_name.trim_start_matches('/');
+                        std::fs::metadata(format!("/dev/shm/{clean}"))
+                            .map(|m| m.len() >= 4096)
+                            .unwrap_or(false)
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let shm_ready = true;
+                    if shm_ready {
+                        shm_cmd_reader = ExternalCmdReader::open(&shm_cmd_name).ok();
+                    }
+                }
+
                 let now_us = rt_shared.now_us();
                 rt_shared.mark_rt_tick(now_us);
                 let mut guard = rt_shared
@@ -933,24 +961,22 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if shm_enabled && guard.external.active {
                     let active_sid = guard.external.session_id.as_str();
-                    if shm_cmd_reader.is_none() {
-                        shm_cmd_reader = ExternalCmdReader::open(&shm_cmd_name).ok();
-                    }
                     if shm_session_id != active_sid {
                         shm_session_id.clear();
                         shm_session_id.push_str(active_sid);
-                        last_shm_cmd_seq = shm_cmd_reader
-                            .as_ref()
-                            .map(|reader| reader.write_seq())
-                            .unwrap_or(0);
+                        last_shm_cmd_seq = 0;
                     }
                     if let Some(reader) = &shm_cmd_reader {
                         let expected_hash = doso_shm_ipc::fnv1a_64(shm_session_id.as_bytes());
                         if let Some((seq, cmd_payload)) = reader.read_latest(last_shm_cmd_seq) {
                             last_shm_cmd_seq = seq;
-                            let age_us = doso_shm_ipc::monotonic_us()
-                                .saturating_sub(cmd_payload.monotonic_us);
-                            if cmd_payload.session_id_hash == expected_hash && age_us <= 200_000 {
+                            let shm_now = doso_shm_ipc::monotonic_us();
+                            let stale_ok =
+                                shm_now.saturating_sub(cmd_payload.monotonic_us) <= 200_000;
+                            let future_ok =
+                                cmd_payload.monotonic_us <= shm_now.saturating_add(50_000);
+                            if cmd_payload.session_id_hash == expected_hash && stale_ok && future_ok
+                            {
                                 let targets = std::array::from_fn(|i| MitTarget {
                                     q: cmd_payload.q[i],
                                     dq: cmd_payload.dq[i],
@@ -968,15 +994,24 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
                     }
                 } else {
                     shm_session_id.clear();
+                    last_shm_cmd_seq = 0;
                 }
+                last_external_active = guard.external.active;
                 guard.tick_200hz(now_us);
 
                 let p = *guard.latest_proprio();
-                let shm_payload = shm_writer.as_ref().map(|_| {
-                    let st = guard.status_snapshot(now_us);
-                    DosoProprioPayload {
+                let shm_flags = shm_writer.as_ref().map(|_| guard.rt_shm_flags());
+                drop(guard);
+
+                proprio_writer.publish(&p);
+                rt_shared.publish_proprio(p);
+
+                if let (Some(writer), Some((fsm_state, control_owner, motor_output_enabled, critical_motor_fault))) =
+                    (&mut shm_writer, shm_flags)
+                {
+                    let payload = DosoProprioPayload {
                         sequence: p.sequence,
-                        monotonic_us: p.monotonic_us,
+                        monotonic_us: doso_shm_ipc::monotonic_us(),
                         imu_quat_wxyz: p.imu.quat_wxyz,
                         imu_gyro_rad_s: p.imu.gyro_rad_s,
                         imu_accel_m_s2: p.imu.accel_m_s2,
@@ -987,20 +1022,13 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
                         joint_status: std::array::from_fn(|i| p.joints[i].status_code as u16),
                         joint_online_mask: p.online_mask(),
                         imu_fresh: u8::from(p.imu.online),
-                        cms_state: st.fsm_state.to_public_body_kind() as u8,
-                        control_owner: st.source_owner as u8,
-                        motor_output_enabled: u8::from(st.motor_output_enabled),
-                        critical_motor_fault: u8::from(st.critical_motor_fault),
+                        cms_state: fsm_state.to_public_body_kind() as u8,
+                        control_owner: control_owner as u8,
+                        motor_output_enabled: u8::from(motor_output_enabled),
+                        critical_motor_fault: u8::from(critical_motor_fault),
                         _reserved: [0; 9],
-                    }
-                });
-                drop(guard);
-
-                proprio_writer.publish(&p);
-                rt_shared.publish_proprio(p);
-
-                if let (Some(writer), Some(payload)) = (&mut shm_writer, shm_payload.as_ref()) {
-                    let _ = writer.publish(payload);
+                    };
+                    let _ = writer.publish(&payload);
                 }
             });
         })?;
@@ -1070,25 +1098,28 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
 
     // 2) Graceful SitDown (up to 12s, retrying deferred handstand/broadjump once settled onto 4 wheels,
     //    and allowing full 9.4s All-Elbow StanceFlip -> SitDown) + verified motor disable (up to 300ms).
-    let needs_graceful_sit = shared.lock_engine().begin_graceful_shutdown();
-    if needs_graceful_sit {
-        info!("Shutdown: waiting up to 12s for graceful SitDown to Grounded...");
-        let sit_deadline = Instant::now() + Duration::from_secs(12);
-        while Instant::now() < sit_deadline {
-            let done = shared.lock_engine().poll_graceful_shutdown_sit_down();
-            if done {
-                break;
+    //    Skip graceful SitDown wait immediately if the RT loop exited/panicked so shutdown proceeds directly to emergency damp/disable.
+    if signal_name != "RT_LOOP_EXIT" && !shared.is_rt_exited() {
+        let needs_graceful_sit = shared.lock_engine().begin_graceful_shutdown();
+        if needs_graceful_sit {
+            info!("Shutdown: waiting up to 12s for graceful SitDown to Grounded...");
+            let sit_deadline = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < sit_deadline {
+                let done = shared.lock_engine().poll_graceful_shutdown_sit_down();
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let _ = shared.lock_engine().disable_motors(false);
-        let disable_deadline = Instant::now() + Duration::from_millis(300);
-        while Instant::now() < disable_deadline {
-            let confirmed = shared.lock_engine().hal.motor_disable_confirmed();
-            if confirmed {
-                break;
+            let _ = shared.lock_engine().disable_motors(false);
+            let disable_deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < disable_deadline {
+                let confirmed = shared.lock_engine().hal.motor_disable_confirmed();
+                if confirmed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
