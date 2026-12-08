@@ -1588,7 +1588,6 @@ mod linux_hal {
                         leg = ?item.leg,
                         "SocketCAN motor enable frame dropped after transient TX retries; reverting enable"
                     );
-                    self.core.set_motors_enabled_state(false);
                     let _ = self.disable_motors(false);
                     bail!("Failed transmitting Enable frame on {:?}", item.leg);
                 }
@@ -2003,5 +2002,44 @@ mod tests {
         assert!(maint
             .iter()
             .any(|f| f.leg == LegId::Fr && f.frame == exp_report));
+    }
+
+    #[test]
+    fn partial_enable_revert_disable_keeps_pending_until_confirmed() {
+        let (mut core, _) = SocketCanCore::new(true).unwrap();
+        // Bring all 16 joints online with status_code = 0 (disabled).
+        for idx in 0..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            core.ingest_rx_frame(
+                leg,
+                RsDataFrame {
+                    mode: 0x18,
+                    data2: can_id as u16,
+                    can_id: DEFAULT_HOST_ID,
+                    data1: [0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x2C],
+                }
+                .to_can_frame(),
+                10_000,
+            );
+        }
+        assert!(core.motor_disable_confirmed());
+
+        // Simulate enable_motors() succeeded in core, then a CAN TX drop triggers immediate disable_motors(false)
+        // before any joint has echoed status_code == 2.
+        let _enable_frames = core.enable_motors().unwrap();
+        assert!(core.motors_enabled());
+        let disable_frames = core.disable_motors(false).unwrap();
+        assert_eq!(disable_frames.len(), NUM_JOINTS);
+        assert!(!core.motors_enabled());
+        assert!(
+            core.disable_pending(),
+            "reverting partial enable must keep disable_pending=true across online joints"
+        );
+        assert!(!core.motor_disable_confirmed());
+
+        // Next tick must retry disable frames until motors confirm status_code == 0.
+        let mut retry_tx = Vec::new();
+        core.sample_proprio_step(15_000, |f| retry_tx.push(f));
+        assert_eq!(retry_tx.len(), NUM_JOINTS);
     }
 }

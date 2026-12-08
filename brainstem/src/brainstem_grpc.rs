@@ -248,15 +248,19 @@ fn build_profile_info(guard: &BrainEngine) -> rpc::ProfileInfo {
 
     let mut caps = Vec::new();
     let mut active_mode_id = current.clone();
-    for (slot, target) in guard.policies.slots() {
+    let mut sorted_slots: Vec<(&String, &String)> = guard.policies.slots().iter().collect();
+    sorted_slots.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let mut active_mode_matched = false;
+    for (slot, target) in sorted_slots {
         let Some(pkg) = guard.policies.get(target) else {
             continue;
         };
         if pkg.graph.manifest().kind != doso_policy::PolicyKind::Locomotion {
             continue;
         }
-        if target == &current {
+        if !active_mode_matched && target == &current {
             active_mode_id = slot.clone();
+            active_mode_matched = true;
         }
         let bh = pkg
             .graph
@@ -1101,7 +1105,7 @@ impl rpc::robot_external_control_server::RobotExternalControl for BrainstemGrpcS
         let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         guard
-            .verify_external_token(&tok)
+            .verify_external_token_at(&tok, now)
             .map_err(|e| Status::permission_denied(e.to_string()))?;
         guard.external.expires_us = now + 500_000;
         Ok(Response::new(ext_status(&guard, false)))
@@ -1142,7 +1146,7 @@ impl rpc::robot_external_control_server::RobotExternalControl for BrainstemGrpcS
                 let res = {
                     let now = shared.now_us();
                     let mut guard = shared.lock_engine();
-                    if let Err(err) = guard.verify_external_token(&frame.session_token) {
+                    if let Err(err) = guard.verify_external_token_at(&frame.session_token, now) {
                         Err(Status::permission_denied(err.to_string()))
                     } else {
                         if frame.targets.len() == NUM_JOINTS {
@@ -1297,6 +1301,14 @@ impl rpc::robot_recovery_server::RobotRecovery for BrainstemGrpcServer {
         let inner = req.into_inner();
         let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
+        if !guard.safety.motor_output_enabled() {
+            return Ok(Response::new(rpc::RecoveryActionReply {
+                operation_id: inner.operation_id,
+                decision: rpc::RecoveryActionDecision::Rejected as i32,
+                phase: guard.recovery.phase() as i32,
+                reason: "Recovery requires motors to be enabled before Start".into(),
+            }));
+        }
         let Some(rec_name) = guard.recovery.policy_name().map(str::to_owned) else {
             return Err(Status::failed_precondition("Recovery policy not loaded"));
         };

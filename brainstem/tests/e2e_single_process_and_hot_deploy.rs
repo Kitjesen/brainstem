@@ -2218,6 +2218,39 @@ async fn hot_deploy_overwrite_active_refused_and_activation_failure_rolls_back_s
     let v_ow: serde_json::Value = serde_json::from_str(&body_ow).unwrap();
     assert_eq!(v_ow["stage"], "safety_gate");
 
+    // Pushing a new recovery policy (kind: recovery / slot: recovery) with activate:false while motors
+    // are enabled must ALSO be blocked by safety_gate so live Recovery bindings are never mutated mid-motion.
+    let yaml_rec_cand = base_yaml
+        .replacen(
+            &format!("name: {}", parsed_manifest.name),
+            "name: recovery_unsafe_cand",
+            1,
+        )
+        .replacen("kind: locomotion", "kind: recovery", 1);
+    let rec_payload = serde_json::json!({
+        "manifest_yaml": yaml_rec_cand,
+        "onnx_base64": onnx_b64,
+        "golden_json": good_golden,
+        "slot": "recovery",
+        "shadow_frames": 0,
+        "activate": false,
+    })
+    .to_string();
+    let (code_rec, body_rec) = admin_http_with_auth(
+        "POST",
+        addr,
+        "/v1/policies/push",
+        Some(&rec_payload),
+        Some("tok"),
+    )
+    .await;
+    assert_eq!(
+        code_rec, 409,
+        "activate:false pushing recovery policy while motors enabled must fail: {body_rec}"
+    );
+    let v_rec: serde_json::Value = serde_json::from_str(&body_rec).unwrap();
+    assert_eq!(v_rec["stage"], "safety_gate");
+
     // 2. Latch a safety fault while Grounded & disabled, then push a `kind: locomotion` candidate to
     //    `custom_slot` with `activate: true` -> passes safety_gate, fails switch_profile, and rolls back slot to `custom_v1`.
     {

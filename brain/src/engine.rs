@@ -1283,6 +1283,14 @@ impl BrainEngine {
         Ok(())
     }
 
+    pub fn verify_external_token_at(&self, token: &str, now_us: u64) -> Result<()> {
+        self.verify_external_token(token)?;
+        if now_us >= self.external.expires_us {
+            bail!("ExternalControl lease already expired");
+        }
+        Ok(())
+    }
+
     pub fn external_enable_motors(&mut self) -> Result<()> {
         if self.shutting_down {
             bail!("ExternalControl.Enable refused during shutdown");
@@ -1341,7 +1349,24 @@ impl BrainEngine {
             self.fsm = FsmState::Grounded;
         }
         tracing::info!(clear_errors, fsm = ?self.fsm, "Motors disabled");
-        self.safety.disable_motors(self.hal.as_mut(), clear_errors)
+        let res = self.safety.disable_motors(self.hal.as_mut(), clear_errors);
+        if self.recovery.selected()
+            && matches!(
+                self.recovery.phase(),
+                RecoveryPhase::Waiting
+                    | RecoveryPhase::Recovering
+                    | RecoveryPhase::Balanced
+                    | RecoveryPhase::Lowering
+                    | RecoveryPhase::ProneHold
+                    | RecoveryPhase::StandUp
+                    | RecoveryPhase::Standing
+                    | RecoveryPhase::SitDown
+            )
+        {
+            self.recovery
+                .abort_to_failed(self.hal.motor_disable_confirmed());
+        }
+        res
     }
 
     pub fn clear_motor_fault(&mut self) -> Result<()> {
@@ -1380,6 +1405,7 @@ impl BrainEngine {
         if self.shutting_down {
             bail!("StandUp refused during shutdown");
         }
+        self.cancel_pending_broadjump("stand_up");
         if self.is_broadjump_active() {
             bail!("StandUp refused while Broadjump is active");
         }
@@ -1711,6 +1737,7 @@ impl BrainEngine {
         {
             bail!("SitDown requires Standing, Walking, or active StandUp/Gesture transition");
         }
+        self.cancel_pending_broadjump("sit_down");
         if self.fsm == FsmState::Walking
             && (self.handstand_cmd
                 || self.is_broadjump_active()
@@ -1843,6 +1870,7 @@ impl BrainEngine {
         let recovery_standing =
             self.fsm == FsmState::Recovery && self.recovery.phase() == RecoveryPhase::Standing;
         self.record_jump_abort(now_us, "graceful_shutdown");
+        self.cancel_pending_broadjump("graceful_shutdown");
         self.jump_armed_until_us = 0;
         self.recovery.force_abort();
         self.external = ExternalSessionState::default();
@@ -1857,6 +1885,12 @@ impl BrainEngine {
             self.fsm = FsmState::Standing;
         }
         if self.fsm == FsmState::Grounded {
+            return true;
+        }
+        if matches!(
+            self.transition_task,
+            Some(TransitionTask::ProfileSwitch { .. })
+        ) {
             return true;
         }
         if self.fsm != FsmState::Damping && self.sit_down().is_err() {
@@ -2428,6 +2462,9 @@ impl BrainEngine {
         if !self.external.active {
             bail!("No active ExternalControl session");
         }
+        if now_us >= self.external.expires_us {
+            bail!("ExternalControl lease already expired");
+        }
         if seq <= self.external.last_sequence {
             bail!("Stale external frame sequence {seq}");
         }
@@ -2724,6 +2761,7 @@ impl BrainEngine {
                 }
             } else if let Some(button) = stand_up_button {
                 if self.fsm == FsmState::Walking {
+                    self.cancel_pending_broadjump("yunzhuo_stand_up");
                     if self.handstand_cmd
                         || self.is_broadjump_active()
                         || (self.has_proprio
@@ -2902,36 +2940,37 @@ impl BrainEngine {
                 }
                 return;
             }
-            if let Some(cmd) = self.external.latest_cmd {
-                if let Ok(dispatched) = self.dispatch_mit_checked(&proprio, now_us, None, &cmd) {
-                    let (pose, kp, kd) = Self::extract_cmd_vectors(&dispatched);
-                    self.last_commanded_pose = pose;
-                    self.last_commanded_kp = kp;
-                    self.last_commanded_kd = kd;
-                    if is_policy_tick {
+            if self.safety.motor_output_enabled() {
+                if let Some(cmd) = self.external.latest_cmd {
+                    if let Ok(dispatched) = self.dispatch_mit_checked(&proprio, now_us, None, &cmd)
+                    {
+                        let (pose, kp, kd) = Self::extract_cmd_vectors(&dispatched);
+                        self.last_commanded_pose = pose;
+                        self.last_commanded_kp = kp;
+                        self.last_commanded_kd = kd;
+                        if is_policy_tick {
+                            self.record_history(
+                                now_us,
+                                &proprio,
+                                prev_action,
+                                pose,
+                                kp,
+                                kd,
+                                Vec::new(),
+                            );
+                        }
+                    } else if is_policy_tick {
                         self.record_history(
                             now_us,
                             &proprio,
                             prev_action,
-                            pose,
-                            kp,
-                            kd,
+                            self.last_commanded_pose,
+                            JointVec16::zero(),
+                            JointVec16::zero(),
                             Vec::new(),
                         );
                     }
-                } else if is_policy_tick {
-                    self.record_history(
-                        now_us,
-                        &proprio,
-                        prev_action,
-                        self.last_commanded_pose,
-                        JointVec16::zero(),
-                        JointVec16::zero(),
-                        Vec::new(),
-                    );
-                }
-            } else {
-                if self.safety.motor_output_enabled() {
+                } else {
                     if let Err(reason) = self.safety.check_proprio_health(&proprio, now_us) {
                         self.external = ExternalSessionState::default();
                         if !reason.requires_hard_disable() {
@@ -2954,18 +2993,28 @@ impl BrainEngine {
                         }
                         return;
                     }
+                    if is_policy_tick {
+                        self.record_history(
+                            now_us,
+                            &proprio,
+                            prev_action,
+                            self.last_commanded_pose,
+                            JointVec16::zero(),
+                            JointVec16::zero(),
+                            Vec::new(),
+                        );
+                    }
                 }
-                if is_policy_tick {
-                    self.record_history(
-                        now_us,
-                        &proprio,
-                        prev_action,
-                        self.last_commanded_pose,
-                        JointVec16::zero(),
-                        JointVec16::zero(),
-                        Vec::new(),
-                    );
-                }
+            } else if is_policy_tick {
+                self.record_history(
+                    now_us,
+                    &proprio,
+                    prev_action,
+                    self.last_commanded_pose,
+                    JointVec16::zero(),
+                    JointVec16::zero(),
+                    Vec::new(),
+                );
             }
             return;
         }
@@ -3108,7 +3157,13 @@ impl BrainEngine {
                     wheel_q_rel[w] += 0.5 * (prev_wheel_dq[w] + dq) * dt_s;
                     prev_wheel_dq[w] = dq;
                 }
-                if proprio.imu.online && proprio.imu.timestamp_us != *last_imu_ts_us {
+                if proprio.imu.online && proprio.imu.timestamp_us > *last_imu_ts_us {
+                    let imu_dt_s = if *last_imu_ts_us == 0 {
+                        dt_s
+                    } else {
+                        ((proprio.imu.timestamp_us - *last_imu_ts_us) as f64 * 1e-6)
+                            .clamp(0.0, 0.05)
+                    };
                     let g_now: [f64; 3] = std::array::from_fn(|k| {
                         let v = proprio.imu.gyro_rad_s[k];
                         if v.is_finite() {
@@ -3122,7 +3177,7 @@ impl BrainEngine {
                         *prev_gyro_rad_s,
                         g_now,
                         proprio.imu.projected_gravity,
-                        dt_s,
+                        imu_dt_s,
                         gyro_low_rate_hold_s,
                     );
                     *prev_gyro_rad_s = g_now;
@@ -4763,6 +4818,12 @@ impl BrainEngine {
             self.broadjump.pending_delay_ticks = 0;
             self.broadjump.last_outcome = format!("cancelled:{reason}");
             self.finalize_broadjump_trace(&format!("broadjump_cancelled:{reason}"));
+        }
+    }
+
+    fn cancel_pending_broadjump(&mut self, reason: &str) {
+        if self.broadjump.active_step.is_none() && self.broadjump.pending_delay_ticks > 0 {
+            self.cancel_broadjump(reason);
         }
     }
 
@@ -10132,5 +10193,205 @@ capabilities:
         } else {
             panic!("expected active MotionJump");
         }
+    }
+
+    #[test]
+    fn motion_jump_100hz_imu_uses_imu_timestamp_delta_without_losing_rotation() {
+        let mut j_engine = standing_engine("thunder_flat_v1_0_0");
+        register_mock_jump(&mut j_engine);
+        let mut j_us = settle_standing_with_jump(&mut j_engine, 100_000);
+        j_engine.set_jump_armed(true, j_us).unwrap();
+        j_engine.trigger_jump(j_us, true).unwrap();
+
+        // Feed 100Hz IMU (timestamp advances 10ms every 2nd 200Hz tick) at ~pi/2 over 0.06s (12 ticks,
+        // staying inside total_policy_steps=4 = 16 ticks of mock MotionJump).
+        let omega_y = -std::f64::consts::FRAC_PI_2 / 0.06;
+        let mut imu_ts = j_engine.latest_proprio.imu.timestamp_us;
+        for tick in 0..12u64 {
+            j_us += 5_000;
+            if tick % 2 == 1 {
+                imu_ts += 10_000;
+            }
+            let mut p = standing_proprio(j_us, 50.4, 30.0);
+            p.imu.timestamp_us = imu_ts;
+            p.imu.gyro_rad_s = [0.0, omega_y, 0.0];
+            j_engine.step_with_inputs(p, doso_core::RemotePadState::default(), j_us, tick % 4 == 0);
+        }
+        if let Some(super::TransitionTask::MotionJump { gyro_gravity, .. }) =
+            j_engine.transition_task
+        {
+            // Full 90 deg rotation rotates [0, 0, -1] to roughly [±1, 0, 0] (|gz| < 0.25, |gx| > 0.9);
+            // using 5ms loop dt instead of 10ms IMU delta would only rotate 45 deg (|gz| ~ 0.71).
+            assert!(
+                gyro_gravity[2].abs() < 0.25 && gyro_gravity[0].abs() > 0.9,
+                "100Hz IMU must integrate full 10ms IMU delta, got {gyro_gravity:?}"
+            );
+        } else {
+            panic!("expected active MotionJump");
+        }
+    }
+
+    #[test]
+    fn pending_broadjump_is_cancelled_on_sit_down_stand_up_and_shutdown() {
+        let yaml = r#"
+schema_version: 2
+name: thunder_jump_pending_cancel_unit
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: "mock.onnx"
+inputs:
+  - tensor: obs
+    history:
+      length: 5
+      layout: term_major
+      order: oldest_first
+      padding: repeat_first
+    obs:
+      - gravity
+      - { source: gyro_rad_s, scale: 1.0 }
+      - { source: joint_pos_rel, subset: legs12, scale: 1.0 }
+      - { source: joint_vel, scale_per_group: [1.0, 1.0, 1.0, 1.0] }
+      - last_action
+    tail_obs:
+      - cmd_joystick_jump
+action_decode:
+  scale_per_group: [0.15, 0.5, 0.5, 5.0]
+  raw_clip: [-6.0, 6.0]
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+capabilities:
+  joystick_jump:
+    duration_s: 1.60
+    max_dx_m: 0.70
+    max_dy_m: 0.45
+    cooldown_s: 1.50
+    entry_settle_ticks: 5
+"#;
+        let pkg = LoadedPolicyPackage::load_and_verify(
+            yaml,
+            b"mock",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine.register_policy(pkg, Some("broadjump")).unwrap();
+        engine.switch_profile("broadjump").unwrap();
+        let mut now_us = 20_000u64;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 52.0, 35.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.enable_motors().unwrap();
+        engine.stand_up().unwrap();
+        now_us = drive_to_completion(&mut engine, now_us, 200);
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        // 1. SitDown cancels pending (unlaunched) settle countdown immediately.
+        let st = engine.trigger_broadjump(0.5, 0.0, now_us).unwrap();
+        assert_eq!(st.pending_settle_ticks, 5);
+        assert!(!st.active);
+        engine.sit_down().unwrap();
+        assert!(!engine.is_broadjump_active());
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        now_us = drive_to_completion(&mut engine, now_us, 300);
+        assert_eq!(engine.fsm, FsmState::Grounded);
+        engine.stand_up().unwrap();
+        now_us = drive_to_completion(&mut engine, now_us, 300);
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        // 2. StandUp while settling cancels pending countdown and transitions cleanly to Standing.
+        let st2 = engine.trigger_broadjump(0.5, 0.0, now_us).unwrap();
+        assert_eq!(st2.pending_settle_ticks, 5);
+        engine.stand_up().unwrap();
+        assert!(!engine.is_broadjump_active());
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        now_us = drive_to_completion(&mut engine, now_us, 300);
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        // 3. Graceful shutdown while settling cancels pending countdown and initiates SitDown.
+        let st3 = engine.trigger_broadjump(0.5, 0.0, now_us).unwrap();
+        assert_eq!(st3.pending_settle_ticks, 5);
+        assert!(engine.begin_graceful_shutdown());
+        assert!(!engine.is_broadjump_active());
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+    }
+
+    #[test]
+    fn disable_motors_aborts_active_recovery_and_external_rejects_expired_submit() {
+        let pkg_dir = repo_root().join("models").join("packages");
+        let flat_pkg =
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_flat_v1_0_0")).unwrap();
+        let rec_pkg =
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_recovery_v0_0_2")).unwrap();
+
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine.register_policy(flat_pkg, Some("flat")).unwrap();
+        engine.register_policy(rec_pkg, Some("recovery")).unwrap();
+        engine.switch_profile("flat").unwrap();
+
+        let now_us = 50_000u64;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 50.4, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        let tok = engine.recovery_enter("op-disable-abort", now_us).unwrap();
+        engine.recovery_enable_motors(&tok, now_us).unwrap();
+        assert_eq!(
+            engine.recovery.phase(),
+            super::super::recovery::RecoveryPhase::Waiting
+        );
+        // Disabling motors while Recovery is Waiting must abort Recovery to Failed while keeping token valid for exit.
+        engine.disable_motors(false).unwrap();
+        assert_eq!(
+            engine.recovery.phase(),
+            super::super::recovery::RecoveryPhase::Failed
+        );
+        assert!(engine.recovery.selected());
+        engine.recovery_exit(&tok).unwrap();
+        assert!(!engine.recovery.selected());
+        assert_eq!(engine.fsm, FsmState::Grounded);
+
+        // ExternalControl must reject expired submit/token and never mutate last_active_mit while motors disabled.
+        engine.external_enter("ext-exp", now_us).unwrap();
+        let ext_tok = engine.external.session_token.clone();
+        let mut cmd = doso_core::MitCmd16::default();
+        cmd.0[0] = doso_core::MitTarget::leg_pd(0.2, 60.0, 4.0);
+        engine
+            .external_submit_frame(1, cmd, now_us + 10_000)
+            .unwrap();
+        engine.step_with_inputs(
+            standing_proprio(now_us + 15_000, 50.4, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us + 15_000,
+            true,
+        );
+        assert!(
+            engine.last_active_mit.is_none(),
+            "disabled External session must not populate last_active_mit"
+        );
+        let expired_us = engine.external.expires_us + 1;
+        assert!(engine
+            .verify_external_token_at(&ext_tok, expired_us)
+            .is_err());
+        assert!(engine.external_submit_frame(2, cmd, expired_us).is_err());
     }
 }

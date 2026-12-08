@@ -107,6 +107,7 @@ mod linux_reader {
     struct SharedImuSlot {
         state: ImuSerialState,
         last_rx_instant: Option<Instant>,
+        last_rx_sample_ts_us: Option<(Instant, u64)>,
     }
 
     /// Non-blocking Linux `termios` background reader for Hipnuc Hi91 IMU (`/dev/imu` / `/dev/ttyUSB*`).
@@ -147,6 +148,7 @@ mod linux_reader {
                     st
                 },
                 last_rx_instant: None,
+                last_rx_sample_ts_us: None,
             }));
             let stop_flag = Arc::new(AtomicBool::new(false));
             let worker_shared = Arc::clone(&shared);
@@ -175,8 +177,11 @@ mod linux_reader {
 
         /// Reads latest `ImuState` translated into the caller's `now_us` clock domain so there is
         /// zero clock skew regardless of when the caller's monotonic epoch started.
+        ///
+        /// Caches the translated `timestamp_us` per received frame (`rx_at`) so repeated calls
+        /// without a new IMU packet return a bit-identical timestamp without scheduling jitter.
         pub fn sample(&self, now_us: u64) -> ImuState {
-            let guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
             let Some(rx_at) = guard.last_rx_instant else {
                 return ImuState {
                     online: false,
@@ -184,8 +189,18 @@ mod linux_reader {
                 };
             };
             let age_us = Instant::now().saturating_duration_since(rx_at).as_micros() as u64;
+            let sample_ts = match guard.last_rx_sample_ts_us {
+                Some((cached_rx, cached_ts)) if cached_rx == rx_at && cached_ts <= now_us => {
+                    cached_ts
+                }
+                _ => {
+                    let ts = now_us.saturating_sub(age_us);
+                    guard.last_rx_sample_ts_us = Some((rx_at, ts));
+                    ts
+                }
+            };
             let mut out = guard.state.latest;
-            out.timestamp_us = now_us.saturating_sub(age_us);
+            out.timestamp_us = sample_ts;
             if age_us > IMU_STALE_TIMEOUT_US {
                 out.online = false;
             }
@@ -313,6 +328,7 @@ mod linux_reader {
                         let decoded = guard.state.push_chunk(&buf[..n as usize], rel_us);
                         if decoded > 0 {
                             guard.last_rx_instant = Some(now_inst);
+                            guard.last_rx_sample_ts_us = None;
                         }
                     } else if n == 0 {
                         Self::disconnect_fd(&mut fd, &shared);
@@ -433,9 +449,16 @@ mod linux_reader {
                     "SerialImuReader must stay connected and online after draining PTY frame"
                 );
                 thread::sleep(Duration::from_millis(30));
+                let s1 = reader.sample(t0.elapsed().as_micros().max(1) as u64);
                 assert!(
-                    reader.sample(t0.elapsed().as_micros().max(1) as u64).online,
+                    s1.online,
                     "SerialImuReader must remain online while idle (<200ms) instead of EOF disconnecting"
+                );
+                thread::sleep(Duration::from_millis(10));
+                let s2 = reader.sample(t0.elapsed().as_micros().max(1) as u64);
+                assert_eq!(
+                    s1.timestamp_us, s2.timestamp_us,
+                    "Repeated sample() without a new IMU frame must return a jitter-free identical timestamp_us"
                 );
             }
 

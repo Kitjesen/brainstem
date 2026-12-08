@@ -525,7 +525,31 @@ fn persist_slot_bindings(
         let _ = std::fs::remove_file(&tmp);
         return Err(err.into());
     }
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(packages_dir) {
+        let _ = dir.sync_all();
+    }
     Ok(())
+}
+
+fn push_touches_active_runtime(
+    guard: &doso_brain::BrainEngine,
+    pkg: &LoadedPolicyPackage,
+    slot: Option<&str>,
+    activate: bool,
+) -> bool {
+    let kind = pkg.graph.manifest().kind;
+    let touches_recovery = kind == doso_policy::PolicyKind::Recovery
+        || slot == Some("recovery")
+        || guard.recovery.policy_name() == Some(pkg.report.name.as_str());
+    let touches_active_jump = guard.is_jump_active()
+        && (pkg.graph.manifest().capabilities.motion_jump.is_some()
+            || matches!(slot, Some("backflip" | "jump"))
+            || guard.jump_policy_name().as_deref() == Some(pkg.report.name.as_str()));
+    activate
+        || guard.policies.active_name() == pkg.report.name
+        || touches_recovery
+        || touches_active_jump
 }
 
 /// Hard physical-motion safety interlock required before hot-activating a new policy over HTTP.
@@ -1319,7 +1343,7 @@ async fn handle_push_policy(
     };
 
     // 2.5 Hard motion safety pre-check before touching disk when activating OR overwriting
-    // an active locomotion or recovery policy.
+    // an active locomotion, recovery, or active MotionJump policy.
     {
         let safety_err = {
             let now = state.shared.now_us();
@@ -1328,9 +1352,8 @@ async fn handle_push_policy(
                 .engine
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let touches_active = req.activate
-                || guard.policies.active_name() == pkg.report.name
-                || guard.recovery.policy_name() == Some(pkg.report.name.as_str());
+            let touches_active =
+                push_touches_active_runtime(&guard, &pkg, req.slot.as_deref(), req.activate);
             if touches_active {
                 check_policy_activation_safety(&guard, now).err()
             } else {
@@ -1399,14 +1422,23 @@ async fn handle_push_policy(
     };
 
     // 4. Briefly acquire lock for safety re-check + in-memory registration + optional activation,
-    //    rolling back on activation failure and dropping displaced policies OFF-LOCK.
+    //    rolling back on activation or disk-promote failure and dropping displaced policies OFF-LOCK.
+    struct PushRollbackContext {
+        prev_active_name: String,
+        prev_slots: std::collections::HashMap<String, String>,
+        prev_previous_slots: std::collections::HashMap<String, String>,
+        prev_recovery_policy: Option<String>,
+        displaced_pkg: Option<LoadedPolicyPackage>,
+    }
+    struct PushAppliedState {
+        report: doso_policy::PolicyLoadReport,
+        active_after: String,
+        slots_snapshot: BTreeMap<String, String>,
+        previous_slots_snapshot: BTreeMap<String, String>,
+        rollback: PushRollbackContext,
+    }
     enum PushInMemoryOutcome {
-        Applied {
-            report: doso_policy::PolicyLoadReport,
-            active_after: String,
-            slots_snapshot: BTreeMap<String, String>,
-            previous_slots_snapshot: BTreeMap<String, String>,
-        },
+        Applied(Box<PushAppliedState>),
         Rejected(StatusCode, String),
     }
     let in_memory_res = {
@@ -1416,9 +1448,8 @@ async fn handle_push_policy(
             .engine
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let touches_active = req.activate
-            || guard.policies.active_name() == pkg.report.name
-            || guard.recovery.policy_name() == Some(pkg.report.name.as_str());
+        let touches_active =
+            push_touches_active_runtime(&guard, &pkg, req.slot.as_deref(), req.activate);
         let outcome = if touches_active {
             check_policy_activation_safety(&guard, now).err()
         } else {
@@ -1436,25 +1467,27 @@ async fn handle_push_policy(
             )
         } else {
             let pkg_kind = pkg.graph.manifest().kind;
+            let prev_active_name = guard.policies.active_name().to_string();
             let prev_slots = guard.policies.slots().clone();
             let prev_previous_slots = guard.policies.previous_slots().clone();
             let prev_recovery_policy = guard.recovery.policy_name().map(str::to_string);
             match guard.register_policy_returning_prev(pkg, req.slot.as_deref()) {
-                Ok((report, displaced_pkg)) => {
-                    let dropped_extra;
+                Ok((report, mut displaced_pkg)) => {
                     let mut rejected_body = None;
+                    let mut dropped_extra = None;
                     if req.activate && pkg_kind == doso_policy::PolicyKind::Locomotion {
                         let target = req.slot.as_deref().unwrap_or(&report.name);
                         if let Err(e) = guard.switch_profile(target) {
-                            dropped_extra = if let Some(prev) = displaced_pkg {
+                            dropped_extra = if let Some(prev) = displaced_pkg.take() {
                                 guard.policies.restore_package(prev)
                             } else {
                                 guard.policies.remove_package(&report.name)
                             };
-                            guard
-                                .policies
-                                .restore_slots_state(prev_slots, prev_previous_slots);
-                            match prev_recovery_policy {
+                            guard.policies.restore_slots_state(
+                                prev_slots.clone(),
+                                prev_previous_slots.clone(),
+                            );
+                            match prev_recovery_policy.clone() {
                                 Some(prev_rec) => guard.recovery.set_policy(prev_rec, true),
                                 None => guard.recovery.clear_policy(),
                             }
@@ -1467,11 +1500,7 @@ async fn handle_push_policy(
                                 })
                                 .to_string(),
                             );
-                        } else {
-                            dropped_extra = displaced_pkg;
                         }
-                    } else {
-                        dropped_extra = displaced_pkg;
                     }
                     if let Some(body) = rejected_body {
                         drop(guard);
@@ -1492,13 +1521,19 @@ async fn handle_push_policy(
                             .map(|(k, v)| (k.clone(), v.clone()))
                             .collect();
                         drop(guard);
-                        drop(dropped_extra);
-                        PushInMemoryOutcome::Applied {
+                        PushInMemoryOutcome::Applied(Box::new(PushAppliedState {
                             report,
                             active_after,
                             slots_snapshot,
                             previous_slots_snapshot,
-                        }
+                            rollback: PushRollbackContext {
+                                prev_active_name,
+                                prev_slots,
+                                prev_previous_slots,
+                                prev_recovery_policy,
+                                displaced_pkg,
+                            },
+                        }))
                     }
                 }
                 Err(e) => {
@@ -1516,18 +1551,14 @@ async fn handle_push_policy(
             }
         }
     };
-    let (report, active_after, slots_snapshot, previous_slots_snapshot) = match in_memory_res {
-        PushInMemoryOutcome::Applied {
-            report,
-            active_after,
-            slots_snapshot,
-            previous_slots_snapshot,
-        } => (
-            report,
-            active_after,
-            slots_snapshot,
-            previous_slots_snapshot,
-        ),
+    let PushAppliedState {
+        report,
+        active_after,
+        slots_snapshot,
+        previous_slots_snapshot,
+        rollback: rollback_ctx,
+    } = match in_memory_res {
+        PushInMemoryOutcome::Applied(applied) => *applied,
         PushInMemoryOutcome::Rejected(code, body) => {
             if let Some(s) = staged {
                 let _ = tokio::task::spawn_blocking(move || {
@@ -1539,11 +1570,51 @@ async fn handle_push_policy(
         }
     };
 
+    let rollback_in_memory =
+        |shared: &SharedBrain, pushed_name: &str, rollback: PushRollbackContext| {
+            let dropped_after = {
+                let now = shared.now_us();
+                let mut guard = shared.engine.lock().unwrap_or_else(|p| p.into_inner());
+                let can_revert = check_policy_activation_safety(&guard, now).is_ok()
+                    || (guard.policies.active_name() != pushed_name
+                        && !guard.recovery.selected()
+                        && !guard.is_jump_active());
+                if !can_revert {
+                    rollback.displaced_pkg
+                } else {
+                    let extra = if let Some(prev) = rollback.displaced_pkg {
+                        guard.policies.restore_package(prev)
+                    } else {
+                        guard.policies.remove_package(pushed_name)
+                    };
+                    guard
+                        .policies
+                        .restore_slots_state(rollback.prev_slots, rollback.prev_previous_slots);
+                    if !rollback.prev_active_name.is_empty()
+                        && guard.policies.active_name() != rollback.prev_active_name
+                    {
+                        let _ = guard.policies.switch_active(&rollback.prev_active_name);
+                    }
+                    match rollback.prev_recovery_policy {
+                        Some(prev_rec) => guard.recovery.set_policy(prev_rec, true),
+                        None => guard.recovery.clear_policy(),
+                    }
+                    guard.sync_height_spec();
+                    extra
+                }
+            };
+            drop(dropped_after);
+        };
+
     let persisted_path: Option<String> = match staged {
         Some(s) => {
             match tokio::task::spawn_blocking(move || promote_staged_policy_package(s)).await {
-                Ok(Ok(path)) => Some(path.display().to_string()),
+                Ok(Ok(path)) => {
+                    drop(rollback_ctx);
+                    Some(path.display().to_string())
+                }
                 Ok(Err(e)) => {
+                    rollback_in_memory(&state.shared, &report.name, rollback_ctx);
                     return json_resp(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         serde_json::json!({
@@ -1556,6 +1627,7 @@ async fn handle_push_policy(
                     .into_response();
                 }
                 Err(e) => {
+                    rollback_in_memory(&state.shared, &report.name, rollback_ctx);
                     return json_resp(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         serde_json::json!({
@@ -1569,7 +1641,10 @@ async fn handle_push_policy(
                 }
             }
         }
-        None => None,
+        None => {
+            drop(rollback_ctx);
+            None
+        }
     };
 
     if let Some(pkg_root) = state.cfg.packages_dir.clone() {
