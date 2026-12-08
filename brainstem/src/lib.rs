@@ -18,19 +18,16 @@ use crate::hot_deploy::{PersistedSlotBindings, SLOT_BINDINGS_FILE};
 /// packages found in `packages_dir`, and restores persisted slot bindings (if `.doso_slots.json` is present).
 pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result<()> {
     let slot_defaults = [
-        ("flat_w5", Some("flat")),
-        ("thunder_locomotion_v0_0_10b_m1500", Some("stairs")),
-        ("thunder_climb_v2_7c_m1751", Some("platform")),
-        (
-            "thunder_handstand_v3_0_2001_exactsym_wkd16_rl12",
-            Some("handstand"),
-        ),
-        ("thunder_jump_v0_0_19", Some("broadjump")),
+        ("thunder_flat_v1_0_0", Some("flat")),
+        ("thunder_stairs_v0_0_10", Some("stairs")),
+        ("thunder_platform_v2_7_0", Some("platform")),
+        ("thunder_handstand_v3_0_0", Some("handstand")),
+        ("thunder_broadjump_v0_0_19", Some("broadjump")),
         ("thunder_runjump_v0_0_19", Some("runjump")),
-        ("thunder_elbow_v0_2_5_m3501", Some("elbow")),
-        ("height_th3f11", Some("height")),
-        ("thunder_backflip_v5_gyro", Some("backflip")),
-        ("recovery_v0_0_2_m2501", Some("recovery")),
+        ("thunder_elbow_v0_2_5", Some("elbow")),
+        ("thunder_height_v1_0_0", Some("height")),
+        ("thunder_backflip_v5_0_0", Some("backflip")),
+        ("thunder_recovery_v0_0_2", Some("recovery")),
     ];
     let legacy_compat_dirs = [("stairs_cts_v39", "stairs"), ("recovery_v89", "recovery")];
     for (dir_name, slot) in slot_defaults {
@@ -91,7 +88,8 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
         for p in extra_dirs {
             match LoadedPolicyPackage::load_from_dir(&p) {
                 Ok(pkg) => {
-                    let r = engine.register_policy(pkg, None)?;
+                    let (r, prev) = engine.register_package_only(pkg);
+                    drop(prev);
                     info!(policy = %r.name, warmup_us = r.warmup_last_us, "loaded extra policy package");
                 }
                 Err(e) => {
@@ -274,19 +272,16 @@ mod tests {
         preload_packages(&mut engine, &packages_dir).expect("preload_packages must succeed");
 
         let expected_slots = [
-            ("flat", "flat_w5_model89999_kp80_policy_zero_20260929"),
-            ("stairs", "thunder_locomotion_v0_0_10b_m1500"),
-            ("platform", "thunder_climb_v2_7c_m1751"),
-            (
-                "handstand",
-                "thunder_handstand_v3_0_2001_exactsym_wkd16_rl12",
-            ),
-            ("broadjump", "thunder_jump_v0_0_19"),
+            ("flat", "thunder_flat_v1_0_0"),
+            ("stairs", "thunder_stairs_v0_0_10"),
+            ("platform", "thunder_platform_v2_7_0"),
+            ("handstand", "thunder_handstand_v3_0_0"),
+            ("broadjump", "thunder_broadjump_v0_0_19"),
             ("runjump", "thunder_runjump_v0_0_19"),
-            ("elbow", "thunder_elbow_v0_2_5_m3501"),
-            ("height", "height_th3f11"),
-            ("backflip", "thunder_backflip_v5_gyro"),
-            ("recovery", "thunder_recovery_v0_0_2_m2501"),
+            ("elbow", "thunder_elbow_v0_2_5"),
+            ("height", "thunder_height_v1_0_0"),
+            ("backflip", "thunder_backflip_v5_0_0"),
+            ("recovery", "thunder_recovery_v0_0_2"),
         ];
         for (slot, expected_name) in expected_slots {
             assert_eq!(
@@ -295,13 +290,10 @@ mod tests {
                 "slot '{slot}' mismatch"
             );
         }
-        assert_eq!(
-            engine.policies.active_name(),
-            "thunder_locomotion_v0_0_10b_m1500"
-        );
+        assert_eq!(engine.policies.active_name(), "thunder_stairs_v0_0_10");
         assert_eq!(
             engine.recovery.policy_name(),
-            Some("thunder_recovery_v0_0_2_m2501")
+            Some("thunder_recovery_v0_0_2")
         );
         assert!(
             !engine
@@ -317,11 +309,11 @@ mod tests {
                 .locomotion_names()
                 .iter()
                 .any(|n| n == "cts_v39_model61128_inherited_pd_20261023"),
-            "legacy stairs_cts_v39 fixture must be excluded when stairs v0.0.8b is present"
+            "legacy stairs_cts_v39 fixture must be excluded when stairs policy is present"
         );
 
         engine.switch_profile("height").expect("switch to height");
-        assert_eq!(engine.policies.active_name(), "height_th3f11");
+        assert_eq!(engine.policies.active_name(), "thunder_height_v1_0_0");
         engine
             .set_body_height(0.15)
             .expect("0.15m floor must be accepted");

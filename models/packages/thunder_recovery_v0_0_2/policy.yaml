@@ -1,5 +1,5 @@
 schema_version: 2
-name: thunder_recovery_v0_0_2_m2501
+name: thunder_recovery_v0_0_2
 description: "Thunder V5 (49.15 kg) Fall Recovery v0.0.2 m2501 (50-D x 10 obs, 50/50 100% upright, 0N wheel-leg self-collision, Kp65 Kd5.5 wheel Kd1.2, rl11.0, L2R +-6 rad/s wheel assist)"
 kind: recovery
 robot: thunder_v4

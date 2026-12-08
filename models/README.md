@@ -1,15 +1,30 @@
-# DOSO Thunder 基准模型与声明式策略包 (`PolicyPackage v2`)
+# DOSO Thunder 声明式策略包 (`PolicyPackage v2`)
 
-本目录存放 Thunder 研发机（`THUNDER-DEV-001`）的 4 套基准 ONNX 模型，以及面向纯 Rust `doso-brainstem` 的**声明式策略包（`packages/`，含极简 `policy.yaml` + `golden.json`）**。观测算子表与关节序双向映射统一收敛在 [`runtime/policy/src/blocks.rs`](../runtime/policy/src/blocks.rs)。
+本目录存放 Thunder 系列的 10 套上线策略包及兼容测试夹具（`packages/`，每包包含 `policy.yaml`、`golden.json`、`model.onnx` 与 `SHA256SUMS`）。观测算子表与关节序双向映射统一收敛在 [`policy/src/blocks.rs`](../policy/src/blocks.rs)。
+
+## 0. 策略包命名规范
+
+所有上线策略包统一遵循 **`<robot>_<slot>_v<major>_<minor>_<patch>`**（全小写、下划线分隔）：
+
+1. **名称四处一致**：`packages/<name>/` 目录名、`policy.yaml` 的 `name`、`models/operator_modes.json` 绑定值以及 OTA 独立包名 `doso-policy-<name>-<tag>.tar.gz` 严格一致。
+2. **禁止携带训练尾巴**：包名中不出现迭代步数（`m1500`、`model89999`）、日期、分支或超参标记（`exactsym_wkd16`、`gyro`）；完整训练溯源统一记录在 `policy.yaml` 的 `description` 中。
+3. **语义版本递进**：`major` 表示架构/动作形态变更，`minor` 表示能力或观测接口扩展，`patch` 表示同架构重训与参数优化。
+4. **旧夹具隔离**：`stairs_cts_v39` 与 `recovery_v89` 仅作为历史兼容回归测试夹具保留，不列入上线槽位表。
 
 ## 1. 声明式策略包清单 (`packages/`)
 
 | 槽位 / 策略包 | 目录 | 输入/输出规格 | 特性 |
 | :--- | :--- | :--- | :--- |
-| **平地 (`flat`)** | `packages/flat_w5/` | `obs [1, 53]` → `@0 [1, 16]` | 单帧 clipped 53D（17 行 YAML） |
-| **楼梯 (`stairs`)** | `packages/stairs_cts_v39/` | `history [1, 530]` (TermMajor×10) + `single_obs [1, 53]` → `actions [1, 16]` | 双输入 CTS + `12 rad/s` 腿部限速（20 行 YAML） |
-| **站高调节 (`height`)** | `packages/height_th3f11/` | `observation [1, 58]` → `action [1, 16]` | `0.15–0.44057 m` (`0.12 m/s`, TH3F11 保守下限；底层训练至 `0.10 m`) + `40 帧 (0.8 s)` 平滑交接 |
-| **摔倒恢复 (`recovery`)** | `packages/recovery_v89/` | `history [1, 360]` (`6×60`) → `raw_action [1, 16]` + `features [1, 56]` | 6×60 滑窗 + 相位时钟 + 动态 batch |
+| **平地 (`flat`)** | `packages/thunder_flat_v1_0_0/` | `obs [1, 53]` → `@0 [1, 16]` | 单帧 clipped 53D（origin: `flat_w5`） |
+| **楼梯 (`stairs`, 默认)** | `packages/thunder_stairs_v0_0_10/` | 15 地形盲走低回馈 + 对称原地转向 | `thunder_stairs_v0_0_10`（兼容回退：`packages/stairs_cts_v39/`） |
+| **高台 (`platform`)** | `packages/thunder_platform_v2_7_0/` | 高台攀爬与下台 | `thunder_platform_v2_7_0` |
+| **倒立 (`handstand`)** | `packages/thunder_handstand_v3_0_0/` | 4 动作统一倒立 + 旋转 | `thunder_handstand_v3_0_0` |
+| **原地跳 (`broadjump`)** | `packages/thunder_broadjump_v0_0_19/` | `obs [1, 255]` → `actions [1, 16]` | 360° 摇杆定向跳，30 A / 900 W 双向硬锁 + 动态落地变软 |
+| **边跑边跳 (`runjump`)** | `packages/thunder_runjump_v0_0_19/` | `obs [1, 255]` → `actions [1, 16]` | `0–2.2 m/s` 巡航 + R2 零延迟起跳，30 A / 900 W 双向硬锁 |
+| **肘姿 (`elbow`)** | `packages/thunder_elbow_v0_2_5/` | 全肘姿（`>>`）8 地形盲走 | `thunder_elbow_v0_2_5` |
+| **站高调节 (`height`)** | `packages/thunder_height_v1_0_0/` | `observation [1, 58]` → `action [1, 16]` | `0.15–0.44057 m` (`0.12 m/s`, TH3F11 保守下限；底层训练至 `0.10 m`) + `40 帧 (0.8 s)` 平滑交接 |
+| **后空翻 (`backflip`)** | `packages/thunder_backflip_v5_0_0/` | 590D `gyro_gravity` 直通 | 原地后空翻 |
+| **摔倒恢复 (`recovery`)** | `packages/thunder_recovery_v0_0_2/` | 50D×10 + L2R 轮辅助起身 | `thunder_recovery_v0_0_2`（兼容回退：`packages/recovery_v89/`） |
 
 ## 2. 15 行极简 `policy.yaml` 示例
 
@@ -66,19 +81,19 @@ gains:
 
 ```bash
 # 1) 一键推送验证并热绑定槽位（SHA256 -> ORT 预热 -> Golden 门禁 -> 50帧 Shadow 试跑）
-doso-cli --admin-url http://192.168.66.13:5054 push ./models/packages/height_th3f11 --slot height --shadow-frames 50
+doso-cli --admin-url http://192.168.66.13:5054 push ./models/packages/thunder_height_v1_0_0 --slot height --shadow-frames 50
 
 # 2) 一键秒级回滚到上一验证通过策略
 doso-cli --admin-url http://192.168.66.13:5054 rollback --slot height
 ```
 
-## 6. 体高模式（`height_th3f11`）速度范围、在线切换与坐下规范
+## 6. 体高模式（`thunder_height_v1_0_0`）速度范围、在线切换与坐下规范
 
 - **速度范围设定**：
   - 策略训练命令范围：`vx ±2.5 m/s`、`vy ±1.0 m/s`、`wz ±1.0 rad/s`；
-  - 实机控制器默认普通档限速（`models/packages/height_th3f11/policy.yaml`）：**`vx_max = 1.5 m/s`、`vy_max = 0.6 m/s`、`yaw_max = 1.0 rad/s`**（在训练范围与硬件轮速安全裕度内兼顾机动与低姿稳定）；切换高速档（`SpeedMode::High`）时放开至全局上限。
+  - 实机控制器默认普通档限速（`models/packages/thunder_height_v1_0_0/policy.yaml`）：**`vx_max = 1.5 m/s`、`vy_max = 0.6 m/s`、`yaw_max = 1.0 rad/s`**（在训练范围与硬件轮速安全裕度内兼顾机动与低姿稳定）；切换高速档（`SpeedMode::High`）时放开至全局上限。
 - **站立态与行走态统一闭环**：
-  - `height_th3f11` 关闭停机锁轮（`force_zero_wheel_on_stop: false`），在 `Standing` 和 `Walking` 状态下均保持轮足微调平衡；从体高 `Standing` 给速度进入 `Walking` 时不再重置动作历史或叠加二次入场混合。
+  - `thunder_height_v1_0_0` 关闭停机锁轮（`force_zero_wheel_on_stop: false`），在 `Standing` 和 `Walking` 状态下均保持轮足微调平衡；从体高 `Standing` 给速度进入 `Walking` 时不再重置动作历史或叠加二次入场混合。
 - **站立态在线平滑切模（无需趴地/下电）**：
   - `平地 / 楼梯 → 体高`：站立态直接切换，目标高度锚定标准站高 `0.44057 m`，执行 `40 帧 (0.8 s)` `(pose, kp, kd)` smoothstep 无冲击交接；
   - `体高 → 平地 / 楼梯`：若当前高度低于 `0.425 m`，先以 `0.15 m/s` 自动平滑回升至 `0.44057 m` 标准站姿，再执行 `40 帧 (0.8 s)` 交接回纯 PD 站立（`Kp=200` 锁轮省电）；

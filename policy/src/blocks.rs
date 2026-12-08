@@ -1141,7 +1141,7 @@ fn default_stand_kp() -> [f64; NUM_JOINTS] {
 }
 fn default_stand_kd() -> [f64; NUM_JOINTS] {
     [
-        8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 1.0, 1.0, 1.0, 1.0,
+        8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 5.0, 5.0, 5.0, 5.0,
     ]
 }
 
@@ -1368,7 +1368,7 @@ pub struct JoystickJumpSpec {
 
 impl JoystickJumpSpec {
     pub fn is_rolling_cruise(&self) -> bool {
-        self.rolling_cruise || self.max_dx_m > 1.0
+        self.rolling_cruise
     }
 }
 
@@ -1581,17 +1581,87 @@ impl PolicyManifest {
         if self.inputs.is_empty() {
             bail!("policy must declare at least 1 input tensor");
         }
+        if self.inputs.len() > 4 {
+            bail!(
+                "policy declares {} inputs (max supported: 4)",
+                self.inputs.len()
+            );
+        }
+        if 1 + self.outputs.aux_tensors.len() > 4 {
+            bail!(
+                "policy declares {} outputs (max supported: 4)",
+                1 + self.outputs.aux_tensors.len()
+            );
+        }
+        let check_pre_clip = |clip: Option<[f64; 2]>, ctx: &str| -> Result<()> {
+            if let Some([lo, hi]) = clip {
+                if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                    bail!("invalid pre_clip bounds [{lo}, {hi}] on {ctx}");
+                }
+            }
+            Ok(())
+        };
         for inp in &self.inputs {
             if inp.tensor.trim().is_empty() || inp.history.length == 0 || inp.terms.is_empty() {
                 bail!("invalid input tensor spec '{}'", inp.tensor);
             }
             if let Some([lo, hi]) = inp.clip {
-                if lo > hi || !lo.is_finite() || !hi.is_finite() {
+                if !lo.is_finite() || !hi.is_finite() || lo > hi {
                     bail!("invalid clip bounds [{lo}, {hi}] on input '{}'", inp.tensor);
                 }
             }
             for term in inp.terms.iter().chain(inp.tail_terms.iter()) {
                 match *term {
+                    ObsTerm::GyroRadS { scale, pre_clip }
+                    | ObsTerm::AccelMS2 { scale, pre_clip }
+                    | ObsTerm::RpyRad { scale, pre_clip }
+                    | ObsTerm::JointPosRel {
+                        scale, pre_clip, ..
+                    }
+                    | ObsTerm::JointPosAbs {
+                        scale, pre_clip, ..
+                    }
+                    | ObsTerm::JointTau {
+                        scale, pre_clip, ..
+                    } => {
+                        if !scale.is_finite() {
+                            bail!("non-finite scale in obs term on input '{}'", inp.tensor);
+                        }
+                        check_pre_clip(pre_clip, &inp.tensor)?;
+                    }
+                    ObsTerm::ProjectedGravity { pre_clip }
+                    | ObsTerm::GyroGravity { pre_clip }
+                    | ObsTerm::QuatWxyz { pre_clip }
+                    | ObsTerm::LastActionRaw { pre_clip, .. } => {
+                        check_pre_clip(pre_clip, &inp.tensor)?;
+                    }
+                    ObsTerm::VelocityCmd {
+                        scale,
+                        scale_per_axis,
+                        pre_clip,
+                    } => {
+                        if !scale.is_finite()
+                            || scale_per_axis.is_some_and(|a| a.iter().any(|v| !v.is_finite()))
+                        {
+                            bail!("non-finite VelocityCmd scale on input '{}'", inp.tensor);
+                        }
+                        check_pre_clip(pre_clip, &inp.tensor)?;
+                    }
+                    ObsTerm::JointVel {
+                        scale_per_group,
+                        pre_clip,
+                        ..
+                    } => {
+                        if scale_per_group.iter().any(|v| !v.is_finite()) {
+                            bail!("non-finite JointVel scale on input '{}'", inp.tensor);
+                        }
+                        check_pre_clip(pre_clip, &inp.tensor)?;
+                    }
+                    ObsTerm::Constant { value } => {
+                        if !value.is_finite() {
+                            bail!("Constant block in '{}' requires finite value", inp.tensor);
+                        }
+                    }
                     ObsTerm::Zeros { len: 0 } => {
                         bail!("Zeros block in '{}' must have len >= 1", inp.tensor);
                     }
@@ -1623,21 +1693,99 @@ impl PolicyManifest {
             }
         }
         validate_joint_permutation(&self.kinematics.joint_map)?;
-        for w in WHEEL_START_INDEX..NUM_JOINTS {
-            if self.gains.infer_kp[w] != 0.0 {
+        for (i, (&stand_q, &sit_q)) in self
+            .kinematics
+            .standing_pose
+            .iter()
+            .zip(self.kinematics.sitting_pose.iter())
+            .enumerate()
+        {
+            if !stand_q.is_finite() || !sit_q.is_finite() {
+                bail!("non-finite kinematics pose element at joint {i}");
+            }
+            let limits = doso_core::kinematics::motor_limits_for_flat_index(i)
+                .ok_or_else(|| anyhow::anyhow!("Missing motor limits for joint {i}"))?;
+            if stand_q.abs() > limits.position_max || sit_q.abs() > limits.position_max {
                 bail!(
-                    "wheel joint {w} infer_kp must be 0.0, got {}",
-                    self.gains.infer_kp[w]
+                    "kinematics pose out of hardware protocol limits [-{}, {}] at joint {i}",
+                    limits.position_max,
+                    limits.position_max
                 );
             }
         }
+        if let Some([lo, hi]) = self.action_decode.raw_clip {
+            if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                bail!("invalid action_decode.raw_clip [{lo}, {hi}]");
+            }
+        }
+        if let Some(g) = self.action_decode.max_abs_raw_guard {
+            if !g.is_finite() || g <= 0.0 {
+                bail!("invalid action_decode.max_abs_raw_guard {g}");
+            }
+        }
+        if let Some(r) = self.action_decode.leg_rate_limit_rad_s {
+            if !r.is_finite() || r <= 0.0 {
+                bail!("invalid action_decode.leg_rate_limit_rad_s {r}");
+            }
+        }
+        if self
+            .action_decode
+            .scale_per_group
+            .iter()
+            .any(|v| !v.is_finite())
+        {
+            bail!("action_decode.scale_per_group contains non-finite value");
+        }
         for i in 0..NUM_JOINTS {
-            if self.action_decode.lower_limits[i] > self.action_decode.upper_limits[i] {
-                bail!("action_decode lower_limits[{i}] > upper_limits[{i}]");
+            let lo = self.action_decode.lower_limits[i];
+            let hi = self.action_decode.upper_limits[i];
+            if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                bail!("invalid action_decode bounds [{lo}, {hi}] at joint {i}");
+            }
+            let limits = doso_core::kinematics::motor_limits_for_flat_index(i)
+                .ok_or_else(|| anyhow::anyhow!("Missing motor limits for joint {i}"))?;
+            let max_hw_bound = if i < WHEEL_START_INDEX {
+                limits.position_max
+            } else {
+                limits.velocity_max
+            };
+            if lo < -max_hw_bound || hi > max_hw_bound {
+                bail!(
+                    "action_decode bounds [{lo}, {hi}] exceed hardware protocol range [-{max_hw_bound}, {max_hw_bound}] at joint {i}"
+                );
+            }
+            for (label, kp, kd) in [
+                ("infer", self.gains.infer_kp[i], self.gains.infer_kd[i]),
+                ("stand", self.gains.stand_kp[i], self.gains.stand_kd[i]),
+            ] {
+                if !kp.is_finite() || kp < 0.0 || kp > limits.kp_max {
+                    bail!(
+                        "{label}_kp[{i}]={kp} out of protocol range [0, {}]",
+                        limits.kp_max
+                    );
+                }
+                if !kd.is_finite() || kd < 0.0 || kd > limits.kd_max {
+                    bail!(
+                        "{label}_kd[{i}]={kd} out of protocol range [0, {}]",
+                        limits.kd_max
+                    );
+                }
+                if i >= WHEEL_START_INDEX && kp != 0.0 {
+                    bail!("wheel joint {i} {label}_kp must be 0.0, got {kp}");
+                }
             }
         }
         if let Some(bh) = &self.capabilities.body_height {
-            if bh.min_m <= 0.0 || bh.max_m <= bh.min_m || bh.rate_mps <= 0.0 {
+            if !bh.min_m.is_finite()
+                || !bh.max_m.is_finite()
+                || !bh.default_m.is_finite()
+                || !bh.rate_mps.is_finite()
+                || bh.min_m <= 0.0
+                || bh.max_m <= bh.min_m
+                || bh.default_m < bh.min_m
+                || bh.default_m > bh.max_m
+                || bh.rate_mps <= 0.0
+            {
                 bail!("invalid capabilities.body_height bounds");
             }
         }

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -313,11 +313,16 @@ fn prepare_linux_cpu_isolation(requested_rt_cpus: &[usize]) -> Vec<usize> {
         );
         return Vec::new();
     }
-    let max_cpus = libc::CPU_SETSIZE as usize;
+    let nproc = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) };
+    let max_cpus = if nproc > 0 {
+        (nproc as usize).min(libc::CPU_SETSIZE as usize)
+    } else {
+        libc::CPU_SETSIZE as usize
+    };
     let active_rt: Vec<usize> = requested_rt_cpus
         .iter()
         .copied()
-        .filter(|&cpu| cpu < max_cpus && unsafe { libc::CPU_ISSET(cpu, &orig_set) })
+        .filter(|&cpu| cpu < max_cpus)
         .collect();
     if active_rt.is_empty() {
         info!(
@@ -663,10 +668,7 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         args.gesture_catalog.as_deref(),
     );
 
-    let shared = Arc::new(SharedBrain {
-        engine: Mutex::new(engine),
-        boot_instant: Instant::now(),
-    });
+    let shared = Arc::new(SharedBrain::new(engine));
     doso_brainstem::fatal_cleanup::install_panic_motor_kill_hook(shared.clone());
     let (mut proprio_writer, proprio_reader) = proprio_triple_buffer();
 
@@ -746,7 +748,16 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         current_exe.as_deref(),
     );
 
-    // 2. Build shared unified customer-facing `doso.v1` BaseGatewayService in the SAME process!
+    // 2. Bind `:5052` BaseGateway gRPC and `:5054` Admin HTTP listeners FIRST so port
+    //    conflicts fail fast BEFORE mounting Zenoh/telemetry background tasks.
+    let prebound_gw_listener = if let Some(addr_str) = optional_listen_addr(&args.gateway_listen) {
+        Some(TcpListener::bind(addr_str).await?)
+    } else {
+        None
+    };
+    let admin_listener = TcpListener::bind(&args.admin_listen).await?;
+    let admin_addr = admin_listener.local_addr()?;
+
     let askme_cfg = args.askme_endpoint.as_ref().map(|ep| AskMeVoiceConfig {
         endpoint: ep.clone(),
         operator_id: args.askme_operator_id.clone(),
@@ -824,10 +835,7 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
     };
 
     // 2b. Optional legacy HTTP/2 gRPC BaseGateway (:5052) for smooth migration
-    let (gw_shutdown_tx, gw_handle) = if let Some(addr_str) =
-        optional_listen_addr(&args.gateway_listen)
-    {
-        let gw_listener = TcpListener::bind(addr_str).await?;
+    let (gw_shutdown_tx, gw_handle) = if let Some(gw_listener) = prebound_gw_listener {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let (gw_addr, handle) = spawn_base_gateway_on_listener(gw_service, gw_listener, rx).await?;
         info!(addr = %gw_addr, version = %resolved_version, "Unified doso.v1 legacy gRPC Base Gateway listening (compat)");
@@ -838,8 +846,6 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
     };
 
     // 3. Start <10s Zero-Restart Policy Hot-Deploy & `/health` HTTP API (:5054)
-    let admin_listener = TcpListener::bind(&args.admin_listen).await?;
-    let admin_addr = admin_listener.local_addr()?;
     let hot_cfg = HotDeployConfig {
         packages_dir: Some(args.packages_dir.clone()),
         admin_token: args.admin_token.clone(),
@@ -878,10 +884,28 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
     let shm_proprio_name = args.shm_proprio_name.clone();
     let shm_cmd_name = args.shm_cmd_name.clone();
     let (rt_ready_tx, rt_ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let (rt_exit_tx, mut rt_exit_rx) = tokio::sync::oneshot::channel::<()>();
+
+    struct RtExitGuard {
+        shared: Arc<SharedBrain>,
+        tx: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+    impl Drop for RtExitGuard {
+        fn drop(&mut self) {
+            self.shared.mark_rt_exited();
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
 
     let rt_handle = std::thread::Builder::new()
-        .name("doso-rt-loop".into())
+        .name(doso_brainstem::fatal_cleanup::RT_LOOP_THREAD_NAME.into())
         .spawn(move || {
+            let _rt_exit_guard = RtExitGuard {
+                shared: rt_shared.clone(),
+                tx: Some(rt_exit_tx),
+            };
             let mut shm_writer = if shm_enabled {
                 match ProprioRingWriter::open(&shm_proprio_name) {
                     Ok(w) => {
@@ -898,49 +922,96 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
             };
             let mut shm_cmd_reader: Option<ExternalCmdReader> = None;
             let mut last_shm_cmd_seq = 0u64;
+            let mut shm_session_id = String::new();
+            let mut last_external_active = false;
+            let mut last_shm_open_attempt: Option<Instant> = None;
 
             pin_rt_thread_cpus_best_effort(&active_rt_cpus);
             lock_process_memory_best_effort();
+            rt_shared.mark_rt_tick(rt_shared.now_us());
             let _ = rt_ready_tx.send(());
 
             run_rt_loop_paced(&rt_stop, || {
+                if shm_enabled
+                    && last_external_active
+                    && shm_cmd_reader.is_none()
+                    && last_shm_open_attempt
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+                {
+                    last_shm_open_attempt = Some(Instant::now());
+                    #[cfg(target_os = "linux")]
+                    let shm_ready = {
+                        let clean = shm_cmd_name.trim_start_matches('/');
+                        std::fs::metadata(format!("/dev/shm/{clean}"))
+                            .map(|m| m.len() >= 4096)
+                            .unwrap_or(false)
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let shm_ready = true;
+                    if shm_ready {
+                        shm_cmd_reader = ExternalCmdReader::open(&shm_cmd_name).ok();
+                    }
+                }
+
                 let now_us = rt_shared.now_us();
+                rt_shared.mark_rt_tick(now_us);
                 let mut guard = rt_shared
                     .engine
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if shm_enabled && guard.external.active {
-                    if shm_cmd_reader.is_none() {
-                        shm_cmd_reader = ExternalCmdReader::open(&shm_cmd_name).ok();
+                    let active_sid = guard.external.session_id.as_str();
+                    if shm_session_id != active_sid {
+                        shm_session_id.clear();
+                        shm_session_id.push_str(active_sid);
+                        last_shm_cmd_seq = 0;
                     }
                     if let Some(reader) = &shm_cmd_reader {
+                        let expected_hash = doso_shm_ipc::fnv1a_64(shm_session_id.as_bytes());
                         if let Some((seq, cmd_payload)) = reader.read_latest(last_shm_cmd_seq) {
                             last_shm_cmd_seq = seq;
-                            let targets = std::array::from_fn(|i| MitTarget {
-                                q: cmd_payload.q[i],
-                                dq: cmd_payload.dq[i],
-                                kp: cmd_payload.kp[i],
-                                kd: cmd_payload.kd[i],
-                                tau: cmd_payload.tau[i],
-                            });
-                            let _ = guard.external_submit_frame(
-                                cmd_payload.sequence,
-                                MitCmd16(targets),
-                                now_us,
-                            );
+                            let shm_now = doso_shm_ipc::monotonic_us();
+                            let stale_ok =
+                                shm_now.saturating_sub(cmd_payload.monotonic_us) <= 200_000;
+                            let future_ok =
+                                cmd_payload.monotonic_us <= shm_now.saturating_add(50_000);
+                            if cmd_payload.session_id_hash == expected_hash && stale_ok && future_ok
+                            {
+                                let targets = std::array::from_fn(|i| MitTarget {
+                                    q: cmd_payload.q[i],
+                                    dq: cmd_payload.dq[i],
+                                    kp: cmd_payload.kp[i],
+                                    kd: cmd_payload.kd[i],
+                                    tau: cmd_payload.tau[i],
+                                });
+                                let _ = guard.external_submit_frame(
+                                    cmd_payload.sequence,
+                                    MitCmd16(targets),
+                                    now_us,
+                                );
+                            }
                         }
                     }
+                } else {
+                    shm_session_id.clear();
+                    last_shm_cmd_seq = 0;
                 }
+                last_external_active = guard.external.active;
                 guard.tick_200hz(now_us);
 
                 let p = *guard.latest_proprio();
-                proprio_writer.publish(&p);
+                let shm_flags = shm_writer.as_ref().map(|_| guard.rt_shm_flags());
+                drop(guard);
 
-                if let Some(writer) = &mut shm_writer {
-                    let st = guard.status_snapshot(now_us);
+                proprio_writer.publish(&p);
+                rt_shared.publish_proprio(p);
+
+                if let (Some(writer), Some((fsm_state, control_owner, motor_output_enabled, critical_motor_fault))) =
+                    (&mut shm_writer, shm_flags)
+                {
                     let payload = DosoProprioPayload {
                         sequence: p.sequence,
-                        monotonic_us: p.monotonic_us,
+                        monotonic_us: doso_shm_ipc::monotonic_us(),
                         imu_quat_wxyz: p.imu.quat_wxyz,
                         imu_gyro_rad_s: p.imu.gyro_rad_s,
                         imu_accel_m_s2: p.imu.accel_m_s2,
@@ -951,10 +1022,10 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
                         joint_status: std::array::from_fn(|i| p.joints[i].status_code as u16),
                         joint_online_mask: p.online_mask(),
                         imu_fresh: u8::from(p.imu.online),
-                        cms_state: st.fsm_state.to_public_body_kind() as u8,
-                        control_owner: st.source_owner as u8,
-                        motor_output_enabled: u8::from(st.motor_output_enabled),
-                        critical_motor_fault: u8::from(st.critical_motor_fault),
+                        cms_state: fsm_state.to_public_body_kind() as u8,
+                        control_owner: control_owner as u8,
+                        motor_output_enabled: u8::from(motor_output_enabled),
+                        critical_motor_fault: u8::from(critical_motor_fault),
                         _reserved: [0; 9],
                     };
                     let _ = writer.publish(&payload);
@@ -969,7 +1040,11 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
     // 5. Notify systemd READY=1 and start native Watchdog keepalive if running under Type=notify
     let mut watchdog = match watchdog_cfg {
         Some(cfg) => {
-            let wd = doso_brainstem::watchdog::SystemdWatchdog::start(cfg)?;
+            let wd_shared = shared.clone();
+            let wd = doso_brainstem::watchdog::SystemdWatchdog::start_with_liveness(
+                cfg,
+                Arc::new(move || wd_shared.is_rt_alive(500_000)),
+            )?;
             info!(
                 interval_ms = wd.interval().map(|d| d.as_millis() as u64),
                 "Systemd READY=1 notified and watchdog active"
@@ -979,10 +1054,14 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         None => None,
     };
 
-    let signal_name = doso_brainstem::fatal_cleanup::wait_for_shutdown_signal().await;
+    let signal_name = tokio::select! {
+        sig = doso_brainstem::fatal_cleanup::wait_for_shutdown_signal() => sig,
+        _ = &mut rt_exit_rx => "RT_LOOP_EXIT",
+    };
+    shared.begin_shutdown();
     info!(signal = signal_name, "Shutting down doso-brainstem...");
 
-    // Deterministic shutdown order (total worst-case <= 9.7s < systemd TimeoutStopSec=10s):
+    // Deterministic shutdown order (total worst-case <= 13.5s < systemd TimeoutStopSec=15s):
     // 1) Immediately stop all control ingress (:7447 Zenoh + :5052 gRPC + optional :13145 compat
     //    + 200Hz telemetry) BEFORE SitDown so no remote client can inject StandUp/Walk/EnableMotors
     //    during SitDown. BaseGatewayService calls Brainstem in-process with zero `:13145` hop.
@@ -1017,43 +1096,30 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         let _ = tokio::time::timeout(Duration::from_millis(250), session.close()).await;
     }
 
-    // 2) Graceful SitDown (up to 8s) + verified motor disable (up to 300ms) via the live RT loop.
-    let needs_graceful_sit = shared
-        .engine
-        .lock()
-        .map(|mut eng| eng.begin_graceful_shutdown())
-        .unwrap_or(false);
-    if needs_graceful_sit {
-        info!("Shutdown: waiting up to 8s for graceful SitDown to Grounded...");
-        let sit_deadline = Instant::now() + Duration::from_secs(8);
-        while Instant::now() < sit_deadline {
-            let done = shared
-                .engine
-                .lock()
-                .map(|eng| {
-                    let snap = eng.status_snapshot(0);
-                    snap.fsm_state == doso_core::FsmState::Grounded || !snap.motor_output_enabled
-                })
-                .unwrap_or(true);
-            if done {
-                break;
+    // 2) Graceful SitDown (up to 12s, retrying deferred handstand/broadjump once settled onto 4 wheels,
+    //    and allowing full 9.4s All-Elbow StanceFlip -> SitDown) + verified motor disable (up to 300ms).
+    //    Skip graceful SitDown wait immediately if the RT loop exited/panicked so shutdown proceeds directly to emergency damp/disable.
+    if signal_name != "RT_LOOP_EXIT" && !shared.is_rt_exited() {
+        let needs_graceful_sit = shared.lock_engine().begin_graceful_shutdown();
+        if needs_graceful_sit {
+            info!("Shutdown: waiting up to 12s for graceful SitDown to Grounded...");
+            let sit_deadline = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < sit_deadline {
+                let done = shared.lock_engine().poll_graceful_shutdown_sit_down();
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        if let Ok(mut eng) = shared.engine.lock() {
-            let _ = eng.disable_motors(false);
-        }
-        let disable_deadline = Instant::now() + Duration::from_millis(300);
-        while Instant::now() < disable_deadline {
-            let confirmed = shared
-                .engine
-                .lock()
-                .map(|eng| eng.hal.motor_disable_confirmed())
-                .unwrap_or(true);
-            if confirmed {
-                break;
+            let _ = shared.lock_engine().disable_motors(false);
+            let disable_deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < disable_deadline {
+                let confirmed = shared.lock_engine().hal.motor_disable_confirmed();
+                if confirmed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 

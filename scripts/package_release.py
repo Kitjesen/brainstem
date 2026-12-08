@@ -5,7 +5,7 @@ Produces deterministic, POSIX-permissioned `.tar.gz` archives that work identica
 on Ubuntu 20.04 (Jetson NX), Ubuntu 22.04 (RDK S100), and Ubuntu 24.04+:
   - doso-brainstem-<tag>-linux-arm64.tar.gz   (bin/doso-brainstem, bin/doso-cli, manifest/release JSON, SHA256SUMS)
   - doso-gestures-<tag>.tar.gz                (data/gestures/{index.json,library.json}, SHA256SUMS)
-  - doso-models-<tag>.tar.gz                  (4 RL policy packages + ONNX + golden + SHA256SUMS)
+  - doso-models-<tag>.tar.gz                  (10 RL policy packages + ONNX + golden + SHA256SUMS)
   - SHA256SUMS.txt                            (top-level checksums for all tarballs)
   - RELEASE_NOTES.md                          (generated summary for GitHub Release)
 """
@@ -27,16 +27,16 @@ TEXT_EXTENSIONS = {".json", ".yaml", ".yml", ".txt", ".md", ".env", ".sh", ".py"
 FIXED_MTIME = 1700000000  # deterministic tar mtime for reproducible checksums
 
 ACTIVE_POLICY_PACKAGES = (
-    "flat_w5",
-    "thunder_locomotion_v0_0_10b_m1500",
-    "thunder_climb_v2_7c_m1751",
-    "thunder_handstand_v3_0_2001_exactsym_wkd16_rl12",
-    "thunder_jump_v0_0_19",
+    "thunder_flat_v1_0_0",
+    "thunder_stairs_v0_0_10",
+    "thunder_platform_v2_7_0",
+    "thunder_handstand_v3_0_0",
+    "thunder_broadjump_v0_0_19",
     "thunder_runjump_v0_0_19",
-    "thunder_elbow_v0_2_5_m3501",
-    "height_th3f11",
-    "thunder_backflip_v5_gyro",
-    "recovery_v0_0_2_m2501",
+    "thunder_elbow_v0_2_5",
+    "thunder_height_v1_0_0",
+    "thunder_backflip_v5_0_0",
+    "thunder_recovery_v0_0_2",
 )
 
 
@@ -60,17 +60,68 @@ def verify_aarch64_elf(data: bytes, label: str) -> None:
         )
 
 
+def _strip_yaml_scalar(raw_val: str) -> str:
+    val = raw_val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        return val[1:-1]
+    if "#" in val:
+        val = val.split("#", 1)[0].strip()
+    return val.strip('"').strip("'")
+
+
+def _extract_model_rel_from_yaml(raw_yaml: str) -> str:
+    in_model_block = False
+    model_indent = -1
+    for line in raw_yaml.replace("\r\n", "\n").splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if indent == 0 and stripped.startswith("model:"):
+            rest = _strip_yaml_scalar(stripped.split(":", 1)[1])
+            if rest:
+                return rest
+            in_model_block = True
+            model_indent = indent
+            continue
+        if in_model_block:
+            if indent <= model_indent:
+                in_model_block = False
+            elif stripped.startswith("file:"):
+                val = _strip_yaml_scalar(stripped.split(":", 1)[1])
+                if val:
+                    return val
+    return "model.onnx"
+
+
 def normalize_policy_yaml_for_ota(raw_yaml: str) -> bytes:
     out_lines: list[str] = []
     replaced = False
+    in_model_block = False
+    model_indent = -1
     for line in raw_yaml.replace("\r\n", "\n").splitlines():
         stripped = line.lstrip()
-        if not replaced and stripped.startswith("file:"):
-            indent = line[: len(line) - len(stripped)]
-            out_lines.append(f'{indent}file: "model.onnx"')
-            replaced = True
-        else:
-            out_lines.append(line)
+        indent = len(line) - len(stripped)
+        if not replaced and stripped and not stripped.startswith("#"):
+            if indent == 0 and stripped.startswith("model:"):
+                rest = _strip_yaml_scalar(stripped.split(":", 1)[1])
+                if rest:
+                    out_lines.append('model: "model.onnx"')
+                    replaced = True
+                    continue
+                in_model_block = True
+                model_indent = indent
+                out_lines.append(line)
+                continue
+            if in_model_block:
+                if indent <= model_indent:
+                    in_model_block = False
+                elif stripped.startswith("file:"):
+                    out_lines.append(f'{" " * indent}file: "model.onnx"')
+                    replaced = True
+                    in_model_block = False
+                    continue
+        out_lines.append(line)
     return ("\n".join(out_lines) + "\n").encode("utf-8")
 
 
@@ -79,12 +130,7 @@ def build_standalone_policy_entries(pkg_dir: pathlib.Path) -> list[tuple[str, by
     if not yaml_path.is_file():
         raise SystemExit(f"Missing policy.yaml in {pkg_dir}")
     raw_yaml = yaml_path.read_text(encoding="utf-8")
-    model_rel = "model.onnx"
-    for line in raw_yaml.splitlines():
-        s = line.strip()
-        if s.startswith("file:"):
-            model_rel = s.split(":", 1)[1].strip().strip('"').strip("'")
-            break
+    model_rel = _extract_model_rel_from_yaml(raw_yaml)
     onnx_path = (pkg_dir / model_rel).resolve()
     if not onnx_path.is_file():
         raise SystemExit(f"Missing ONNX model referenced by {yaml_path}: {onnx_path}")
@@ -317,7 +363,7 @@ def main() -> int:
 |---|---|---|
 | `{bs_tar_name}` | `bin/doso-brainstem`, `bin/doso-cli`, `data/gestures/{{index,library}}.json`, `manifest.json`, `release.json`, `SHA256SUMS` | `{bs_tar_sha}` |
 | `{gestures_tar_name}` | 35 onboard gestures (`data/gestures/{{index,library}}.json`, LF) | `{gestures_tar_sha}` |
-| `{models_tar_name}` | 10 active RL policy packages (`flat_w5`, `thunder_locomotion_v0_0_10b_m1500` [default], `thunder_climb_v2_7c_m1751`, `thunder_handstand_v3_0_2001_exactsym_wkd16_rl12`, `thunder_jump_v0_0_19`, `thunder_runjump_v0_0_19`, `thunder_elbow_v0_2_5_m3501`, `height_th3f11`, `thunder_backflip_v5_gyro`, `recovery_v0_0_2_m2501`) | `{models_tar_sha}` |
+| `{models_tar_name}` | 10 active RL policy packages (`thunder_flat_v1_0_0`, `thunder_stairs_v0_0_10` [default], `thunder_platform_v2_7_0`, `thunder_handstand_v3_0_0`, `thunder_broadjump_v0_0_19`, `thunder_runjump_v0_0_19`, `thunder_elbow_v0_2_5`, `thunder_height_v1_0_0`, `thunder_backflip_v5_0_0`, `thunder_recovery_v0_0_2`) | `{models_tar_sha}` |
 {policy_notes_rows}| `SHA256SUMS.txt` | Top-level archive checksums | — |
 
 ### Embedded Binary Checksums

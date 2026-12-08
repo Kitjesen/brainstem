@@ -1,4 +1,4 @@
-# DOSO Brainstem (Rust v0.0.1)
+# DOSO Brainstem
 
 单进程、硬实时、声明式策略热部署的四足轮腿机器人主控运行时（全面取代旧版 Dart Brainstem）。
 
@@ -18,7 +18,7 @@ brainstem/
 ├── cli/                        # (doso-cli) 策略校验、热推送与一键回滚 CLI
 ├── data/gestures/              # 35 套 Thunder V4 站姿稀疏关键帧动作库 (library.json + index.json)
 ├── deploy/                     # 板端 /opt/doso + /etc/doso + Core 4-5 硬实时配置
-├── models/packages/            # 4 套声明式基准策略包 (flat_w5 / stairs_cts_v39 / height_v2 / recovery_v89)
+├── models/packages/            # 10 套声明式策略包（统一命名 <robot>_<slot>_vX_Y_Z，详见 models/README.md）
 └── tools/export_doso_policy.py # 一条命令自动嗅探 ONNX -> 生成 Golden -> 零重启热推送
 ```
 
@@ -27,6 +27,28 @@ brainstem/
 - **单进程全栈 Rust**：集成 `:5052`（DOSO-SDK Base Gateway）、`:5054`（策略热部署与 `/health` OTA 健康门禁）、`:13145`（兼容 gRPC）、`:13146`（只读状态给 `doso-cloud-link`）、`/dev/shm/doso_proprio_v1`（`MAP_POPULATE + mlock` 无锁共享内存）与 AskMe 语音代理。
 - **硬实时确定性**：`mlockall` + 主控线程 `SCHED_FIFO 80` + `clock_nanosleep(TIMER_ABSTIME)` + 预绑零分配 `OrtValue`；无锁 Shadow 评估不阻塞 200Hz 主控环。
 - **零重启毫秒级热推策略**：热推模型经 SHA-256 + Golden（`< 1e-4`）+ 50 帧影子试跑后原子生效并落盘持久化，支持一键回滚。
+
+## 策略槽位与命名规范
+
+所有上线策略包统一采用 **`<robot>_<slot>_v<major>_<minor>_<patch>`** 命名（全小写、下划线分隔）：
+
+- **四处一致**：`models/packages/<name>/` 目录名、`policy.yaml` 的 `name` 字段、`models/operator_modes.json` 映射值、Channel B OTA 包名（`doso-policy-<name>-<tag>.tar.gz`）必须完全相同。
+- **去掉训练尾巴**：包名只保留机型、槽位与三段语义版本号，不拼接训练步数（如 `m1500`、`model89999`）、日期或超参代号（如 `exactsym_wkd16`）；训练溯源、指标与变更说明统一写在 `policy.yaml` 的 `description` 字段。
+- **语义版本约定**：`major` = 架构或动作形态大改，`minor` = 新增能力或观测/控制接口扩展，`patch` = 同架构重训与参数调优。
+- **上层只认槽位**：App、云端、语音和遥控器统一通过槽位名切模，策略升版不破坏外部接口。
+
+| 槽位 (`slot`) | 当前策略包 | 用途 |
+| :--- | :--- | :--- |
+| `flat` | `thunder_flat_v1_0_0` | 平地行走 |
+| `stairs` *(默认)* | `thunder_stairs_v0_0_10` | 15 地形盲走 / 楼梯 / 对称原地转向 |
+| `platform` | `thunder_platform_v2_7_0` | 高台攀爬与下台 |
+| `handstand` | `thunder_handstand_v3_0_0` | 倒立与旋转 |
+| `broadjump` | `thunder_broadjump_v0_0_19` | 原地 360° 摇杆定向跳（30 A / 900 W） |
+| `runjump` | `thunder_runjump_v0_0_19` | `0–2.2 m/s` 边跑边跳（30 A / 900 W） |
+| `elbow` | `thunder_elbow_v0_2_5` | 全肘姿（`>>`）8 地形盲走 |
+| `height` | `thunder_height_v1_0_0` | 站高无级调节（`0.15–0.44057 m`） |
+| `backflip` | `thunder_backflip_v5_0_0` | 原地后空翻 |
+| `recovery` | `thunder_recovery_v0_0_2` | 跌倒自恢复（L2R 轮辅助起身） |
 
 ## 构建与测试
 

@@ -55,14 +55,20 @@ impl BodyHeightController {
     pub fn configure_from_spec(&mut self, spec: Option<&BodyHeightSpec>) {
         match spec {
             Some(s) => {
+                let was_active = self.is_handover_active();
                 self.supported = true;
                 self.min_m = s.min_m;
                 self.max_m = s.max_m;
                 self.rate_mps = s.rate_mps;
                 self.handover_frames = s.handover_frames;
+                if !was_active {
+                    self.handover_progress = s.handover_frames;
+                }
                 if self.target_m < s.min_m || self.target_m > s.max_m {
                     self.current_m = s.default_m;
                     self.target_m = s.default_m;
+                } else {
+                    self.current_m = self.current_m.clamp(s.min_m, s.max_m);
                 }
             }
             None => {
@@ -154,5 +160,25 @@ impl BodyHeightController {
             JointVec16::lerp(&self.entry_kp, &target_kp, smooth),
             JointVec16::lerp(&self.entry_kd, &target_kd, smooth),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configure_from_spec_does_not_rearm_inactive_handover_when_frames_grow() {
+        let mut ctrl = BodyHeightController::default();
+        assert!(!ctrl.is_handover_active());
+
+        ctrl.configure_from_spec(Some(&BodyHeightSpec {
+            default_m: 0.40,
+            min_m: 0.25,
+            max_m: 0.50,
+            rate_mps: 0.1,
+            handover_frames: 150,
+        }));
+        assert!(!ctrl.is_handover_active());
     }
 }

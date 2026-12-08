@@ -1,5 +1,5 @@
 schema_version: 2
-name: thunder_backflip_v5_gyro
+name: thunder_backflip_v5_0_0
 description: Thunder V5 standing backflip v5 590d gyro_gravity direct observation
 kind: custom
 robot: thunder_v4
@@ -43,18 +43,18 @@ kinematics:
   - 0.0
   - 0.0
   sitting_pose:
-  - -0.05
-  - -1.35
-  - 2.55
-  - 0.05
-  - 1.35
-  - -2.55
-  - 0.05
-  - 1.35
-  - -2.55
-  - -0.05
-  - -1.35
-  - 2.55
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
   - 0.0
   - 0.0
   - 0.0
@@ -149,7 +149,7 @@ gains:
     hip: 8.0
     thigh: 8.0
     calf: 8.0
-    wheel: 1.0
+    wheel: 5.0
 capabilities:
   motion_jump:
     num_goal_frames: 10

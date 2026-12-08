@@ -1,4 +1,4 @@
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::OnceLock;
@@ -105,10 +105,14 @@ const SLOT_SESSION_GET_OUTPUT_TYPE_INFO: usize = 34;
 const SLOT_SESSION_GET_INPUT_NAME: usize = 36;
 const SLOT_SESSION_GET_OUTPUT_NAME: usize = 37;
 const SLOT_CREATE_TENSOR_WITH_DATA_AS_ORT_VALUE: usize = 49;
+const SLOT_IS_TENSOR: usize = 50;
 const SLOT_GET_TENSOR_MUTABLE_DATA: usize = 51;
 const SLOT_CAST_TYPE_INFO_TO_TENSOR_INFO: usize = 55;
+const SLOT_GET_TENSOR_ELEMENT_TYPE: usize = 60;
 const SLOT_GET_DIMENSIONS_COUNT: usize = 61;
 const SLOT_GET_DIMENSIONS: usize = 62;
+const SLOT_GET_TENSOR_SHAPE_ELEMENT_COUNT: usize = 64;
+const SLOT_GET_TENSOR_TYPE_AND_SHAPE: usize = 65;
 const SLOT_CREATE_CPU_MEMORY_INFO: usize = 69;
 const SLOT_ALLOCATOR_FREE: usize = 76;
 const SLOT_GET_ALLOCATOR_WITH_DEFAULT_OPTIONS: usize = 78;
@@ -116,6 +120,7 @@ const SLOT_RELEASE_STATUS: usize = 93;
 const SLOT_RELEASE_SESSION: usize = 95;
 const SLOT_RELEASE_VALUE: usize = 96;
 const SLOT_RELEASE_TYPE_INFO: usize = 98;
+const SLOT_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO: usize = 99;
 const SLOT_RELEASE_SESSION_OPTIONS: usize = 100;
 
 type GetErrorMessageFn = unsafe extern "system" fn(*const OrtStatus) -> *const c_char;
@@ -148,6 +153,15 @@ type AllocatorFreeFn = unsafe extern "system" fn(*mut OrtAllocator, *mut c_void)
 type CastTypeInfoFn = unsafe extern "system" fn(
     *const OrtTypeInfo,
     *mut *const OrtTensorTypeAndShapeInfo,
+) -> *mut OrtStatus;
+type IsTensorFn = unsafe extern "system" fn(*const OrtValue, *mut c_int) -> *mut OrtStatus;
+type GetTensorElementTypeFn =
+    unsafe extern "system" fn(*const OrtTensorTypeAndShapeInfo, *mut u32) -> *mut OrtStatus;
+type GetTensorShapeElementCountFn =
+    unsafe extern "system" fn(*const OrtTensorTypeAndShapeInfo, *mut usize) -> *mut OrtStatus;
+type GetTensorTypeAndShapeFn = unsafe extern "system" fn(
+    *const OrtValue,
+    *mut *mut OrtTensorTypeAndShapeInfo,
 ) -> *mut OrtStatus;
 type GetDimensionsCountFn =
     unsafe extern "system" fn(*const OrtTensorTypeAndShapeInfo, *mut usize) -> *mut OrtStatus;
@@ -409,8 +423,10 @@ impl OrtDynamicMultiBackend {
                     }
                     let shape = if model_in_shapes[pos].len() == 1 {
                         vec![expected_dim as i64]
-                    } else {
+                    } else if model_in_shapes[pos].len() == 2 {
                         vec![1i64, expected_dim as i64]
+                    } else {
+                        model_in_shapes[pos].clone()
                     };
                     input_names.push(model_in_names[pos].clone());
                     input_dims.push(expected_dim);
@@ -477,6 +493,8 @@ impl OrtDynamicMultiBackend {
                     output_bufs: Vec::new(),
                     output_vals: Vec::new(),
                 };
+                // Ownership of `session` has moved into `backend` (whose `Drop` releases it).
+                session = ptr::null_mut();
                 backend.init_prebound_tensors(&input_shapes, &output_shapes)?;
                 Ok(backend)
             })();
@@ -633,6 +651,26 @@ impl OrtDynamicMultiBackend {
                 Self::slot::<SessionGetTypeInfoFn>(api_table, type_slot)(session, i, &mut tinfo),
                 "SessionGetTypeInfo",
             )?;
+            struct TypeInfoGuard {
+                api_table: *const usize,
+                ptr: *mut OrtTypeInfo,
+            }
+            impl Drop for TypeInfoGuard {
+                fn drop(&mut self) {
+                    if !self.ptr.is_null() {
+                        unsafe {
+                            OrtDynamicMultiBackend::slot::<ReleasePtrFn>(
+                                self.api_table,
+                                SLOT_RELEASE_TYPE_INFO,
+                            )(self.ptr.cast());
+                        }
+                    }
+                }
+            }
+            let _tinfo_guard = TypeInfoGuard {
+                api_table,
+                ptr: tinfo,
+            };
             let mut sinfo: *const OrtTensorTypeAndShapeInfo = ptr::null();
             Self::check_status(
                 api_table,
@@ -641,6 +679,27 @@ impl OrtDynamicMultiBackend {
                 ),
                 "CastTypeInfoToTensorInfo",
             )?;
+            if sinfo.is_null() {
+                bail!("ONNX model I/O {i} is not a tensor");
+            }
+            let mut elem_type: u32 = 0;
+            Self::check_status(
+                api_table,
+                Self::slot::<GetTensorElementTypeFn>(api_table, SLOT_GET_TENSOR_ELEMENT_TYPE)(
+                    sinfo,
+                    &mut elem_type,
+                ),
+                "GetTensorElementType",
+            )?;
+            if elem_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT {
+                bail!(
+                    "ONNX {} tensor '{}' has element type {} (expected float32 = {})",
+                    if is_input { "input" } else { "output" },
+                    names[i].to_string_lossy(),
+                    elem_type,
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                );
+            }
             let mut ndims = 0usize;
             Self::check_status(
                 api_table,
@@ -661,13 +720,19 @@ impl OrtDynamicMultiBackend {
                     "GetDimensions",
                 )?;
             }
-            Self::slot::<ReleasePtrFn>(api_table, SLOT_RELEASE_TYPE_INFO)(tinfo.cast());
 
-            let feature_dim = dims.last().copied().unwrap_or(0);
-            let resolved_dim = if feature_dim > 0 {
-                feature_dim as usize
+            let resolved_dim = if dims.len() >= 3 {
+                dims[1..]
+                    .iter()
+                    .try_fold(1usize, |acc, &d| usize::try_from(d).ok()?.checked_mul(acc))
+                    .unwrap_or(0)
             } else {
-                0
+                let feature_dim = dims.last().copied().unwrap_or(0);
+                if feature_dim > 0 {
+                    feature_dim as usize
+                } else {
+                    0
+                }
             };
             // Normalize dynamic leading batch dim (<= 0) to 1 for prebound single-batch inference.
             let resolved_shape: Vec<i64> = dims
@@ -844,7 +909,34 @@ impl InferenceBackend for OrtDynamicMultiBackend {
                 return Err(e);
             }
 
-            for (o, &out_val) in out_ptrs.iter().take(n_out).enumerate() {
+            struct FallbackOutGuard<'a> {
+                api_table: *const usize,
+                out_ptrs: &'a mut [*mut OrtValue; MAX_IO_TENSORS],
+                prebound: &'a [*mut OrtValue],
+                n_out: usize,
+            }
+            impl Drop for FallbackOutGuard<'_> {
+                fn drop(&mut self) {
+                    for (idx, &val) in self.out_ptrs.iter().take(self.n_out).enumerate() {
+                        if !val.is_null() && val != self.prebound[idx] {
+                            unsafe {
+                                OrtDynamicMultiBackend::slot::<ReleasePtrFn>(
+                                    self.api_table,
+                                    SLOT_RELEASE_VALUE,
+                                )(val.cast());
+                            }
+                        }
+                    }
+                }
+            }
+            let _fallback_guard = FallbackOutGuard {
+                api_table,
+                out_ptrs: &mut out_ptrs,
+                prebound: &self.output_vals,
+                n_out,
+            };
+
+            for (o, &out_val) in _fallback_guard.out_ptrs.iter().take(n_out).enumerate() {
                 let dim = self.output_dims[o];
                 if !self.output_vals[o].is_null() && out_val == self.output_vals[o] {
                     // Fast path: ORT wrote directly into our prebound output_buf (zero alloc).
@@ -853,24 +945,99 @@ impl InferenceBackend for OrtDynamicMultiBackend {
                         outputs[o].copy_from_slice(&self.output_bufs[o]);
                     }
                 } else {
-                    // Fallback: ORT allocated/replaced the output tensor; copy and release it.
+                    // Fallback: ORT allocated/replaced the output tensor; validate type & element count before reading!
+                    if out_val.is_null() {
+                        bail!("ORT output tensor {} is null", o);
+                    }
+                    let mut is_tensor: c_int = 0;
+                    let is_t_st = Self::slot::<IsTensorFn>(api_table, SLOT_IS_TENSOR)(
+                        out_val,
+                        &mut is_tensor,
+                    );
+                    Self::check_status(api_table, is_t_st, "IsTensor")?;
+                    if is_tensor == 0 {
+                        bail!("ORT output {} is not a tensor OrtValue", o);
+                    }
+                    let mut tsinfo: *mut OrtTensorTypeAndShapeInfo = ptr::null_mut();
+                    let ts_st = Self::slot::<GetTensorTypeAndShapeFn>(
+                        api_table,
+                        SLOT_GET_TENSOR_TYPE_AND_SHAPE,
+                    )(out_val, &mut tsinfo);
+                    Self::check_status(api_table, ts_st, "GetTensorTypeAndShape")?;
+                    struct TensorShapeGuard {
+                        api_table: *const usize,
+                        ptr: *mut OrtTensorTypeAndShapeInfo,
+                    }
+                    impl Drop for TensorShapeGuard {
+                        fn drop(&mut self) {
+                            if !self.ptr.is_null() {
+                                unsafe {
+                                    OrtDynamicMultiBackend::slot::<ReleasePtrFn>(
+                                        self.api_table,
+                                        SLOT_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO,
+                                    )(self.ptr.cast());
+                                }
+                            }
+                        }
+                    }
+                    let _ts_guard = TensorShapeGuard {
+                        api_table,
+                        ptr: tsinfo,
+                    };
+                    if tsinfo.is_null() {
+                        bail!("GetTensorTypeAndShape returned null for output {}", o);
+                    }
+                    let mut elem_type: u32 = 0;
+                    let et_st = Self::slot::<GetTensorElementTypeFn>(
+                        api_table,
+                        SLOT_GET_TENSOR_ELEMENT_TYPE,
+                    )(tsinfo, &mut elem_type);
+                    Self::check_status(api_table, et_st, "GetTensorElementType")?;
+                    if elem_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT {
+                        bail!(
+                            "ORT output {} element type {} != float32 ({})",
+                            o,
+                            elem_type,
+                            ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                        );
+                    }
+                    let mut elem_count: usize = 0;
+                    let ec_st = Self::slot::<GetTensorShapeElementCountFn>(
+                        api_table,
+                        SLOT_GET_TENSOR_SHAPE_ELEMENT_COUNT,
+                    )(tsinfo, &mut elem_count);
+                    Self::check_status(api_table, ec_st, "GetTensorShapeElementCount")?;
+                    let copy_len = if dim > 0 {
+                        if elem_count != dim {
+                            bail!(
+                                "ORT fallback output tensor {} element count mismatch: expected {}, got {}",
+                                o,
+                                dim,
+                                elem_count
+                            );
+                        }
+                        dim
+                    } else {
+                        if elem_count == 0 {
+                            bail!("ORT fallback output tensor {} has zero element count", o);
+                        }
+                        elem_count
+                    };
                     let mut raw_ptr: *mut c_void = ptr::null_mut();
                     let st = Self::slot::<GetTensorMutableDataFn>(
                         api_table,
                         SLOT_GET_TENSOR_MUTABLE_DATA,
                     )(out_val, &mut raw_ptr);
-                    if st.is_null() && !raw_ptr.is_null() {
-                        if dim > 0 {
-                            let slice = std::slice::from_raw_parts(raw_ptr.cast::<f32>(), dim);
-                            outputs[o].resize(dim, 0.0);
-                            outputs[o].copy_from_slice(slice);
-                        }
-                    } else {
-                        Self::ignore_status(api_table, st);
+                    Self::check_status(api_table, st, "GetTensorMutableData")?;
+                    if raw_ptr.is_null() {
+                        bail!(
+                            "GetTensorMutableData returned null data pointer for output {}",
+                            o
+                        );
                     }
-                    if !out_val.is_null() {
-                        Self::slot::<ReleasePtrFn>(api_table, SLOT_RELEASE_VALUE)(out_val.cast());
-                    }
+                    let slice = std::slice::from_raw_parts(raw_ptr.cast::<f32>(), copy_len);
+                    outputs[o].resize(copy_len, 0.0);
+                    outputs[o].copy_from_slice(slice);
                 }
             }
         }

@@ -21,8 +21,8 @@ fn packages_root() -> PathBuf {
 
 fn load_baseline_packages(engine: &mut BrainEngine) {
     let root = packages_root();
-    let flat = LoadedPolicyPackage::load_from_dir(root.join("flat_w5"))
-        .expect("flat_w5 package must load");
+    let flat = LoadedPolicyPackage::load_from_dir(root.join("thunder_flat_v1_0_0"))
+        .expect("thunder_flat_v1_0_0 package must load");
     engine
         .register_policy(flat, Some("flat"))
         .expect("register flat_w5");
@@ -107,7 +107,10 @@ impl HalBackend for ControllableHal {
     }
 
     fn disable_motors(&mut self, clear_errors: bool) -> Result<()> {
-        self.state.lock().unwrap().motors_enabled = false;
+        let mut st = self.state.lock().unwrap();
+        st.motors_enabled = false;
+        st.disable_confirmed = true;
+        drop(st);
         self.inner.disable_motors(clear_errors)
     }
 
@@ -258,9 +261,9 @@ fn full_11_phase_recovery_progression_with_real_onnx() {
         assert_eq!(engine.recovery.phase(), RecoveryPhase::Recovering);
     }
 
-    // Upright gravity (-grav.z = 0.98 >= 0.94) but excessive gyro (0.3^2 = 0.09 > 0.04) must NOT count as stable
+    // Upright gravity (-grav.z = 0.98 >= 0.88) but excessive gyro (0.6^2 = 0.36 > 0.25) must NOT count as stable
     mock_state.lock().unwrap().imu_override = Some(ImuState {
-        gyro_rad_s: [0.3, 0.0, 0.0],
+        gyro_rad_s: [0.6, 0.0, 0.0],
         accel_m_s2: [0.0, 0.0, 9.80665],
         quat_wxyz: [1.0, 0.0, 0.0, 0.0],
         projected_gravity: [0.0, 0.0, -0.98],
@@ -272,7 +275,7 @@ fn full_11_phase_recovery_progression_with_real_onnx() {
         assert_eq!(engine.recovery.phase(), RecoveryPhase::Recovering);
     }
 
-    // 4. Upright & stable (-grav.z = 0.98 >= 0.94, gyro_norm_sq = 0.0075 <= 0.04) for 25 ticks -> Balanced (5)
+    // 4. Upright & stable (-grav.z = 0.98 >= 0.88, gyro_norm_sq = 0.0075 <= 0.25) for UPRIGHT_REQUIRED_TICKS (15) -> Balanced (5)
     mock_state.lock().unwrap().imu_override = Some(ImuState {
         gyro_rad_s: [0.05, -0.05, 0.05],
         accel_m_s2: [0.0, 0.0, 9.80665],
@@ -281,9 +284,9 @@ fn full_11_phase_recovery_progression_with_real_onnx() {
         timestamp_us: now_us,
         online: true,
     });
-    for i in 1..=25 {
+    for i in 1..=RecoveryRuntime::UPRIGHT_REQUIRED_TICKS {
         step_50hz(&mut engine, &mut now_us, &tok);
-        if i < 25 {
+        if i < RecoveryRuntime::UPRIGHT_REQUIRED_TICKS {
             assert_eq!(engine.recovery.phase(), RecoveryPhase::Recovering);
         } else {
             assert_eq!(engine.recovery.phase(), RecoveryPhase::Balanced);
@@ -432,10 +435,23 @@ fn recovery_timeout_exceeding_500_ticks_fails_and_disables_motors() {
     }
     assert_eq!(engine.recovery.phase(), RecoveryPhase::Recovering);
 
-    // 501st 50Hz tick exceeds 500 ticks -> Failed + motor_disable_confirmed = true + motors disabled
+    // 501st 50Hz tick exceeds 500 ticks -> Failed + cushioned Damping; once damped to Grounded -> motor_disable_confirmed = true + motors disabled
     engine.recovery.heartbeat(&tok, now_us).unwrap();
     engine.tick_200hz(now_us);
     assert_eq!(engine.recovery.phase(), RecoveryPhase::Failed);
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Damping);
+    for _ in 0..300 {
+        for _ in 0..4 {
+            now_us += 5_000;
+            engine.tick_200hz(now_us);
+        }
+        if engine.status_snapshot(now_us).fsm_state == FsmState::Grounded
+            && !engine.safety.motor_output_enabled()
+        {
+            break;
+        }
+    }
+    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Grounded);
     assert!(engine.recovery_status().motor_disable_confirmed);
     assert!(!engine.safety.motor_output_enabled());
     assert!(!mock_state.lock().unwrap().motors_enabled);
@@ -533,8 +549,9 @@ fn speed_mode_clamps_walk_velocity_and_reclamps_on_downgrade() {
 
     // Per-policy command_limits on height_th3f11 clamp Normal mode to (1.5, 0.6, 1.0)
     engine.disable_motors(false).unwrap();
-    let height_pkg = LoadedPolicyPackage::load_from_dir(packages_root().join("height_th3f11"))
-        .expect("height_th3f11 must load");
+    let height_pkg =
+        LoadedPolicyPackage::load_from_dir(packages_root().join("thunder_height_v1_0_0"))
+            .expect("thunder_height_v1_0_0 must load");
     engine
         .register_policy(height_pkg, Some("height"))
         .expect("register height");
@@ -854,8 +871,9 @@ fn walk_tick_zero_does_not_trip_profile_bound_and_damp_ramps_from_infer_kp() {
     load_baseline_packages(&mut engine);
 
     // Also register height policy to verify both non-height (`flat`) and height (`height`) profiles
-    let height_pkg = LoadedPolicyPackage::load_from_dir(packages_root().join("height_th3f11"))
-        .expect("height_th3f11 must load");
+    let height_pkg =
+        LoadedPolicyPackage::load_from_dir(packages_root().join("thunder_height_v1_0_0"))
+            .expect("thunder_height_v1_0_0 must load");
     engine
         .register_policy(height_pkg, Some("height"))
         .expect("register height");
@@ -1200,8 +1218,8 @@ fn walk_zero_lease_expiry_stand_up_exit_and_damp_wheel_kd_parity() {
     for _ in 0..25 {
         step_50hz(&mut engine, &mut now_us);
     }
-    // Jump past 350ms lease expiry without renewal
-    now_us += 400_000;
+    // Jump past 1000ms gRPC lease expiry without renewal
+    now_us += 1_100_000;
     step_50hz(&mut engine, &mut now_us);
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
     assert_eq!(
@@ -1957,22 +1975,32 @@ fn yunzhuo_active_signal_loss_disables_motors_while_idle_disconnect_preserves_gr
     assert_eq!(resumed.fsm_state, FsmState::Walking);
     assert!(engine.walk_command().vx > 0.1);
 
-    // 2b. Sustained signal loss brakes, gracefully runs SitDown -> Grounded, then disables motors
+    // 2b. Sustained signal loss keeps motors enabled and holds upright Walking balance
     mock_state.lock().unwrap().pad = RemotePadState::default();
     for _ in 0..450 {
         tick4(&mut engine, &mut now_us);
-        let cur = engine.status_snapshot(now_us);
-        if cur.fsm_state == FsmState::Grounded && !cur.motor_output_enabled {
-            break;
-        }
     }
     let lost = engine.status_snapshot(now_us);
-    assert!(!lost.motor_output_enabled);
-    assert_eq!(lost.fsm_state, FsmState::Grounded);
+    assert!(lost.motor_output_enabled);
+    assert_eq!(lost.fsm_state, FsmState::Walking);
     assert_eq!(lost.source_owner, ControlOwner::None);
     assert_eq!(engine.walk_command(), WalkCommand::default());
 
-    // Signal returns with H STILL high -> must NOT silently re-enable motors until H goes low -> high
+    // Signal returns with H high while already enabled -> resumes control without requiring H cycle
+    mock_state.lock().unwrap().pad = RemotePadState {
+        active: true,
+        h_enabled: Some(true),
+        ly: 0.4,
+        ..RemotePadState::default()
+    };
+    tick4(&mut engine, &mut now_us);
+    assert!(engine.status_snapshot(now_us).motor_output_enabled);
+    assert!(engine.walk_command().vx > 0.1);
+
+    // While grounded and disabled, H already high must NOT auto-enable until H toggles low -> high
+    engine.disable_motors(false).unwrap();
+    mock_state.lock().unwrap().pad = RemotePadState::default();
+    tick4(&mut engine, &mut now_us);
     mock_state.lock().unwrap().pad = RemotePadState {
         active: true,
         h_enabled: Some(true),
@@ -2071,7 +2099,7 @@ fn dart_parity_arbiter_expiry_preserves_wheel_balance_and_hard_stop_resumes_dire
         })
         .unwrap();
     tick4(&mut engine, &mut now_us);
-    now_us += 400_000;
+    now_us += 1_100_000;
     tick4(&mut engine, &mut now_us);
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
     assert_eq!(
@@ -2091,8 +2119,8 @@ fn dart_parity_arbiter_expiry_preserves_wheel_balance_and_hard_stop_resumes_dire
         );
     }
 
-    // 4. Real hardware remote link loss (Xbox-style pad.active=false without H) STILL hard-stops wheels,
-    //    and resuming inside Walking clears force_wheel_stop directly WITHOUT re-running the 0.5s entry blend.
+    // 4. Real hardware remote link loss (pad.active=false) zeroes walk_cmd and releases owner,
+    //    keeping motors enabled and upright 4-wheel balance (no wheel hard-stop or SitDown).
     mock_state.lock().unwrap().pad = RemotePadState {
         active: true,
         h_enabled: None,
@@ -2106,18 +2134,24 @@ fn dart_parity_arbiter_expiry_preserves_wheel_balance_and_hard_stop_resumes_dire
     );
     mock_state.lock().unwrap().pad.active = false;
     tick4(&mut engine, &mut now_us);
+    let lost_snap = engine.status_snapshot(now_us);
+    assert_eq!(lost_snap.fsm_state, FsmState::Walking);
+    assert!(lost_snap.motor_output_enabled);
+    assert_eq!(lost_snap.source_owner, ControlOwner::None);
+    assert_eq!(engine.walk_command(), WalkCommand::default());
     {
         let cmd = mock_state.lock().unwrap().last_cmd;
-        for w in 12..16 {
-            assert_eq!(
-                cmd.0[w].dq, 0.0,
-                "real remote disconnect hard-stop must zero wheel {w}"
-            );
-        }
+        let max_wheel_dq = cmd.0[12..16]
+            .iter()
+            .map(|j| j.dq.abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_wheel_dq > 0.05,
+            "remote link loss on flat_w5 must let policy actively balance upright (got max wheel dq={max_wheel_dq})"
+        );
     }
 
-    // Reconnect and push stick: must clear force_wheel_stop immediately on the very first tick
-    // without freezing legs in a 25-frame walk_entry blend (matching legacy Dart cms.dart).
+    // Reconnect and push stick: must resume driving immediately without re-running 0.5s entry blend.
     mock_state.lock().unwrap().pad = RemotePadState {
         active: true,
         h_enabled: None,
@@ -2133,7 +2167,7 @@ fn dart_parity_arbiter_expiry_preserves_wheel_balance_and_hard_stop_resumes_dire
             .fold(0.0_f64, f64::max);
         assert!(
             max_wheel_dq > 0.05,
-            "resuming inside Walking must clear force_wheel_stop directly without re-running 0.5s entry blend (got max wheel dq={max_wheel_dq})"
+            "resuming inside Walking must drive directly without re-running 0.5s entry blend (got max wheel dq={max_wheel_dq})"
         );
     }
 }
@@ -2206,20 +2240,14 @@ fn p0_dart_safety_parity_red_estop_r1_l1_settle_soft_trip_and_low_voltage() {
     }
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
 
-    // ── 2. Walking + L1/R1 settle guard (`wheel < 0.5 rad/s` & `gyro < 0.15 rad/s` for 300ms) ──
+    // ── 2. Walking + L1/R1 triggers fixed StandUp immediately even while wheels are rolling ──
     mock_state.lock().unwrap().pad.ly = 0.6;
     for _ in 0..30 {
         tick4(&mut engine, &mut now_us);
     }
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
 
-    // Pressing L1 while stick is deflected MUST be ignored (stays Walking, no abrupt Kp=200 lockup)
-    mock_state.lock().unwrap().pad.l1 = true;
-    tick4(&mut engine, &mut now_us);
-    mock_state.lock().unwrap().pad.l1 = false;
-    assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Walking);
-
-    // Release stick, keep wheels rolling fast (dq = 2.0 rad/s), press R1 -> must wait to settle!
+    // Keep wheels rolling fast (dq = 2.0 rad/s), press R1 -> immediately transitions to StandUp!
     mock_state.lock().unwrap().pad.ly = 0.0;
     tick4(&mut engine, &mut now_us);
     let mut rolling_proprio = *engine.latest_proprio();
@@ -2231,36 +2259,10 @@ fn p0_dart_safety_parity_red_estop_r1_l1_settle_soft_trip_and_low_voltage() {
         engine.tick_200hz(now_us);
     }
     mock_state.lock().unwrap().pad.r1 = false;
-    for _ in 0..10 {
-        for _ in 0..4 {
-            now_us += 5_000;
-            engine.inject_sim_state(rolling_proprio);
-            engine.tick_200hz(now_us);
-        }
-    }
-    assert_eq!(
-        engine.status_snapshot(now_us).fsm_state,
-        FsmState::Walking,
-        "R1 while wheels still rolling (>0.5 rad/s) must wait for settle and never Damp"
-    );
-
-    // Now wheels & gyro are stationary -> after 15 ticks (300ms), smoothly transitions to StandUp
-    let mut settled_proprio = *engine.latest_proprio();
-    for j in &mut settled_proprio.joints {
-        j.dq = 0.0;
-    }
-    settled_proprio.imu.gyro_rad_s = [0.0; 3];
-    for _ in 0..20 {
-        for _ in 0..4 {
-            now_us += 5_000;
-            engine.inject_sim_state(settled_proprio);
-            engine.tick_200hz(now_us);
-        }
-    }
     assert_eq!(
         engine.status_snapshot(now_us).fsm_state,
         FsmState::Transitioning,
-        "settled R1 in Walking must transition into fixed StandUp"
+        "R1 in Walking while rolling must immediately transition into fixed StandUp"
     );
     for _ in 0..=155 {
         tick4(&mut engine, &mut now_us);
@@ -2306,7 +2308,7 @@ fn p0_dart_safety_parity_red_estop_r1_l1_settle_soft_trip_and_low_voltage() {
     assert!(!engine.status_snapshot(now_us).critical_motor_fault);
     assert!(!engine.status_snapshot(now_us).motor_output_enabled);
 
-    // ── 4. Low-voltage (<42.0V for 1s) triggers graceful SitDown -> Grounded -> disable ──
+    // ── 4. Low-voltage (<42.0V for 3s) sets Critical alert without interrupting Standing or locking StandUp ──
     mock_state.lock().unwrap().pad.h_enabled = Some(false);
     tick4(&mut engine, &mut now_us);
     mock_state.lock().unwrap().pad.h_enabled = Some(true);
@@ -2331,23 +2333,16 @@ fn p0_dart_safety_parity_red_estop_r1_l1_settle_soft_trip_and_low_voltage() {
             engine.tick_200hz(now_us);
         }
     }
-    assert_eq!(
-        engine.status_snapshot(now_us).fsm_state,
-        FsmState::Transitioning,
-        "sustained <42.0V must initiate graceful SitDown"
-    );
-    for _ in 0..170 {
-        for _ in 0..4 {
-            now_us += 5_000;
-            engine.inject_sim_state(low_v);
-            engine.tick_200hz(now_us);
-        }
-    }
     let after_lv = engine.status_snapshot(now_us);
-    assert_eq!(after_lv.fsm_state, FsmState::Grounded);
+    assert_eq!(
+        engine.battery_alert(),
+        doso_brain::BatteryAlertLevel::Critical
+    );
+    assert!(!engine.low_voltage_lockout());
+    assert_eq!(after_lv.fsm_state, FsmState::Standing);
     assert!(
-        !after_lv.motor_output_enabled,
-        "low-voltage graceful SitDown must disable motors upon reaching Grounded"
+        after_lv.motor_output_enabled,
+        "low-voltage telemetry alert must not force SitDown or disable motors"
     );
 }
 
@@ -2362,8 +2357,9 @@ fn online_profile_switch_and_height_rise_before_sit_down() {
         },
     );
     load_baseline_packages(&mut engine);
-    let height_pkg = LoadedPolicyPackage::load_from_dir(packages_root().join("height_th3f11"))
-        .expect("height_th3f11 must load");
+    let height_pkg =
+        LoadedPolicyPackage::load_from_dir(packages_root().join("thunder_height_v1_0_0"))
+            .expect("thunder_height_v1_0_0 must load");
     engine
         .register_policy(height_pkg, Some("height"))
         .expect("register height");
@@ -2390,7 +2386,7 @@ fn online_profile_switch_and_height_rise_before_sit_down() {
     engine.switch_profile("height").unwrap();
     assert_eq!(
         engine.status_snapshot(now_us).active_profile,
-        "height_th3f11"
+        "thunder_height_v1_0_0"
     );
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
     assert!(engine.height.is_handover_active());
@@ -2434,10 +2430,7 @@ fn online_profile_switch_and_height_rise_before_sit_down() {
     }
     let st_flat = engine.status_snapshot(now_us);
     assert_eq!(st_flat.fsm_state, FsmState::Standing);
-    assert_eq!(
-        st_flat.active_profile,
-        "flat_w5_model89999_kp80_policy_zero_20260929"
-    );
+    assert_eq!(st_flat.active_profile, "thunder_flat_v1_0_0");
     assert!(st_flat.motor_output_enabled && !st_flat.critical_motor_fault);
 
     // 4. Online switch flat -> height, crouch to 0.15m, then call SitDown:

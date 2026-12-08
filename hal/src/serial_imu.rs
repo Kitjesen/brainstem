@@ -4,7 +4,7 @@ use doso_core::ImuState;
 use crate::hipnuc::{decode_hi91_payload, ProtoframeStreamDecoder};
 
 pub const DEFAULT_IMU_BAUD: u32 = 921_600;
-pub const IMU_STALE_TIMEOUT_US: u64 = 350_000;
+pub const IMU_STALE_TIMEOUT_US: u64 = 1_000_000;
 
 /// Parses and validates Hipnuc Hi91 UART baud rate (`115200`, `460800`, `921600`).
 pub fn parse_imu_baud(raw: Option<&str>) -> Result<u32> {
@@ -48,14 +48,16 @@ impl ImuSerialState {
         self.connected
     }
 
-    /// Marks serial link as disconnected and immediately forces `online = false`.
+    /// Marks serial link as disconnected; `sample()` rides through brief glitches
+    /// until `IMU_STALE_TIMEOUT_US` elapses so a single USB hiccup does not trip motors.
     pub fn mark_disconnected(&mut self) {
         self.connected = false;
-        self.latest.online = false;
+        self.decoder.clear();
     }
 
     pub fn mark_connected(&mut self) {
         self.connected = true;
+        self.decoder.clear();
     }
 
     /// Streams an arbitrary serial byte chunk through `ProtoframeStreamDecoder` + `decode_hi91_payload`.
@@ -76,11 +78,10 @@ impl ImuSerialState {
         count
     }
 
-    /// Samples the latest `ImuState` at `now_us`, marking `online = false` if disconnected
-    /// or older than `IMU_STALE_TIMEOUT_US` (`350_000 us`).
+    /// Samples the latest `ImuState` at `now_us`, marking `online = false` only if no valid frame
+    /// has arrived or the last valid frame is older than `IMU_STALE_TIMEOUT_US` (`1_000_000 us`).
     pub fn sample(&mut self, now_us: u64) -> ImuState {
-        if !self.connected
-            || !self.latest.online
+        if !self.latest.online
             || (now_us < self.latest.timestamp_us)
             || now_us.saturating_sub(self.latest.timestamp_us) > IMU_STALE_TIMEOUT_US
         {
@@ -117,13 +118,32 @@ mod linux_reader {
 
     impl SerialImuReader {
         pub fn open(port_path: &str, baud: u32) -> Result<Self> {
+            Self::open_with_retry(port_path, baud, true)
+        }
+
+        pub fn open_with_retry(
+            port_path: &str,
+            baud: u32,
+            require_initial_open: bool,
+        ) -> Result<Self> {
             let _ = parse_imu_baud(Some(&baud.to_string()))?;
-            let initial_fd = Self::open_and_configure_tty(port_path, baud)?;
+            let (initial_fd, initially_connected) =
+                match Self::open_and_configure_tty(port_path, baud) {
+                    Ok(fd) => (fd, true),
+                    Err(err) => {
+                        if require_initial_open {
+                            return Err(err);
+                        }
+                        (-1, false)
+                    }
+                };
             let boot = Instant::now();
             let shared = Arc::new(Mutex::new(SharedImuSlot {
                 state: {
                     let mut st = ImuSerialState::new();
-                    st.mark_connected();
+                    if initially_connected {
+                        st.mark_connected();
+                    }
                     st
                 },
                 last_rx_instant: None,
@@ -156,7 +176,7 @@ mod linux_reader {
         /// Reads latest `ImuState` translated into the caller's `now_us` clock domain so there is
         /// zero clock skew regardless of when the caller's monotonic epoch started.
         pub fn sample(&self, now_us: u64) -> ImuState {
-            let guard = self.shared.lock().unwrap();
+            let guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
             let Some(rx_at) = guard.last_rx_instant else {
                 return ImuState {
                     online: false,
@@ -166,7 +186,7 @@ mod linux_reader {
             let age_us = Instant::now().saturating_duration_since(rx_at).as_micros() as u64;
             let mut out = guard.state.latest;
             out.timestamp_us = now_us.saturating_sub(age_us);
-            if !guard.state.is_connected() || age_us > IMU_STALE_TIMEOUT_US {
+            if age_us > IMU_STALE_TIMEOUT_US {
                 out.online = false;
             }
             out
@@ -184,7 +204,7 @@ mod linux_reader {
             unsafe {
                 let fd = libc::open(
                     c_path.as_ptr(),
-                    libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK,
+                    libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
                 );
                 if fd < 0 {
                     bail!(
@@ -212,12 +232,12 @@ mod linux_reader {
                 // (VMIN=0 causes Linux n_tty read() to return 0 on empty buffer, mimicking EOF).
                 tty.c_cc[libc::VMIN] = 1;
                 tty.c_cc[libc::VTIME] = 0;
-                libc::tcflush(fd, libc::TCIFLUSH);
                 if libc::tcsetattr(fd, libc::TCSANOW, &tty) != 0 {
                     let err = std::io::Error::last_os_error();
                     libc::close(fd);
                     bail!("tcsetattr({port_path}) failed: {err}");
                 }
+                libc::tcflush(fd, libc::TCIFLUSH);
                 Ok(fd)
             }
         }
@@ -231,16 +251,29 @@ mod linux_reader {
             stop: Arc<AtomicBool>,
         ) {
             let mut buf = [0u8; 1024];
+            let mut reopen_warned = false;
             while !stop.load(Ordering::Relaxed) {
                 if fd < 0 {
                     thread::sleep(Duration::from_millis(200));
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Ok(new_fd) = Self::open_and_configure_tty(port_path, baud) {
-                        fd = new_fd;
-                        if let Ok(mut guard) = shared.lock() {
+                    match Self::open_and_configure_tty(port_path, baud) {
+                        Ok(new_fd) => {
+                            fd = new_fd;
+                            reopen_warned = false;
+                            let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                             guard.state.mark_connected();
+                        }
+                        Err(err) => {
+                            if !reopen_warned {
+                                reopen_warned = true;
+                                tracing::warn!(
+                                    port = port_path,
+                                    error = %err,
+                                    "Serial IMU TTY open/reopen failed; retrying in background"
+                                );
+                            }
                         }
                     }
                     continue;
@@ -276,11 +309,10 @@ mod linux_reader {
                     if n > 0 {
                         let now_inst = Instant::now();
                         let rel_us = now_inst.saturating_duration_since(boot).as_micros() as u64;
-                        if let Ok(mut guard) = shared.lock() {
-                            let decoded = guard.state.push_chunk(&buf[..n as usize], rel_us);
-                            if decoded > 0 {
-                                guard.last_rx_instant = Some(now_inst);
-                            }
+                        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        let decoded = guard.state.push_chunk(&buf[..n as usize], rel_us);
+                        if decoded > 0 {
+                            guard.last_rx_instant = Some(now_inst);
                         }
                     } else if n == 0 {
                         Self::disconnect_fd(&mut fd, &shared);
@@ -312,9 +344,8 @@ mod linux_reader {
                 }
                 *fd = -1;
             }
-            if let Ok(mut guard) = shared.lock() {
-                guard.state.mark_disconnected();
-            }
+            let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+            guard.state.mark_disconnected();
         }
     }
 

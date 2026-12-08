@@ -1,12 +1,12 @@
 use doso_core::{
     flat_index_to_leg_can, leg_can_to_flat_index, LegId, MitCmd16, MitTarget, MotorModel,
-    NUM_JOINTS, ROBSTRIDE_FAULT_OVERVOLTAGE,
+    NUM_JOINTS, ROBSTRIDE_FAULT_OVERVOLTAGE, ROBSTRIDE_FAULT_UNDERVOLTAGE,
 };
 use doso_hal::robostride::{
     decode_compressed_error_names, decode_fault_bits_32_names, decode_rs_frame,
-    decode_warning_bits_32_names, epscan_ms_to_raw, epscan_raw_to_ms, RawCanFrame, RsBaudRate,
-    RsDataFrame, RsDecodedState, RsEvent, RsKey, RsParamValue, RsProtocol, RsRunMode,
-    DEFAULT_HOST_ID,
+    decode_warning_bits_32_names, epscan_ms_to_raw, epscan_raw_to_ms, fault_bits_to_error_u8,
+    RawCanFrame, RsBaudRate, RsDataFrame, RsDecodedState, RsEvent, RsKey, RsParamValue, RsProtocol,
+    RsRunMode, DEFAULT_HOST_ID,
 };
 use doso_hal::yunzhuo::{SBUS_CENTER, SBUS_HIGH, SBUS_HIGH_THRESHOLD, SBUS_LOW};
 use doso_hal::{
@@ -427,7 +427,8 @@ fn yunzhuo_arm_instant_exit_ramps_speed_scale_buttons_and_watchdog() {
     );
     assert!((ramp_down_end.dog_drive_scale - 0.0).abs() < 1e-9);
 
-    // Deadzone arming (<0.02) and latched switch edge detection (L1/L2/R1) when H toggles on
+    // Sticks respond immediately whenever H is high without a 0.02 center-stick lock;
+    // latched switch edge detection (L1/L2/R1) still records baseline when H toggles on.
     let t_btn = exit_req + 550_000;
     let mut yz = make_yz_state(
         GSState::Middle,
@@ -445,12 +446,12 @@ fn yunzhuo_arm_instant_exit_ramps_speed_scale_buttons_and_watchdog() {
     assert!(!h_off.standup_triggered);
     assert!(!h_off.direction_armed);
 
-    // H turns on with L1 already high and stick displaced (0.5 >= 0.02):
-    // neither L1 nor stick movement fires until baseline/arming occurs!
+    // H turns on with L1 already high and stick displaced (0.5):
+    // L1 baseline is suppressed while sticks drive immediately without waiting for re-centering!
     yz.h = true;
     let h_just_on = sm.update(&yz, t_btn + 20_000);
     assert!(!h_just_on.standup_triggered);
-    assert!(!h_just_on.direction_armed);
+    assert!(h_just_on.direction_armed);
 
     // Toggling L1 (true->false), L2 (false->true), R1 (false->true) while H is enabled triggers one-shot edges.
     // Matching legacy Dart `real_control_dog.dart`: R1 requests StandUp (NOT damp_triggered); only Red sets damp_triggered.
@@ -776,12 +777,12 @@ fn imu_serial_state_staleness_and_linux_js_event_mapper() {
     assert_eq!(imu_state.push_chunk(&wire[25..], 100_000), 1);
     assert!(imu_state.sample(250_000).online);
     assert!(
-        imu_state.sample(300_001).online,
-        "must stay online within 350ms tolerance"
+        imu_state.sample(900_000).online,
+        "must stay online within 1000ms tolerance"
     );
     assert!(
-        !imu_state.sample(450_001).online,
-        "must go offline past 350ms"
+        !imu_state.sample(1_100_001).online,
+        "must go offline past 1000ms"
     );
 
     // Verify 8-byte Linux js_event parsing and Xbox pad mapping
@@ -1046,21 +1047,14 @@ fn yunzhuo_default_mode_does_not_lock_sticks_on_ch5_and_recovers_after_150ms_gap
         );
     }
 
-    // After a >500ms watchdog gap, a displaced stick stays blocked until centered once,
-    // then immediately resumes driving without cycling CH5.
+    // After a >500ms watchdog gap, sticks still drive immediately when H=true without requiring re-centering.
     let gap_t = 600_000;
     let displaced_after_gap = sm.update(
         &make_yz_state(GSState::Up, 0.0, 0.70, 0.0, 0.0, true, false, false, 0.0),
         gap_t,
     );
-    assert!(!displaced_after_gap.direction_armed);
-    assert_eq!(displaced_after_gap.pad.ly, 0.0);
-
-    let recentered = sm.update(
-        &make_yz_state(GSState::Up, 0.0, 0.0, 0.0, 0.0, true, false, false, 0.0),
-        gap_t + 20_000,
-    );
-    assert!(recentered.direction_armed);
+    assert!(displaced_after_gap.direction_armed);
+    assert!((displaced_after_gap.pad.ly - 0.70).abs() < 1e-2);
 
     let resumed = sm.update(
         &make_yz_state(GSState::Up, 0.0, 0.70, 0.0, 0.0, true, false, false, 0.0),
@@ -1068,7 +1062,7 @@ fn yunzhuo_default_mode_does_not_lock_sticks_on_ch5_and_recovers_after_150ms_gap
     );
     assert!(
         (resumed.pad.ly - 0.70).abs() < 1e-2,
-        "sticks must resume immediately after recentering without CH5 switch, got {}",
+        "sticks must resume immediately after gap without CH5 switch, got {}",
         resumed.pad.ly
     );
 }
@@ -1168,34 +1162,27 @@ fn yunzhuo_mode_machine_allows_sticks_and_buttons_when_externally_enabled_with_h
     assert!(!disabled.standup_triggered);
     assert_eq!(disabled.pad.h_enabled, Some(false));
 
-    // 2. App enables motors externally while H stays low and stick is still off-center (0.5):
-    //    direction_armed MUST remain false until stick centers, and pre-held L1 must NOT edge-fire!
+    // 2. App enables motors externally while H stays low and stick is off-center (0.5):
+    //    sticks respond immediately while pre-held L1 still requires an edge transition!
     let app_on_uncentered = sm.update_with_enable(&yz, 30_000, true);
-    assert!(!app_on_uncentered.direction_armed);
-    assert_eq!(app_on_uncentered.pad.ly, 0.0);
+    assert!(app_on_uncentered.direction_armed);
+    assert!((app_on_uncentered.pad.ly - 0.5).abs() < 1e-6);
     assert!(!app_on_uncentered.standup_triggered);
     assert_eq!(app_on_uncentered.pad.h_enabled, Some(false));
 
-    // 3. Center the stick (< 0.02): direction_armed latches true.
-    yz.left_stick[1] = 0.0;
-    let centered = sm.update_with_enable(&yz, 50_000, true);
-    assert!(centered.direction_armed);
-    assert_eq!(centered.pad.ly, 0.0);
-    assert!(!centered.standup_triggered);
-
-    // 4. Push stick and toggle L1/L2 while H is still low: outputs immediately!
+    // 3. Push stick further and toggle L1/L2 while H is still low: outputs immediately!
     yz.left_stick[1] = 0.6;
     yz.l1 = false;
     yz.l2 = true;
-    let active = sm.update_with_enable(&yz, 70_000, true);
+    let active = sm.update_with_enable(&yz, 50_000, true);
     assert!(active.direction_armed);
     assert!((active.pad.ly - 0.6).abs() < 1e-6);
     assert!(active.standup_triggered);
     assert!(active.sitdown_triggered);
     assert_eq!(active.pad.h_enabled, Some(false));
 
-    // 5. External enable drops while H is low: sticks disarm and zero immediately.
-    let relocked = sm.update_with_enable(&yz, 90_000, false);
+    // 4. External enable drops while H is low: sticks disarm and zero immediately.
+    let relocked = sm.update_with_enable(&yz, 70_000, false);
     assert!(!relocked.direction_armed);
     assert_eq!(relocked.pad.ly, 0.0);
     assert!(!relocked.standup_triggered);
@@ -1253,10 +1240,11 @@ fn type21_overvoltage_survives_interleaved_type2_and_clears_after_hold_or_clear_
     .to_can_frame();
     core.ingest_rx_frame(LegId::Fr, ov_rx, 100_000);
     assert_eq!(core.joints()[idx].fault_bits, ROBSTRIDE_FAULT_OVERVOLTAGE);
-    assert_eq!(core.joints()[idx].error_bits, 0x08);
+    assert_eq!(core.joints()[idx].error_bits, 0x40);
     assert!(core.joints()[idx].online);
 
-    // Interleaved clean Type-2 feedback within the 500ms hold window preserves Type-21 overVoltage.
+    // Interleaved clean Type-2 feedback within the 40ms hold window preserves Type-21 overVoltage
+    // and keeps error_bits folded via fault_bits_to_error_u8.
     let clean_type2 = RsDataFrame {
         mode: 0x02,
         data2: (2u16 << 14) | 4,
@@ -1264,21 +1252,310 @@ fn type21_overvoltage_survives_interleaved_type2_and_clears_after_hold_or_clear_
         data1: [0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x04],
     }
     .to_can_frame();
-    core.ingest_rx_frame(LegId::Fr, clean_type2, 300_000);
+    core.ingest_rx_frame(LegId::Fr, clean_type2, 120_000);
     assert_eq!(core.joints()[idx].fault_bits, ROBSTRIDE_FAULT_OVERVOLTAGE);
-    assert_eq!(core.joints()[idx].error_bits, 0);
+    assert_eq!(core.joints()[idx].error_bits, 0x40);
 
-    // Clean Type-2 feedback strictly after the 500ms hold window clears fault_bits automatically.
-    core.ingest_rx_frame(LegId::Fr, clean_type2, 650_000);
+    // Clean Type-2 feedback strictly after the 40ms hold window (< SafetyGate 150ms debounce) clears fault_bits and folded error_bits.
+    core.ingest_rx_frame(LegId::Fr, clean_type2, 150_000);
     assert_eq!(core.joints()[idx].fault_bits, 0);
     assert_eq!(core.joints()[idx].error_bits, 0);
 
     // Re-trigger overVoltage, verify disable_motors(false) keeps it and disable_motors(true) clears immediately.
-    core.ingest_rx_frame(LegId::Fr, ov_rx, 700_000);
+    core.ingest_rx_frame(LegId::Fr, ov_rx, 400_000);
     assert_eq!(core.joints()[idx].fault_bits, ROBSTRIDE_FAULT_OVERVOLTAGE);
     core.disable_motors(false).unwrap();
     assert_eq!(core.joints()[idx].fault_bits, ROBSTRIDE_FAULT_OVERVOLTAGE);
     core.disable_motors(true).unwrap();
     assert_eq!(core.joints()[idx].fault_bits, 0);
     assert_eq!(core.joints()[idx].error_bits, 0);
+}
+
+#[test]
+fn fault_bits_to_error_u8_maps_type21_without_colliding_with_compressed_bits() {
+    assert_eq!(fault_bits_to_error_u8(0), 0);
+    assert_eq!(fault_bits_to_error_u8(ROBSTRIDE_FAULT_UNDERVOLTAGE), 0x01);
+    assert_eq!(fault_bits_to_error_u8(ROBSTRIDE_FAULT_OVERVOLTAGE), 0x40);
+    assert_ne!(fault_bits_to_error_u8(ROBSTRIDE_FAULT_OVERVOLTAGE), 0x08);
+    assert_eq!(fault_bits_to_error_u8(1 << 0), 0x04); // overTemperature
+    assert_eq!(fault_bits_to_error_u8(1 << 16), 0x02); // phaseAOverCurrent
+    assert_eq!(fault_bits_to_error_u8(1 << 14), 0x10); // stallOverload
+    assert_eq!(fault_bits_to_error_u8(1 << 7), 0x20); // uncalibrated
+    assert_eq!(fault_bits_to_error_u8(1 << 8), 0x80); // hardwareIdFault -> otherFault
+    assert_eq!(
+        decode_compressed_error_names(0x40 | 0x80),
+        vec!["overVoltage", "otherFault"]
+    );
+}
+
+#[test]
+fn disable_pending_clears_on_offline_joint_and_timeout() {
+    let make_motion = |can_id: u8, status_code: u16| {
+        RsDataFrame {
+            mode: 0x02,
+            data2: (status_code << 14) | u16::from(can_id),
+            can_id: DEFAULT_HOST_ID,
+            data1: [0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x04],
+        }
+        .to_can_frame()
+    };
+
+    // 1. Offline joint must clear from pending_disable_mask instead of wedging disable_pending forever.
+    let (mut core, _) = SocketCanCore::new(true).unwrap();
+    for idx in 0..NUM_JOINTS {
+        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+        core.ingest_rx_frame(leg, make_motion(can_id, 2), 100_000);
+    }
+    core.disable_motors(false).unwrap();
+    assert!(core.disable_pending());
+
+    // 15 joints reply status_code=0; joint 0 goes silent past JOINT_STALE_TIMEOUT_US (1s)
+    for idx in 1..NUM_JOINTS {
+        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+        core.ingest_rx_frame(leg, make_motion(can_id, 0), 1_200_000);
+    }
+    assert!(core.disable_pending());
+    let _ = core.sample_proprio_step(1_200_000, |_| {});
+    assert!(!core.disable_pending());
+    assert!(core.motor_disable_confirmed());
+    assert!(core.enable_motors().is_ok());
+
+    // 2. Online motor stuck in faulted status_code=3 must clear disable_pending after 300ms timeout
+    //    so periodic get_vbus & set_reporting maintenance is not starved forever.
+    let (mut core2, _) = SocketCanCore::new(true).unwrap();
+    for idx in 0..NUM_JOINTS {
+        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+        let st = if idx == 0 { 3 } else { 0 };
+        core2.ingest_rx_frame(leg, make_motion(can_id, st), 100_000);
+    }
+    core2.disable_motors(false).unwrap();
+    assert!(core2.disable_pending());
+
+    let mut maint_before = Vec::new();
+    let _ = core2.sample_proprio_step(200_000, |f| maint_before.push(f));
+    assert!(core2.disable_pending());
+    assert_eq!(maint_before.len(), 1); // Only disable retry for joint 0
+
+    // Keep joint 0 online with status_code=3 past 300ms timeout
+    let (leg0, cid0) = flat_index_to_leg_can(0).unwrap();
+    core2.ingest_rx_frame(leg0, make_motion(cid0, 3), 550_000);
+    let mut maint_after = Vec::new();
+    let _ = core2.sample_proprio_step(550_000, |f| maint_after.push(f));
+    assert!(!core2.disable_pending());
+    assert!(!maint_after.is_empty()); // get_vbus sweep resumed
+}
+
+#[test]
+fn imu_disconnect_rides_through_stale_budget_and_xbox_lt_keeps_full_scale() {
+    let mut imu_state = ImuSerialState::new();
+    let hex = "5aa54c0002b39101002080e6c54740e20100cdcc4c3d0ad7a3bca4707d3f000020410000a0c10000b04000000000000000000000000000000000000000000000000055cf7d3fa9a8053e0000000000000000";
+    let wire: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    assert_eq!(imu_state.push_chunk(&wire, 100_000), 1);
+
+    // Transient serial disconnect must NOT immediately drop online before 1000ms timeout.
+    imu_state.mark_disconnected();
+    assert!(imu_state.sample(350_000).online);
+    assert!(!imu_state.sample(1_150_000).online);
+
+    // Xbox LT held while pushing stick forward must retain 1.0x scale (no 0.5x throttle).
+    let mut mapper = JoystickPadMapper::new();
+    mapper.mark_connected(1_000);
+    let mut raw_lt = [0u8; 8];
+    raw_lt[4..6].copy_from_slice(&32767i16.to_le_bytes());
+    raw_lt[6] = JS_EVENT_AXIS;
+    raw_lt[7] = 2;
+    mapper.apply_event(LinuxJsEvent::from_le_bytes(&raw_lt), 2_000);
+    let mut raw_ly = [0u8; 8];
+    raw_ly[4..6].copy_from_slice(&(-32767i16).to_le_bytes());
+    raw_ly[6] = JS_EVENT_AXIS;
+    raw_ly[7] = 1;
+    mapper.apply_event(LinuxJsEvent::from_le_bytes(&raw_ly), 2_000);
+    let pad = mapper.sample(2_000);
+    assert!(pad.lt);
+    assert!((pad.ly - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn hipnuc_decoder_rejects_oversized_and_nan_payloads_and_clears_buffer() {
+    use doso_hal::hipnuc::{
+        decode_hi91_payload, encode_protoframe, ProtoframeStreamDecoder, HI91_PAYLOAD_LEN,
+        MAX_HIPNUC_PAYLOAD_LEN,
+    };
+
+    // Oversized length header (> MAX_HIPNUC_PAYLOAD_LEN = 256) must be skipped instead of stalling 65KB.
+    let mut dec = ProtoframeStreamDecoder::default();
+    let bad_len = (MAX_HIPNUC_PAYLOAD_LEN as u16) + 1;
+    let mut stream = vec![
+        0x5A,
+        0xA5,
+        (bad_len & 0xFF) as u8,
+        (bad_len >> 8) as u8,
+        0,
+        0,
+    ];
+    let good = encode_protoframe(&[0u8; HI91_PAYLOAD_LEN]);
+    stream.extend_from_slice(&good);
+    let mut payloads = Vec::new();
+    dec.push_and_decode(&stream, |p| payloads.push(p.to_vec()));
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0].len(), HI91_PAYLOAD_LEN);
+
+    // Partial frame followed by clear() must not bleed across reconnects.
+    dec.push_and_decode(&[0x5A, 0xA5, 0x4C, 0x00, 0x00], |_| {});
+    dec.clear();
+    let mut after_clear = 0;
+    dec.push_and_decode(&good, |_| after_clear += 1);
+    assert_eq!(after_clear, 1);
+
+    // Non-finite MIT control fields must be rejected instead of clamping NaN to min (-max).
+    assert!(RsEvent::Control {
+        can_id: 1,
+        torque: f64::NAN,
+        position: 0.0,
+        velocity: 0.0,
+        kp: 0.0,
+        kd: 0.0,
+    }
+    .encode()
+    .is_err());
+
+    // Host TX GetDeviceId (mode=0x00, can_id != 0xFE) and SetReporting (mode=0x18, [1..6]) loopbacks must be ignored.
+    let tx_get_id = RsEvent::get_device_id(1).encode().unwrap();
+    assert!(decode_rs_frame(tx_get_id).is_err());
+    let tx_report = RsEvent::set_reporting(1, true).encode().unwrap();
+    assert!(decode_rs_frame(tx_report).is_err());
+
+    // Non-finite Hi91 float fields, wrong packet tag, and degenerate zero quaternions must fail decode.
+    let mut nan_payload = [0u8; HI91_PAYLOAD_LEN];
+    nan_payload[0] = 0x91;
+    nan_payload[60..64].copy_from_slice(&1.0_f32.to_le_bytes());
+    assert!(decode_hi91_payload(&nan_payload, 10_000).is_ok());
+
+    let mut bad_tag_payload = nan_payload;
+    bad_tag_payload[0] = 0x00;
+    assert!(decode_hi91_payload(&bad_tag_payload, 12_000).is_err());
+
+    let mut zero_quat_payload = nan_payload;
+    zero_quat_payload[60..64].copy_from_slice(&0.0_f32.to_le_bytes());
+    assert!(decode_hi91_payload(&zero_quat_payload, 15_000).is_err());
+
+    nan_payload[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(decode_hi91_payload(&nan_payload, 20_000).is_err());
+    nan_payload[12..16].copy_from_slice(&0.0_f32.to_le_bytes());
+    nan_payload[64..68].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    assert!(decode_hi91_payload(&nan_payload, 30_000).is_err());
+
+    // Non-finite torque/position in float_to_u16 must encode neutral 0.0 (not minimum -max!).
+    assert_eq!(
+        doso_hal::robostride::float_to_u16(f64::NAN, -120.0, 120.0),
+        doso_hal::robostride::float_to_u16(0.0, -120.0, 120.0)
+    );
+    assert_eq!(
+        doso_hal::robostride::float_to_u16(f64::INFINITY, 0.0, 500.0),
+        0
+    );
+}
+
+#[test]
+fn socketcan_preserves_faults_while_enabled_merges_error_bits_and_retries_stale_enable() {
+    let make_motion = |can_id: u8, status_code: u8, error_bits: u8| {
+        make_motion_report_frame(can_id, status_code, error_bits)
+    };
+    let make_fault = |can_id: u8, fault_bits: u32| {
+        let mut data1 = [0u8; 8];
+        data1[0..4].copy_from_slice(&fault_bits.to_le_bytes());
+        RsDataFrame {
+            mode: 0x15,
+            data2: u16::from(can_id),
+            can_id: DEFAULT_HOST_ID,
+            data1,
+        }
+        .to_can_frame()
+    };
+
+    let (mut core, _) = SocketCanCore::new(true).unwrap();
+    for idx in 0..NUM_JOINTS {
+        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+        core.ingest_rx_frame(leg, make_motion(can_id, 0, 0), 10_000);
+    }
+    let _ = core.enable_motors().unwrap();
+
+    // Type-21 overvoltage fault must merge into error_bits and stay held if Type-2 drops to status_code=0 while enabled.
+    let (leg0, cid0) = flat_index_to_leg_can(0).unwrap();
+    core.ingest_rx_frame(leg0, make_fault(cid0, ROBSTRIDE_FAULT_OVERVOLTAGE), 20_000);
+    core.ingest_rx_frame(leg0, make_motion(cid0, 0, 0), 500_000);
+    let p_enabled = core.sample_proprio_step(500_000, |_| {});
+    assert_eq!(p_enabled.joints[0].fault_bits, ROBSTRIDE_FAULT_OVERVOLTAGE);
+    assert_ne!(
+        p_enabled.joints[0].error_bits & fault_bits_to_error_u8(ROBSTRIDE_FAULT_OVERVOLTAGE),
+        0
+    );
+
+    // Calling disable_motors while enabled even if status_code==0 must keep pending via was_enabled,
+    // preserve clear_errors=true across subsequent disable(false), and clear fault_bits past 40ms once disabled.
+    core.disable_motors(true).unwrap();
+    assert!(core.disable_pending());
+    core.disable_motors(false).unwrap();
+    core.ingest_rx_frame(leg0, make_fault(cid0, ROBSTRIDE_FAULT_OVERVOLTAGE), 510_000);
+    core.ingest_rx_frame(leg0, make_motion(cid0, 0, 0), 530_000); // within 40ms hold -> preserved
+    assert_eq!(
+        core.sample_proprio_step(530_000, |_| {}).joints[0].fault_bits,
+        ROBSTRIDE_FAULT_OVERVOLTAGE
+    );
+    core.ingest_rx_frame(leg0, make_motion(cid0, 0, 0), 560_000); // past 40ms (< 150ms SafetyGate debounce) -> clears
+    assert_eq!(
+        core.sample_proprio_step(560_000, |_| {}).joints[0].fault_bits,
+        0
+    );
+
+    // Explicitly sending Type-21 fault_bits=0 clears synthetic 0x40/0x80 bits immediately.
+    core.ingest_rx_frame(leg0, make_fault(cid0, ROBSTRIDE_FAULT_OVERVOLTAGE), 570_000);
+    assert_ne!(
+        core.sample_proprio_step(575_000, |_| {}).joints[0].error_bits & 0x40,
+        0
+    );
+    core.ingest_rx_frame(leg0, make_fault(cid0, 0), 580_000);
+    assert_eq!(
+        core.sample_proprio_step(585_000, |_| {}).joints[0].error_bits & 0xC0,
+        0
+    );
+
+    // After disable_pending completes, an online joint spuriously reporting status_code=2 gets throttled 50ms disable retries.
+    for idx in 1..NUM_JOINTS {
+        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+        core.ingest_rx_frame(leg, make_motion(can_id, 0, 0), 805_000);
+    }
+    let _ = core.sample_proprio_step(805_000, |_| {});
+    assert!(!core.disable_pending());
+    assert!(core.motor_disable_confirmed());
+
+    core.ingest_rx_frame(leg0, make_motion(cid0, 2, 0), 810_000);
+    let mut tx1 = Vec::new();
+    core.sample_proprio_step(810_000, |f| tx1.push(f));
+    let expected_dis = RsEvent::disable(cid0, false).encode().unwrap();
+    assert!(tx1.iter().any(|f| f.leg == leg0 && f.frame == expected_dis));
+
+    let mut tx2 = Vec::new();
+    core.sample_proprio_step(820_000, |f| tx2.push(f));
+    assert!(!tx2.iter().any(|f| f.leg == leg0 && f.frame == expected_dis));
+
+    let mut tx3 = Vec::new();
+    core.sample_proprio_step(865_000, |f| tx3.push(f));
+    assert!(tx3.iter().any(|f| f.leg == leg0 && f.frame == expected_dis));
+
+    // A never-seen motor (last_seen_us == 0, powered on post-boot) still gets periodic set_reporting probes.
+    let (mut core_unseen, _) = SocketCanCore::new(true).unwrap();
+    // Drain boot vbus sweep (16 ticks) so set_reporting probe stands out clearly.
+    for s in 0..NUM_JOINTS {
+        let _ = core_unseen.sample_proprio_step(1_000 + (s as u64) * 5_000, |_| {});
+    }
+    let mut probe_tx = Vec::new();
+    let _ = core_unseen.sample_proprio_step(3_500_000, |f| probe_tx.push(f));
+    let expected_rpt = RsEvent::set_reporting(1, true).encode().unwrap();
+    assert!(probe_tx
+        .iter()
+        .any(|f| f.leg == LegId::Fr && f.frame == expected_rpt));
 }

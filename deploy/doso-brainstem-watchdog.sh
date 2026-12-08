@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Crash-loop / boot-count auto-rollback watchdog for DOSO Brainstem atomic releases.
-# Invoked either by systemd OnFailure=doso-brainstem-watchdog.service (immediate rollback
-# after StartLimitBurst exhaustion) or periodically via doso-brainstem-watchdog.timer.
+# Invoked by systemd OnFailure=doso-brainstem-watchdog.service (immediate rollback
+# after StartLimitBurst exhaustion).
 #
 # Physical Motion Safety Contract:
 #   NEVER interrupts or rolls back a running Brainstem while motors are energized
@@ -131,21 +131,36 @@ else:
 # 0. Yield cleanly whenever doso-ota is actively installing/verifying/rolling back.
 check_ota_lock
 
+if [ "$ON_FAILURE" != "1" ]; then
+    log_msg "Skipping rollback on periodic poll (ON_FAILURE=$ON_FAILURE)"
+    exit 0
+fi
+
+if [ "$SKIP_SYSTEMCTL" != "1" ] && command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet "$UNIT_NAME" 2>/dev/null; then
+        log_msg "Service $UNIT_NAME is still active; refusing watchdog rollback"
+        exit 0
+    fi
+fi
+
 cur_target="$(readlink -f "$CURRENT_LINK" 2>/dev/null || true)"
 if [ -z "$cur_target" ]; then
     log_msg "Current symlink $CURRENT_LINK is unset; skipping"
     exit 0
 fi
 
-# 1. Probe live Brainstem /health (bypassing any HTTP proxy for loopback).
+# 1. Probe live Brainstem /health (without -f so HTTP 503 JSON safety state is preserved).
 health_json=""
-if health_json="$(curl -fsS --noproxy '*' -m 2 "$HEALTH_URL" 2>/dev/null || true)" && [ -n "$health_json" ]; then
+if health_json="$(curl -sS --noproxy '*' -m 2 "$HEALTH_URL" 2>/dev/null || true)" && [ -n "$health_json" ]; then
     # Parse ok, brainstem_ready, motor_output_enabled, cms_state safely.
     parsed="$(python3 -c '
 import json, sys
 try:
     d = json.loads(sys.stdin.read())
 except Exception:
+    print("parse_err")
+    raise SystemExit(0)
+if not isinstance(d, dict):
     print("parse_err")
     raise SystemExit(0)
 ok = bool(d.get("ok"))
@@ -155,7 +170,12 @@ cms = str(d.get("cms_state") or "").strip().lower()
 print(f"{int(ok)} {int(ready)} {int(motors)} {cms}")
 ' <<< "$health_json" 2>/dev/null || echo "parse_err")"
 
-    if [ "$parsed" != "parse_err" ]; then
+    if [ "$parsed" = "parse_err" ]; then
+        if [ "$REQUIRE_SAFE" = "1" ]; then
+            log_msg "REFUSING rollback on unparseable /health response while robot state is unknown"
+            exit 0
+        fi
+    else
         read -r h_ok h_ready h_motors h_cms <<< "$parsed"
         if [ "$h_ok" = "1" ] && [ "$h_ready" = "1" ]; then
             rm -f "$STATE_FILE"

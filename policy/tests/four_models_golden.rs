@@ -15,16 +15,16 @@ fn packages_root() -> PathBuf {
 fn all_four_real_onnx_models_match_dart_brainstem_goldens_to_1e_5() {
     let root = packages_root();
     for pkg_name in [
-        "flat_w5",
-        "thunder_locomotion_v0_0_10b_m1500",
-        "thunder_climb_v2_7c_m1751",
-        "thunder_handstand_v3_0_2001_exactsym_wkd16_rl12",
-        "thunder_jump_v0_0_19",
+        "thunder_flat_v1_0_0",
+        "thunder_stairs_v0_0_10",
+        "thunder_platform_v2_7_0",
+        "thunder_handstand_v3_0_0",
+        "thunder_broadjump_v0_0_19",
         "thunder_runjump_v0_0_19",
-        "thunder_elbow_v0_2_5_m3501",
-        "height_th3f11",
-        "thunder_backflip_v5_gyro",
-        "recovery_v0_0_2_m2501",
+        "thunder_elbow_v0_2_5",
+        "thunder_height_v1_0_0",
+        "thunder_backflip_v5_0_0",
+        "thunder_recovery_v0_0_2",
         "stairs_cts_v39",
         "recovery_v89",
     ] {
@@ -39,6 +39,11 @@ fn all_four_real_onnx_models_match_dart_brainstem_goldens_to_1e_5() {
             loaded.report.golden_max_abs_err < 1e-5,
             "{pkg_name} max_abs_err={:.3e} exceeded 1e-5!",
             loaded.report.golden_max_abs_err
+        );
+        assert_eq!(
+            loaded.graph.manifest().kinematics.sitting_pose,
+            [0.0; 16],
+            "{pkg_name} sitting_pose must stay flat-prone [0.0; 16]"
         );
 
         // Verify zero-risk Shadow Mode evaluator runs 20 frames cleanly
@@ -68,7 +73,7 @@ fn all_four_real_onnx_models_match_dart_brainstem_goldens_to_1e_5() {
 
 #[test]
 fn golden_gate_immediately_rejects_corrupted_action_expectations() {
-    let dir = packages_root().join("height_th3f11");
+    let dir = packages_root().join("thunder_height_v1_0_0");
     let yaml = std::fs::read_to_string(dir.join("policy.yaml")).unwrap();
     let bad_golden = r#"
 max_abs_tolerance: 1e-4

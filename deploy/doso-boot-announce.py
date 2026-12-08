@@ -8,10 +8,11 @@ import urllib.request
 BRAINSTEM_HEALTH = "http://127.0.0.1:5054/health"
 VOICE_HEALTH = "http://127.0.0.1:8780/health"
 VOICE_SPEAK = "http://127.0.0.1:8780/api/speak_text"
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def get_json(url: str, timeout: float = 2.0):
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+    with OPENER.open(url, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -20,7 +21,7 @@ def post_json(url: str, payload: dict, timeout: float = 15.0):
     req = urllib.request.Request(
         url, data=data, headers={"Content-Type": "application/json"}, method="POST"
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with OPENER.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -28,11 +29,14 @@ def main():
     deadline = time.monotonic() + 90.0
     b_health = None
     v_ready = False
+    ready_since = None
     while time.monotonic() < deadline:
         try:
             bh = get_json(BRAINSTEM_HEALTH)
             if bh.get("brainstem_ready") and bh.get("ok"):
                 b_health = bh
+                if ready_since is None:
+                    ready_since = time.monotonic()
         except Exception:
             pass
         try:
@@ -42,7 +46,10 @@ def main():
         except Exception:
             pass
         if b_health is not None and v_ready:
-            break
+            sensors_ready = b_health.get("online_mask") == 65535 and b_health.get("imu_fresh")
+            sensor_wait_end = min(deadline, (ready_since or time.monotonic()) + 10.0)
+            if sensors_ready or time.monotonic() >= sensor_wait_end:
+                break
         time.sleep(1.0)
 
     if not v_ready:

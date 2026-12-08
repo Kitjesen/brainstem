@@ -1,7 +1,47 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use anyhow::{bail, Result};
 use doso_core::{JointVec16, MitCmd16, ProprioFrame, WalkCommand};
 use doso_policy::{LoadedPolicyPackage, PolicyEvalContext};
 use serde::{Deserialize, Serialize};
+
+static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Generates an opaque 128-bit hex session token (from OS entropy on Unix, mixed fallback elsewhere).
+pub(crate) fn generate_session_token(prefix: &str, now_us: u64) -> String {
+    let mut bytes = [0u8; 16];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut bytes).is_ok() {
+                return format!(
+                    "{prefix}-{:016x}{:016x}",
+                    u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                    u64::from_le_bytes(bytes[8..].try_into().unwrap())
+                );
+            }
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let a = splitmix64(now_us ^ nanos ^ seq);
+    let b = splitmix64(a ^ (seq.wrapping_mul(0xD6E8_FEB8_6659_FD93)));
+    bytes[..8].copy_from_slice(&a.to_le_bytes());
+    bytes[8..].copy_from_slice(&b.to_le_bytes());
+    format!("{prefix}-{a:016x}{b:016x}")
+}
 
 /// 1-to-1 discriminant match with `brainstem.api.v1.RecoveryPhase` in `recovery.proto`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,8 +97,8 @@ impl Default for RecoveryRuntime {
 }
 
 impl RecoveryRuntime {
-    pub const LEASE_TIMEOUT_US: u64 = 300_000;
-    pub const UPRIGHT_REQUIRED_TICKS: usize = 25;
+    pub const LEASE_TIMEOUT_US: u64 = 1_500_000;
+    pub const UPRIGHT_REQUIRED_TICKS: usize = 15;
     pub const RECOVERING_TIMEOUT_TICKS: usize = 500;
     pub const BALANCED_HOLD_TICKS: usize = 15;
     pub const LOWERING_TICKS: usize = 50;
@@ -155,7 +195,7 @@ impl RecoveryRuntime {
         self.selected = true;
         self.phase = RecoveryPhase::Preparing;
         self.operation_id = op_id.to_string();
-        self.session_token = format!("rec-{now_us:x}");
+        self.session_token = generate_session_token("rec", now_us);
         self.expires_us = now_us + Self::LEASE_TIMEOUT_US;
         self.hold_pose = JointVec16::zero();
         self.lerp_start_pose = JointVec16::zero();
@@ -172,7 +212,7 @@ impl RecoveryRuntime {
         Ok(())
     }
 
-    pub fn enable(&mut self, token: &str, current_pos: JointVec16, now_us: u64) -> Result<()> {
+    pub fn authorize_for_enable(&self, token: &str, now_us: u64) -> Result<()> {
         self.authorize(token, now_us)?;
         if self.phase != RecoveryPhase::Preparing {
             bail!(
@@ -180,6 +220,11 @@ impl RecoveryRuntime {
                 self.phase
             );
         }
+        Ok(())
+    }
+
+    pub fn enable(&mut self, token: &str, current_pos: JointVec16, now_us: u64) -> Result<()> {
+        self.authorize_for_enable(token, now_us)?;
         self.hold_pose = current_pos.discard_wheels();
         self.phase = RecoveryPhase::Waiting;
         self.phase_ticks = 0;
@@ -222,19 +267,36 @@ impl RecoveryRuntime {
         Ok(())
     }
 
-    pub fn cancel(&mut self, token: &str) -> Result<()> {
+    pub fn verify_token(&self, token: &str) -> Result<()> {
         if !self.selected || token.is_empty() || token != self.session_token {
             bail!("Recovery session mismatch");
         }
+        Ok(())
+    }
+
+    pub fn abort_to_failed(&mut self, motor_disable_confirmed: bool) {
+        if self.selected {
+            self.phase = RecoveryPhase::Failed;
+            self.motor_disable_confirmed = motor_disable_confirmed;
+        }
+    }
+
+    pub fn set_motor_disable_confirmed(&mut self, confirmed: bool) {
+        self.motor_disable_confirmed = confirmed;
+    }
+
+    pub fn hold_pose(&self) -> JointVec16 {
+        self.hold_pose
+    }
+
+    pub fn cancel(&mut self, token: &str) -> Result<()> {
+        self.verify_token(token)?;
         self.phase = RecoveryPhase::Failed;
-        self.motor_disable_confirmed = true;
         Ok(())
     }
 
     pub fn exit(&mut self, token: &str) -> Result<()> {
-        if !self.selected || token.is_empty() || token != self.session_token {
-            bail!("Recovery session mismatch");
-        }
+        self.verify_token(token)?;
         self.force_abort();
         Ok(())
     }
@@ -264,7 +326,6 @@ impl RecoveryRuntime {
         }
         if now_us >= self.expires_us {
             self.phase = RecoveryPhase::Failed;
-            self.motor_disable_confirmed = true;
             bail!("Recovery session heartbeat expired");
         }
 
@@ -292,7 +353,6 @@ impl RecoveryRuntime {
             RecoveryPhase::Recovering => {
                 if self.recovering_ticks >= Self::RECOVERING_TIMEOUT_TICKS {
                     self.phase = RecoveryPhase::Failed;
-                    self.motor_disable_confirmed = true;
                     bail!(
                         "Recovery timed out after {} ticks (10s)",
                         Self::RECOVERING_TIMEOUT_TICKS
@@ -310,7 +370,6 @@ impl RecoveryRuntime {
                     Ok(out) => out,
                     Err(e) => {
                         self.phase = RecoveryPhase::Failed;
-                        self.motor_disable_confirmed = true;
                         return Err(e);
                     }
                 };
@@ -322,9 +381,8 @@ impl RecoveryRuntime {
                 self.hold_pose = target.discard_wheels();
                 self.recovering_ticks += 1;
 
-                // Upright stability check: `-projected_gravity[2] >= 0.94` and `gyro_norm_sq <= 0.04` for 25 consecutive ticks.
                 let gyro_norm_sq: f64 = proprio.imu.gyro_rad_s.iter().map(|w| w * w).sum();
-                let upright = (-proprio.imu.projected_gravity[2]) >= 0.94 && gyro_norm_sq <= 0.04;
+                let upright = (-proprio.imu.projected_gravity[2]) >= 0.88 && gyro_norm_sq <= 0.25;
                 if upright {
                     self.upright_ticks += 1;
                     if self.upright_ticks >= Self::UPRIGHT_REQUIRED_TICKS {
@@ -332,7 +390,7 @@ impl RecoveryRuntime {
                         self.phase_ticks = 0;
                     }
                 } else {
-                    self.upright_ticks = 0;
+                    self.upright_ticks = self.upright_ticks.saturating_sub(1);
                 }
                 Ok(Some(MitCmd16::from_action_and_gains(
                     &target, &rec_kp, &rec_kd,

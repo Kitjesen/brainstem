@@ -1,6 +1,6 @@
 [Unit]
 Description=DOSO Boot Self-Check Voice Announcement
-After=doso-brainstem.service xiaosuan-xiaozhi-8780.service
+After=doso-brainstem.service doso-voice-audio.service xiaosuan-xiaozhi-8780.service
 
 [Service]
 Type=oneshot

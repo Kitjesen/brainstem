@@ -122,10 +122,23 @@ async fn raw_http(
 }
 
 fn esc_json(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\r', "")
-        .replace('\n', "\\n")
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[tokio::main]
@@ -293,4 +306,15 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn esc_json_escapes_quotes_backslashes_and_control_chars() {
+        let input = "a\"b\\c\nd\re\tf\x00g\x1f";
+        assert_eq!(esc_json(input), "a\\\"b\\\\c\\nd\\re\\tf\\u0000g\\u001f");
+    }
 }

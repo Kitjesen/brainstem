@@ -83,69 +83,12 @@ impl LoadedPolicyPackage {
         graph.reset();
 
         // 2. Optional Golden trajectory gate
-        let mut golden_steps_checked = 0usize;
-        let mut golden_max_abs_err = 0.0_f64;
-        if let Some(raw_golden) = golden_yaml_or_json {
-            let suite: GoldenSuite =
-                serde_yaml::from_str(raw_golden).context("failed to parse golden suite")?;
-            graph.reset();
-            for (step_idx, case) in suite.steps.iter().enumerate() {
-                let ctx = PolicyEvalContext {
-                    gyro_rad_s: case.gyro_rad_s,
-                    accel_m_s2: case.accel_m_s2,
-                    quat_wxyz: case.quat_wxyz,
-                    projected_gravity: case.projected_gravity,
-                    gyro_gravity: case.gyro_gravity,
-                    velocity_cmd: WalkCommand {
-                        vx: case.velocity_cmd[0],
-                        vy: case.velocity_cmd[1],
-                        yaw: case.velocity_cmd[2],
-                    },
-                    body_height_cmd: case.body_height_cmd,
-                    handstand_cmd: case.handstand_cmd,
-                    joystick_jump_cmd: case.joystick_jump_cmd,
-                    joint_pos: JointVec16(case.q),
-                    joint_vel: JointVec16(case.dq),
-                    joint_tau: JointVec16(case.tau),
-                    force_wheel_stop: false,
-                    motion_frame: case.motion_frame,
-                };
-                let out = graph.step(&ctx, backend.as_mut())?;
-                for (j, &exp_raw) in case.expected_raw_action.iter().enumerate() {
-                    let err = (out.raw_action[j] - exp_raw).abs();
-                    golden_max_abs_err = golden_max_abs_err.max(err);
-                    if err > suite.max_abs_tolerance {
-                        bail!(
-                            "Golden gate REJECTED policy '{}' at step {} joint {}: expected raw {}, got {} (err {:.6e} > tol {:.6e})",
-                            manifest.name,
-                            step_idx,
-                            j,
-                            exp_raw,
-                            out.raw_action[j],
-                            err,
-                            suite.max_abs_tolerance
-                        );
-                    }
-                    if let Some(exp_dec) = &case.expected_decoded_target {
-                        let derr = (out.target_action.0[j] - exp_dec[j]).abs();
-                        golden_max_abs_err = golden_max_abs_err.max(derr);
-                        if derr > suite.max_abs_tolerance {
-                            bail!(
-                                "Golden gate REJECTED policy '{}' decoded target at step {} joint {}: expected {}, got {} (err {:.6e})",
-                                manifest.name,
-                                step_idx,
-                                j,
-                                exp_dec[j],
-                                out.target_action.0[j],
-                                derr
-                            );
-                        }
-                    }
-                }
-                golden_steps_checked += 1;
+        let (golden_steps_checked, golden_max_abs_err) = match golden_yaml_or_json {
+            Some(raw_golden) => {
+                Self::check_golden_suite(&manifest, &mut graph, backend.as_mut(), raw_golden)?
             }
-            graph.reset();
-        }
+            None => (0, 0.0),
+        };
 
         let report = PolicyLoadReport {
             name: manifest.name,
@@ -161,6 +104,91 @@ impl LoadedPolicyPackage {
             backend,
             report,
         })
+    }
+
+    /// Loads, SHA256-verifies, warms up, and Golden-verifies a policy package while validating
+    /// non-empty, finite Golden tolerances (`!(err <= tol)` catches NaN).
+    fn check_golden_suite(
+        manifest: &PolicyManifest,
+        graph: &mut CompiledPolicyGraph,
+        backend: &mut dyn InferenceBackend,
+        raw_golden: &str,
+    ) -> Result<(usize, f64)> {
+        let suite: GoldenSuite =
+            serde_yaml::from_str(raw_golden).context("failed to parse golden suite")?;
+        if suite.steps.is_empty() {
+            bail!(
+                "Golden gate REJECTED policy '{}': golden suite contains 0 steps",
+                manifest.name
+            );
+        }
+        if !suite.max_abs_tolerance.is_finite() || suite.max_abs_tolerance < 0.0 {
+            bail!(
+                "Golden gate REJECTED policy '{}': invalid max_abs_tolerance {}",
+                manifest.name,
+                suite.max_abs_tolerance
+            );
+        }
+        let mut golden_steps_checked = 0usize;
+        let mut golden_max_abs_err = 0.0_f64;
+        graph.reset();
+        for (step_idx, case) in suite.steps.iter().enumerate() {
+            let ctx = PolicyEvalContext {
+                gyro_rad_s: case.gyro_rad_s,
+                accel_m_s2: case.accel_m_s2,
+                quat_wxyz: case.quat_wxyz,
+                projected_gravity: case.projected_gravity,
+                gyro_gravity: case.gyro_gravity,
+                velocity_cmd: WalkCommand {
+                    vx: case.velocity_cmd[0],
+                    vy: case.velocity_cmd[1],
+                    yaw: case.velocity_cmd[2],
+                },
+                body_height_cmd: case.body_height_cmd,
+                handstand_cmd: case.handstand_cmd,
+                joystick_jump_cmd: case.joystick_jump_cmd,
+                joint_pos: JointVec16(case.q),
+                joint_vel: JointVec16(case.dq),
+                joint_tau: JointVec16(case.tau),
+                force_wheel_stop: false,
+                motion_frame: case.motion_frame,
+            };
+            let out = graph.step(&ctx, backend)?;
+            for (j, &exp_raw) in case.expected_raw_action.iter().enumerate() {
+                let err = (out.raw_action[j] - exp_raw).abs();
+                golden_max_abs_err = golden_max_abs_err.max(err);
+                if !err.is_finite() || err > suite.max_abs_tolerance {
+                    bail!(
+                        "Golden gate REJECTED policy '{}' at step {} joint {}: expected raw {}, got {} (err {:.6e} > tol {:.6e})",
+                        manifest.name,
+                        step_idx,
+                        j,
+                        exp_raw,
+                        out.raw_action[j],
+                        err,
+                        suite.max_abs_tolerance
+                    );
+                }
+                if let Some(exp_dec) = &case.expected_decoded_target {
+                    let derr = (out.target_action.0[j] - exp_dec[j]).abs();
+                    golden_max_abs_err = golden_max_abs_err.max(derr);
+                    if !derr.is_finite() || derr > suite.max_abs_tolerance {
+                        bail!(
+                            "Golden gate REJECTED policy '{}' decoded target at step {} joint {}: expected {}, got {} (err {:.6e})",
+                            manifest.name,
+                            step_idx,
+                            j,
+                            exp_dec[j],
+                            out.target_action.0[j],
+                            derr
+                        );
+                    }
+                }
+            }
+            golden_steps_checked += 1;
+        }
+        graph.reset();
+        Ok((golden_steps_checked, golden_max_abs_err))
     }
 
     pub fn load_from_dir(dir: impl AsRef<Path>) -> Result<Self> {
@@ -270,13 +298,20 @@ pub struct PolicyRegistry {
 
 impl PolicyRegistry {
     pub fn register(&mut self, pkg: LoadedPolicyPackage) -> PolicyLoadReport {
+        self.register_returning_prev(pkg).0
+    }
+
+    pub fn register_returning_prev(
+        &mut self,
+        pkg: LoadedPolicyPackage,
+    ) -> (PolicyLoadReport, Option<LoadedPolicyPackage>) {
         let report = pkg.report.clone();
         if self.active_locomotion.is_empty() && pkg.graph.manifest().kind == PolicyKind::Locomotion
         {
             self.active_locomotion = report.name.clone();
         }
-        self.packages.insert(report.name.clone(), pkg);
-        report
+        let displaced = self.packages.insert(report.name.clone(), pkg);
+        (report, displaced)
     }
 
     pub fn bind_slot(&mut self, slot: &str, policy_name: &str) -> Result<()> {
@@ -296,12 +331,25 @@ impl PolicyRegistry {
         let Some(prev) = self.previous_slot_target.get(slot).cloned() else {
             bail!("No previous policy recorded for slot '{slot}'");
         };
-        if !self.packages.contains_key(&prev) {
+        let Some(prev_is_loco) = self
+            .packages
+            .get(&prev)
+            .map(|p| p.graph.manifest().kind == PolicyKind::Locomotion)
+        else {
             bail!("Previous policy '{prev}' is no longer loaded");
-        }
+        };
+        let was_active_slot = self
+            .slots
+            .get(slot)
+            .is_some_and(|cur| cur == &self.active_locomotion);
         self.slots.insert(slot.to_string(), prev.clone());
-        if self.slots.values().all(|v| v != &self.active_locomotion) {
+        if prev_is_loco
+            && (was_active_slot || self.slots.values().all(|v| v != &self.active_locomotion))
+        {
             self.active_locomotion = prev.clone();
+        }
+        if let Some(pkg) = self.packages.get_mut(&prev) {
+            pkg.reset();
         }
         Ok(prev)
     }
@@ -347,6 +395,15 @@ impl PolicyRegistry {
 
     pub fn get_mut(&mut self, name: &str) -> Option<&mut LoadedPolicyPackage> {
         self.packages.get_mut(name)
+    }
+
+    pub fn remove_package(&mut self, name: &str) -> Option<LoadedPolicyPackage> {
+        self.packages.remove(name)
+    }
+
+    pub fn restore_package(&mut self, pkg: LoadedPolicyPackage) -> Option<LoadedPolicyPackage> {
+        let name = pkg.report.name.clone();
+        self.packages.insert(name, pkg)
     }
 
     pub fn locomotion_names(&self) -> Vec<String> {

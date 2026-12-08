@@ -15,6 +15,7 @@ pub const WATCHDOG_PAYLOAD: &str = "WATCHDOG=1\n";
 pub const STOPPING_PAYLOAD: &str = "STOPPING=1\nSTATUS=Rust Brainstem shutting down\n";
 
 pub type NotifyFn = Arc<dyn Fn(&WatchdogConfig, &str) -> Result<()> + Send + Sync>;
+pub type LivenessFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchdogConfig {
@@ -107,20 +108,35 @@ fn fallback_systemd_notify(cfg: &WatchdogConfig, state: &str) -> Result<()> {
     use anyhow::Context;
 
     let args = build_systemd_notify_args(std::process::id(), state);
-    let output = std::process::Command::new(&cfg.notify_bin)
+    let mut child = std::process::Command::new(&cfg.notify_bin)
         .env("NOTIFY_SOCKET", &cfg.notify_socket)
         .args(&args)
-        .output()
-        .with_context(|| format!("failed to execute fallback {}", cfg.notify_bin))?;
-    if !output.status.success() {
-        bail!(
-            "{} failed ({}): {}",
-            cfg.notify_bin,
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn fallback {}", cfg.notify_bin))?;
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("failed waiting for systemd-notify fallback")?
+        {
+            if !status.success() {
+                let mut err_buf = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut stderr, &mut err_buf);
+                }
+                bail!("{} failed ({status}): {}", cfg.notify_bin, err_buf.trim());
+            }
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{} timed out after 1.5s", cfg.notify_bin);
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
 }
 
 pub fn default_sd_notify(cfg: &WatchdogConfig, state: &str) -> Result<()> {
@@ -129,11 +145,11 @@ pub fn default_sd_notify(cfg: &WatchdogConfig, state: &str) -> Result<()> {
         match try_unix_datagram(&cfg.notify_socket, state) {
             Ok(()) => Ok(()),
             Err(dgram_err) => {
-                tracing::debug!(
+                warn!(
                     error = %dgram_err,
                     socket = %cfg.notify_socket,
                     fallback = %cfg.notify_bin,
-                    "UnixDatagram sd_notify failed; falling back to systemd-notify binary"
+                    "UnixDatagram sd_notify failed; falling back to systemd-notify binary (under non-root NotifyAccess=main, child PID may be ignored by systemd)"
                 );
                 fallback_systemd_notify(cfg, state)
             }
@@ -170,10 +186,22 @@ impl SystemdWatchdog {
 
     /// Sends `READY=1` immediately and spawns the periodic `WATCHDOG=1` task when `ping_interval` is set.
     pub fn start(cfg: WatchdogConfig) -> Result<Self> {
-        Self::start_with_notifier(cfg, Arc::new(default_sd_notify))
+        Self::start_with_notifier_and_liveness(cfg, Arc::new(default_sd_notify), None)
+    }
+
+    pub fn start_with_liveness(cfg: WatchdogConfig, liveness: LivenessFn) -> Result<Self> {
+        Self::start_with_notifier_and_liveness(cfg, Arc::new(default_sd_notify), Some(liveness))
     }
 
     pub fn start_with_notifier(cfg: WatchdogConfig, notifier: NotifyFn) -> Result<Self> {
+        Self::start_with_notifier_and_liveness(cfg, notifier, None)
+    }
+
+    pub fn start_with_notifier_and_liveness(
+        cfg: WatchdogConfig,
+        notifier: NotifyFn,
+        liveness: Option<LivenessFn>,
+    ) -> Result<Self> {
         (notifier)(&cfg, READY_PAYLOAD)?;
 
         let stopped = Arc::new(AtomicBool::new(false));
@@ -182,6 +210,7 @@ impl SystemdWatchdog {
             let task_cfg = cfg.clone();
             let task_notifier = notifier.clone();
             let task_stopped = stopped.clone();
+            let task_liveness = liveness;
 
             let handle = tokio::spawn(async move {
                 let start_at = tokio::time::Instant::now() + interval;
@@ -198,8 +227,21 @@ impl SystemdWatchdog {
                             if task_stopped.load(Ordering::Acquire) {
                                 break;
                             }
-                            if let Err(err) = (task_notifier)(&task_cfg, WATCHDOG_PAYLOAD) {
-                                warn!(error = %err, "Systemd WATCHDOG=1 notification failed");
+                            if task_liveness.as_ref().is_some_and(|alive| !alive()) {
+                                warn!("Systemd WATCHDOG=1 skipped because RT loop liveness check failed");
+                                continue;
+                            }
+                            let c = task_cfg.clone();
+                            let n = task_notifier.clone();
+                            let notify_res = tokio::task::spawn_blocking(move || (n)(&c, WATCHDOG_PAYLOAD)).await;
+                            match notify_res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    warn!(error = %err, "Systemd WATCHDOG=1 notification failed");
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, "Systemd WATCHDOG=1 worker join failed");
+                                }
                             }
                         }
                     }
@@ -238,8 +280,13 @@ impl SystemdWatchdog {
         if let Some(handle) = self.task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         }
-        if let Err(err) = (self.notifier)(&self.cfg, STOPPING_PAYLOAD) {
-            warn!(error = %err, "Systemd STOPPING=1 notification failed");
+        let c = self.cfg.clone();
+        let n = self.notifier.clone();
+        let stop_res = tokio::task::spawn_blocking(move || (n)(&c, STOPPING_PAYLOAD)).await;
+        match stop_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!(error = %err, "Systemd STOPPING=1 notification failed"),
+            Err(err) => warn!(error = %err, "Systemd STOPPING=1 worker join failed"),
         }
     }
 }
@@ -352,13 +399,20 @@ mod tests {
             &[READY_PAYLOAD.to_string()]
         );
 
-        tokio::time::sleep(Duration::from_millis(75)).await;
-        let ping_count = events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|m| m.as_str() == WATCHDOG_PAYLOAD)
-            .count();
+        let ping_deadline = std::time::Instant::now() + Duration::from_millis(600);
+        let mut ping_count = 0usize;
+        while std::time::Instant::now() < ping_deadline {
+            ping_count = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.as_str() == WATCHDOG_PAYLOAD)
+                .count();
+            if ping_count >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
         assert!(
             ping_count >= 2,
             "expected >= 2 watchdog pings, got {ping_count}"

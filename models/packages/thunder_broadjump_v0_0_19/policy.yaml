@@ -1,5 +1,5 @@
 schema_version: 2
-name: thunder_jump_v0_0_19
+name: thunder_broadjump_v0_0_19
 description: Thunder V5 (49.15 kg) v0.0.19 BroadJump (360-deg) 30A(1200W)/900W Constant-Power
   Long-Stroke + Dynamic Kp/Kd
 kind: locomotion
@@ -28,18 +28,18 @@ kinematics:
   - 0.0
   - 0.0
   sitting_pose:
-  - -0.05
-  - -1.35
-  - 2.55
-  - 0.05
-  - 1.35
-  - -2.55
-  - 0.05
-  - 1.35
-  - -2.55
-  - -0.05
-  - -1.35
-  - 2.55
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
   - 0.0
   - 0.0
   - 0.0
@@ -146,7 +146,7 @@ capabilities:
     max_dx_m: 0.66
     max_dy_m: 0.4
     cooldown_s: 1.5
-    entry_settle_ticks: 25
+    entry_settle_ticks: 0
     min_upright_cos: 0.9
     max_abs_roll_gy: 0.22
     rolling_cruise: false

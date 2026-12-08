@@ -289,6 +289,58 @@ class TestBrainstemWatchdogOtaMutex(unittest.TestCase):
             if os.name != "nt":
                 self.assertEqual(current_target(), v1_resolved, "stale lock (>900s) must allow rollback")
 
+            # Reset current back to v2 and clear state/lock files for non-failure & HTTP 503 safety gate tests.
+            subprocess.run(
+                [bash, "-c", 'rm -rf "$2" && ln -sfn "$1" "$2"', "_", v2_posix, cur_posix],
+                check=True,
+            )
+            for f in (state_file, lock_file):
+                if f.exists():
+                    f.unlink()
+
+            # 4) Periodic timer poll (ON_FAILURE=0) -> MUST NOT roll back or write failure state!
+            res_poll = run_watchdog({"DOSO_BRAINSTEM_WATCHDOG_ON_FAILURE": "0"})
+            self.assertEqual(res_poll.returncode, 0, res_poll.stderr)
+            self.assertIn("Skipping rollback on periodic poll", res_poll.stderr)
+            self.assertFalse(state_file.exists(), "periodic poll must not pollute failure state")
+            self.assertEqual((current / "version.txt").read_text(encoding="utf-8"), "1.1.0")
+
+            # 5) Live HTTP 503 with motor_output_enabled=true -> MUST NOT discard 503 body; MUST refuse rollback!
+            import http.server
+            import threading
+
+            class Health503Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self) -> None:
+                    body = json.dumps(
+                        {
+                            "ok": False,
+                            "brainstem_ready": False,
+                            "motor_output_enabled": True,
+                            "cms_state": "damping",
+                        }
+                    ).encode("utf-8")
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, format: str, *args: object) -> None:
+                    return
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Health503Handler)
+            srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                port = srv.server_address[1]
+                res_503 = run_watchdog({"DOSO_BRAINSTEM_HEALTH_URL": f"http://127.0.0.1:{port}/health"})
+                self.assertEqual(res_503.returncode, 0, res_503.stderr)
+                self.assertIn("REFUSING rollback", res_503.stderr)
+                self.assertEqual((current / "version.txt").read_text(encoding="utf-8"), "1.1.0")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -48,7 +48,8 @@ def inspect_and_plan(ifaces: tuple[str, ...], strict_routes: dict[str, str]) -> 
                 raise RuntimeError(f"{name}: already UP at unexpected bitrate {bitrate} (expected 1000000)")
         else:
             commands.extend([
-                [IP, "link", "set", "dev", name, "type", "can", "bitrate", "1000000"],
+                [IP, "link", "set", "dev", name, "type", "can", "bitrate", "1000000", "restart-ms", "100"],
+                [IP, "link", "set", "dev", name, "txqueuelen", "128"],
                 [IP, "link", "set", "dev", name, "up"],
             ])
     return commands
@@ -57,7 +58,11 @@ def inspect_and_plan(ifaces: tuple[str, ...], strict_routes: dict[str, str]) -> 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Read-only: fail if any link is DOWN or != 1 Mbps")
-    parser.add_argument("--ifaces", default="can0,can1,can2,can3", help="Comma-separated CAN interfaces")
+    parser.add_argument(
+        "--ifaces",
+        default=os.environ.get("DOSO_CAN_IFACES", "can0,can1,can2,can3"),
+        help="Comma-separated CAN interfaces",
+    )
     parser.add_argument(
         "--strict-usb",
         default=os.environ.get("DOSO_CAN_USB_ROUTES", ""),
@@ -68,11 +73,8 @@ def main() -> None:
 
     ifaces = tuple(s.strip() for s in args.ifaces.split(",") if s.strip())
     strict_routes = parse_usb_routes(args.strict_usb)
-    imu_port = os.environ.get("DOSO_IMU_PORT") or os.environ.get("THUNDER_IMU_PORT")
 
     required = [Path(f"/sys/class/net/{name}/device") for name in ifaces]
-    if imu_port:
-        required.append(Path(imu_port))
 
     deadline = time.monotonic() + (0.0 if args.check else args.wait_sec)
     while missing := [str(p) for p in required if not p.exists()]:

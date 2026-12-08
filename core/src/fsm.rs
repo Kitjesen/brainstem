@@ -19,7 +19,8 @@ impl FsmState {
             Self::Grounded => 1,
             Self::Standing => 2,
             Self::Walking => 3,
-            Self::Transitioning | Self::Damping | Self::Recovery | Self::External => 4,
+            Self::Damping => 5,
+            Self::Transitioning | Self::Recovery | Self::External => 4,
         }
     }
 }
@@ -50,10 +51,15 @@ pub struct ControlArbiter {
     accepted_count: u64,
     rejected_count: u64,
     lease_timeout_us: u64,
+    yunzhuo_timeout_us: u64,
 }
 
 impl ControlArbiter {
     pub fn new(lease_timeout_ms: u64) -> Self {
+        Self::new_with_timeouts(lease_timeout_ms, lease_timeout_ms)
+    }
+
+    pub fn new_with_timeouts(grpc_timeout_ms: u64, yunzhuo_timeout_ms: u64) -> Self {
         Self {
             owner: ControlOwner::None,
             owner_id: String::new(),
@@ -61,8 +67,13 @@ impl ControlArbiter {
             last_sequence: 0,
             accepted_count: 0,
             rejected_count: 0,
-            lease_timeout_us: lease_timeout_ms.saturating_mul(1000),
+            lease_timeout_us: grpc_timeout_ms.saturating_mul(1000),
+            yunzhuo_timeout_us: yunzhuo_timeout_ms.saturating_mul(1000),
         }
+    }
+
+    pub fn grpc_lease_duration_ms(&self) -> u32 {
+        (self.lease_timeout_us / 1000).min(u32::MAX as u64) as u32
     }
 
     pub fn owner(&self) -> ControlOwner {
@@ -95,8 +106,11 @@ impl ControlArbiter {
     /// Physical remote (`YUNZHUO`) unconditionally preempts any software gRPC lease.
     pub fn preempt_yunzhuo(&mut self, now_us: u64) {
         self.owner = ControlOwner::Yunzhuo;
-        self.owner_id = "yunzhuo@hw".to_string();
-        self.lease_expires_us = now_us.saturating_add(self.lease_timeout_us);
+        if self.owner_id != "yunzhuo@hw" {
+            self.owner_id.clear();
+            self.owner_id.push_str("yunzhuo@hw");
+        }
+        self.lease_expires_us = now_us.saturating_add(self.yunzhuo_timeout_us);
     }
 
     pub fn release_yunzhuo(&mut self) {
@@ -147,7 +161,7 @@ impl ControlArbiter {
             self.rejected_count += 1;
             return Err("lease_missing");
         }
-        if seq == 0 || seq != self.last_sequence + 1 {
+        if seq == 0 || seq == u64::MAX || seq <= self.last_sequence {
             self.rejected_count += 1;
             return Err("sequence_violation");
         }
@@ -157,14 +171,23 @@ impl ControlArbiter {
         Ok(())
     }
 
-    pub fn release_grpc(&mut self, caller_id: &str) {
-        if self.owner == ControlOwner::Grpc && (caller_id.is_empty() || self.owner_id == caller_id)
-        {
+    pub fn revert_last_accepted_to_rejected(&mut self) {
+        self.accepted_count = self.accepted_count.saturating_sub(1);
+        self.rejected_count += 1;
+    }
+
+    pub fn release_grpc(&mut self, caller_id: &str) -> bool {
+        if caller_id.is_empty() {
+            return false;
+        }
+        if self.owner == ControlOwner::Grpc && self.owner_id == caller_id {
             self.owner = ControlOwner::None;
             self.owner_id.clear();
             self.lease_expires_us = 0;
             self.last_sequence = 0;
+            return true;
         }
+        false
     }
 
     pub fn force_revoke(&mut self) {
@@ -185,5 +208,78 @@ impl ControlArbiter {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renew_grpc_seq_allows_monotonic_packet_drops_and_rejects_replays() {
+        let mut arbiter = ControlArbiter::new(350);
+        arbiter.acquire_grpc("op-wifi", 10_000).unwrap();
+
+        arbiter.renew_grpc_seq("op-wifi", 10, 50_000).unwrap();
+        assert_eq!(arbiter.last_sequence(), 10);
+
+        // Simulated Wi-Fi drop: seq 11 lost, seq 12 arrives and must succeed + renew lease
+        arbiter.renew_grpc_seq("op-wifi", 12, 120_000).unwrap();
+        assert_eq!(arbiter.last_sequence(), 12);
+        assert!(arbiter.grpc_lease_active(400_000));
+
+        // Multi-packet jump must also succeed
+        arbiter.renew_grpc_seq("op-wifi", 15, 200_000).unwrap();
+        assert_eq!(arbiter.last_sequence(), 15);
+
+        // Zero, duplicate, and stale/replayed sequences must still be rejected
+        assert_eq!(
+            arbiter.renew_grpc_seq("op-wifi", 0, 210_000).unwrap_err(),
+            "sequence_violation"
+        );
+        assert_eq!(
+            arbiter.renew_grpc_seq("op-wifi", 15, 220_000).unwrap_err(),
+            "sequence_violation"
+        );
+        assert_eq!(
+            arbiter.renew_grpc_seq("op-wifi", 14, 230_000).unwrap_err(),
+            "sequence_violation"
+        );
+        assert_eq!(arbiter.last_sequence(), 15);
+    }
+
+    #[test]
+    fn damping_maps_to_public_body_kind_damping() {
+        assert_eq!(FsmState::Grounded.to_public_body_kind(), 1);
+        assert_eq!(FsmState::Standing.to_public_body_kind(), 2);
+        assert_eq!(FsmState::Walking.to_public_body_kind(), 3);
+        assert_eq!(FsmState::Transitioning.to_public_body_kind(), 4);
+        assert_eq!(FsmState::Recovery.to_public_body_kind(), 4);
+        assert_eq!(FsmState::External.to_public_body_kind(), 4);
+        assert_eq!(FsmState::Damping.to_public_body_kind(), 5);
+    }
+
+    #[test]
+    fn independent_grpc_and_yunzhuo_timeouts_and_revert_counts() {
+        let mut arbiter = ControlArbiter::new_with_timeouts(1_000, 350);
+        assert_eq!(arbiter.grpc_lease_duration_ms(), 1_000);
+
+        arbiter.acquire_grpc("op-1", 10_000).unwrap();
+        assert!(arbiter.grpc_lease_active(900_000));
+        assert!(!arbiter.grpc_lease_active(1_010_000));
+
+        arbiter.acquire_grpc("op-1", 1_020_000).unwrap();
+        arbiter.renew_grpc_seq("op-1", 1, 1_030_000).unwrap();
+        let before_accepted = arbiter.accepted_count;
+        assert_eq!(arbiter.rejected_count, 0);
+        arbiter.revert_last_accepted_to_rejected();
+        assert_eq!(arbiter.accepted_count, before_accepted - 1);
+        assert_eq!(arbiter.rejected_count, 1);
+
+        arbiter.preempt_yunzhuo(2_000_000);
+        assert_eq!(arbiter.owner(), ControlOwner::Yunzhuo);
+        assert!(!arbiter.expire_if_needed(2_340_000));
+        assert!(arbiter.expire_if_needed(2_350_000));
+        assert_eq!(arbiter.owner(), ControlOwner::None);
     }
 }

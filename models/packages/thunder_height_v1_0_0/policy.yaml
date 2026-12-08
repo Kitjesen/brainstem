@@ -1,5 +1,5 @@
 schema_version: 2
-name: height_th3f11
+name: thunder_height_v1_0_0
 description: "Thunder V4 TH3F11 body-height policy (58-D W5, 0.15~0.44057m conservative floor; trained down to 0.10m)"
 kind: locomotion
 robot: thunder_v4
@@ -19,6 +19,7 @@ action_decode:
 gains:
   kp: { hip: 100.0, thigh: 100.0, calf: 100.0 }
   kd: { hip: 5.0, thigh: 5.0, calf: 5.0, wheel: 1.0 }
+  stand_kd: { hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 5.0 }
 command_limits:
   vx_max: 1.5
   vy_max: 0.6

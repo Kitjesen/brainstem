@@ -108,6 +108,15 @@ impl GestureClip {
     pub fn is_library_stand_clip(name: &str) -> bool {
         LIBRARY_STAND_CLIP_NAMES.contains(&name)
     }
+
+    /// Returns `true` if any keyframe crosses or leaves the current rear-knee branch (`±PI`).
+    pub fn crosses_rear_knee_branch_from(&self, current_pose: &[f64; NUM_JOINTS]) -> bool {
+        let cur_any = crate::stance_transition::has_any_elbow_rear_calf(current_pose);
+        self.keyframes.iter().any(|kf| {
+            crate::stance_transition::crosses_rear_knee_branch(current_pose, &kf.target_pose)
+                || crate::stance_transition::has_any_elbow_rear_calf(&kf.target_pose) != cur_any
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,7 +202,16 @@ fn resolve_catalog_description(entry: &RawGestureIndexEntry) -> Option<String> {
 }
 
 fn build_builtin_clips(standing: &[f64; NUM_JOINTS]) -> Vec<GestureClip> {
-    let off = |deltas12: [f64; 12]| -> [f64; NUM_JOINTS] {
+    let rear_sign = if crate::stance_transition::is_all_elbow_pose(standing) {
+        -1.0
+    } else {
+        1.0
+    };
+    let off = |mut deltas12: [f64; 12]| -> [f64; NUM_JOINTS] {
+        deltas12[7] *= rear_sign;
+        deltas12[8] *= rear_sign;
+        deltas12[10] *= rear_sign;
+        deltas12[11] *= rear_sign;
         let mut p = *standing;
         for (dst, &d) in p[..12].iter_mut().zip(deltas12.iter()) {
             *dst += d;
@@ -1004,5 +1022,36 @@ mod tests {
             first_step <= 0.02,
             "entry blend must prevent startup snap; first tick moved {first_step:.3} rad"
         );
+    }
+
+    #[test]
+    fn builtin_clips_at_elbow_stay_on_elbow_branch_while_x_clips_flag_crossing() {
+        let elbow_stand =
+            crate::stance_transition::leg12_to_joint16(&crate::stance_transition::E_POSE).0;
+        let mut catalog = GestureCatalog::with_builtins(&elbow_stand);
+        for name in ["bow", "nod", "wiggle", "stretch", "dance"] {
+            let clip = catalog.get(name).unwrap();
+            assert!(
+                !clip.crosses_rear_knee_branch_from(&elbow_stand),
+                "builtin '{name}' anchored at E_POSE must stay on all-elbow branch"
+            );
+            for (i, kf) in clip.keyframes.iter().enumerate() {
+                assert!(
+                    crate::stance_transition::is_all_elbow_pose(&kf.target_pose),
+                    "builtin '{name}' kf[{i}] must remain all-elbow"
+                );
+                for leg_i in 0..12 {
+                    assert!(
+                        kf.target_pose[leg_i] >= crate::stance_transition::Q_MIN[leg_i]
+                            && kf.target_pose[leg_i] <= crate::stance_transition::Q_MAX[leg_i],
+                        "builtin '{name}' kf[{i}] j[{leg_i}]={} out of Q bounds",
+                        kf.target_pose[leg_i]
+                    );
+                }
+            }
+        }
+        catalog.load_from_dir(&bundled_gestures_dir()).unwrap();
+        let x_idle = catalog.get("stand_idle").unwrap();
+        assert!(x_idle.crosses_rear_knee_branch_from(&elbow_stand));
     }
 }

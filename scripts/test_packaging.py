@@ -17,7 +17,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 class TestBrainstemPackagers(unittest.TestCase):
     def test_export_doso_policy_pack_ota_is_deterministic_and_self_contained(self) -> None:
         script = REPO_ROOT / "tools" / "export_doso_policy.py"
-        pkg_dir = REPO_ROOT / "models" / "packages" / "flat_w5"
+        pkg_dir = REPO_ROOT / "models" / "packages" / "thunder_flat_v1_0_0"
         with tempfile.TemporaryDirectory() as td:
             td_path = pathlib.Path(td)
             tar1 = td_path / "flat1.tar.gz"
@@ -119,23 +119,60 @@ class TestBrainstemPackagers(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            self.assertIn("ASSET_POLICY_FLAT_W5=", res.stdout)
+            self.assertIn("ASSET_POLICY_THUNDER_FLAT_V1_0_0=", res.stdout)
             for fname in (
                 "doso-brainstem-v0.0.99-linux-arm64.tar.gz",
-                "doso-policy-flat_w5-v0.0.99.tar.gz",
-                "doso-policy-thunder_locomotion_v0_0_10b_m1500-v0.0.99.tar.gz",
-                "doso-policy-thunder_climb_v2_7c_m1751-v0.0.99.tar.gz",
-                "doso-policy-thunder_handstand_v3_0_2001_exactsym_wkd16_rl12-v0.0.99.tar.gz",
-                "doso-policy-thunder_jump_v0_0_19-v0.0.99.tar.gz",
+                "doso-policy-thunder_flat_v1_0_0-v0.0.99.tar.gz",
+                "doso-policy-thunder_stairs_v0_0_10-v0.0.99.tar.gz",
+                "doso-policy-thunder_platform_v2_7_0-v0.0.99.tar.gz",
+                "doso-policy-thunder_handstand_v3_0_0-v0.0.99.tar.gz",
+                "doso-policy-thunder_broadjump_v0_0_19-v0.0.99.tar.gz",
                 "doso-policy-thunder_runjump_v0_0_19-v0.0.99.tar.gz",
-                "doso-policy-thunder_elbow_v0_2_5_m3501-v0.0.99.tar.gz",
-                "doso-policy-height_th3f11-v0.0.99.tar.gz",
-                "doso-policy-thunder_backflip_v5_gyro-v0.0.99.tar.gz",
-                "doso-policy-recovery_v0_0_2_m2501-v0.0.99.tar.gz",
+                "doso-policy-thunder_elbow_v0_2_5-v0.0.99.tar.gz",
+                "doso-policy-thunder_height_v1_0_0-v0.0.99.tar.gz",
+                "doso-policy-thunder_backflip_v5_0_0-v0.0.99.tar.gz",
+                "doso-policy-thunder_recovery_v0_0_2-v0.0.99.tar.gz",
             ):
                 self.assertTrue((dist_dir / fname).is_file(), f"missing {fname}")
             sums = (dist_dir / "SHA256SUMS.txt").read_text(encoding="utf-8")
-            self.assertIn("doso-policy-flat_w5-v0.0.99.tar.gz", sums)
+            self.assertIn("doso-policy-thunder_flat_v1_0_0-v0.0.99.tar.gz", sums)
+
+    def test_standalone_policy_entries_support_map_and_string_model_forms(self) -> None:
+        import importlib.util
+
+        pkg_script = pathlib.Path(__file__).resolve().parent / "package_release.py"
+        spec = importlib.util.spec_from_file_location("package_release", pkg_script)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            map_dir = root / "map_pkg"
+            (map_dir / "sub").mkdir(parents=True)
+            (map_dir / "sub" / "net.onnx").write_bytes(b"ONNX-MAP")
+            (map_dir / "policy.yaml").write_text(
+                "name: map_pol\nmeta:\n  file: keep_me.txt\nmodel:\n  file: \"sub/net.onnx\"\n  step_dt_s: 0.02\n",
+                encoding="utf-8",
+            )
+            map_entries = dict((k, v) for k, v, _ in mod.build_standalone_policy_entries(map_dir))
+            map_yaml = map_entries["policy.yaml"].decode("utf-8")
+            self.assertIn('  file: keep_me.txt', map_yaml)
+            self.assertIn('  file: "model.onnx"', map_yaml)
+            self.assertEqual(map_entries["model.onnx"], b"ONNX-MAP")
+
+            str_dir = root / "str_pkg"
+            (str_dir / "models").mkdir(parents=True)
+            (str_dir / "models" / "short.onnx").write_bytes(b"ONNX-STR")
+            (str_dir / "policy.yaml").write_text(
+                "name: str_pol\nmeta:\n  file: keep_me.txt\nmodel: \"models/short.onnx\" # inline\n",
+                encoding="utf-8",
+            )
+            str_entries = dict((k, v) for k, v, _ in mod.build_standalone_policy_entries(str_dir))
+            str_yaml = str_entries["policy.yaml"].decode("utf-8")
+            self.assertIn('  file: keep_me.txt', str_yaml)
+            self.assertIn('model: "model.onnx"', str_yaml)
+            self.assertEqual(str_entries["model.onnx"], b"ONNX-STR")
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@
 //!   - Rear knee branch (`RR_calf < -PI && RL_calf > +PI`) is NEVER crossed via linear joint lerp.
 
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 use doso_core::{JointVec16, MitCmd16, MitTarget, NUM_JOINTS, WHEEL_START_INDEX};
 
@@ -66,6 +67,16 @@ pub fn is_all_elbow_pose(q: &[f64]) -> bool {
 /// Returns `true` if `from` and `to` lie on opposite sides of the straight-leg rear-knee branch (`±PI`).
 pub fn crosses_rear_knee_branch(from: &[f64], to: &[f64]) -> bool {
     is_all_elbow_pose(from) != is_all_elbow_pose(to)
+}
+
+/// Returns `true` if either rear calf (`RR=8` or `RL=11`) lies on the All-Elbow branch (`±PI`).
+pub fn has_any_elbow_rear_calf(q: &[f64]) -> bool {
+    q.len() >= 12 && (q[8] < -PI || q[11] > PI)
+}
+
+/// Returns `true` when one rear calf is on All-Elbow while the other is on X (asymmetric branch).
+pub fn is_asymmetric_rear_knee_branch(q: &[f64]) -> bool {
+    has_any_elbow_rear_calf(q) && !is_all_elbow_pose(q)
 }
 
 /// Expands a 12-DoF leg pose to a 16-DoF `JointVec16` with zeroed wheel slots.
@@ -677,7 +688,11 @@ impl StanceTransitionController {
         target_wheel_kd: [f64; 4],
         pitch_init: f64,
     ) -> Self {
-        let (mut q_grid, mut feet_grid) = build_4wheel_x_to_elbow_manifold(241);
+        type Manifold241Cache = (Vec<[f64; 12]>, Vec<[[f64; 3]; 4]>);
+        static MANIFOLD_241: OnceLock<Manifold241Cache> = OnceLock::new();
+        let (base_q, base_feet) =
+            MANIFOLD_241.get_or_init(|| build_4wheel_x_to_elbow_manifold(241));
+        let (mut q_grid, mut feet_grid) = (base_q.clone(), base_feet.clone());
         if direction == StanceDirection::ElbowToX {
             q_grid.reverse();
             feet_grid.reverse();
