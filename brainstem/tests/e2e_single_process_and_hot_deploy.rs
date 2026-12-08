@@ -2218,19 +2218,26 @@ async fn hot_deploy_overwrite_active_refused_and_activation_failure_rolls_back_s
     let v_ow: serde_json::Value = serde_json::from_str(&body_ow).unwrap();
     assert_eq!(v_ow["stage"], "safety_gate");
 
-    // 2. Disable motors (Grounded), push a non-locomotion (`kind: custom`) candidate to `custom_slot`
-    //    with `activate: true` -> passes safety_gate, fails switch_profile, and rolls back slot to `custom_v1`.
+    // 2. Latch a safety fault while Grounded & disabled, then push a `kind: locomotion` candidate to
+    //    `custom_slot` with `activate: true` -> passes safety_gate, fails switch_profile, and rolls back slot to `custom_v1`.
     {
+        let now = shared.now_us();
         let mut guard = shared.lock_engine();
-        guard.disable_motors(false).unwrap();
+        let eng = &mut *guard;
+        let p = *eng.latest_proprio();
+        let mut nan_cmd = doso_core::MitCmd16::default();
+        nan_cmd.0[0].q = f64::NAN;
+        let _ = eng
+            .safety
+            .filter_and_dispatch(eng.hal.as_mut(), &p, now, None, &nan_cmd);
+        assert!(!eng.safety.motor_output_enabled());
+        assert!(eng.safety.latched_fault().is_some());
     }
-    let yaml_v2 = base_yaml
-        .replacen(
-            &format!("name: {}", parsed_manifest.name),
-            "name: custom_v2",
-            1,
-        )
-        .replacen("kind: locomotion", "kind: custom", 1);
+    let yaml_v2 = base_yaml.replacen(
+        &format!("name: {}", parsed_manifest.name),
+        "name: custom_v2",
+        1,
+    );
     let payload_v2 = serde_json::json!({
         "manifest_yaml": yaml_v2,
         "onnx_base64": onnx_b64,
@@ -2250,7 +2257,7 @@ async fn hot_deploy_overwrite_active_refused_and_activation_failure_rolls_back_s
     .await;
     assert_eq!(
         c2, 409,
-        "asymmetric rear knee must fail switch_profile during activate: {b2}"
+        "latched fault must fail switch_profile during activate: {b2}"
     );
     let v2: serde_json::Value = serde_json::from_str(&b2).unwrap();
     assert_eq!(v2["stage"], "activate");
@@ -2266,6 +2273,48 @@ async fn hot_deploy_overwrite_active_refused_and_activation_failure_rolls_back_s
         );
         assert!(guard.policies.get("custom_v1").is_some());
         assert!(guard.policies.get("custom_v2").is_none());
+    }
+
+    // 3. Clear latched fault, then push a `kind: custom` policy with `activate: true` -> binds slot & succeeds (200)
+    //    without touching the active locomotion profile.
+    {
+        shared.lock_engine().clear_motor_fault().unwrap();
+    }
+    let yaml_custom = base_yaml
+        .replacen(
+            &format!("name: {}", parsed_manifest.name),
+            "name: custom_non_loco",
+            1,
+        )
+        .replacen("kind: locomotion", "kind: custom", 1);
+    let payload_custom = serde_json::json!({
+        "manifest_yaml": yaml_custom,
+        "onnx_base64": onnx_b64,
+        "golden_json": good_golden,
+        "slot": "backflip",
+        "shadow_frames": 0,
+        "activate": true,
+    })
+    .to_string();
+    let (c3, b3) = admin_http_with_auth(
+        "POST",
+        addr,
+        "/v1/policies/push",
+        Some(&payload_custom),
+        Some("tok"),
+    )
+    .await;
+    assert_eq!(
+        c3, 200,
+        "custom policy push with activate:true must succeed: {b3}"
+    );
+    {
+        let guard = shared.lock_engine();
+        assert_eq!(
+            guard.policies.slots().get("backflip").map(String::as_str),
+            Some("custom_non_loco")
+        );
+        assert_eq!(guard.policies.active_name(), active_name);
     }
 }
 

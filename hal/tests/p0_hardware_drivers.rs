@@ -989,8 +989,8 @@ fn socketcan_core_encode_mit_cmd_by_leg_respects_safety_gates() {
 }
 
 #[test]
-fn maintenance_frame_buf_holds_worst_case_17_frames_without_heap_alloc() {
-    assert_eq!(MAX_MAINTENANCE_FRAMES_PER_TICK, NUM_JOINTS + 1);
+fn maintenance_frame_buf_holds_worst_case_20_frames_without_heap_alloc() {
+    assert_eq!(MAX_MAINTENANCE_FRAMES_PER_TICK, NUM_JOINTS + 4);
     let mut buf = MaintenanceFrameBuf::new();
     assert!(buf.is_empty());
 
@@ -1008,7 +1008,9 @@ fn maintenance_frame_buf_holds_worst_case_17_frames_without_heap_alloc() {
     assert_eq!(buf.len(), NUM_JOINTS);
 
     let extra = buf.as_slice()[0];
-    assert!(buf.push(extra));
+    for _ in NUM_JOINTS..MAX_MAINTENANCE_FRAMES_PER_TICK {
+        assert!(buf.push(extra));
+    }
     assert_eq!(buf.len(), MAX_MAINTENANCE_FRAMES_PER_TICK);
     assert!(!buf.push(extra));
 }

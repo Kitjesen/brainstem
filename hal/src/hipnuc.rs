@@ -143,9 +143,11 @@ pub fn decode_hi91_payload(bytes: &[u8], monotonic_us: u64) -> Result<ImuState> 
     }
 
     let q_norm_sq = qw * qw + qx * qx + qy * qy + qz * qz;
-    if q_norm_sq < 0.25 {
+    if !(0.25..=4.0).contains(&q_norm_sq) {
         bail!("Hi91 payload contains degenerate quaternion norm^2={q_norm_sq:.6}");
     }
+    let inv_norm = q_norm_sq.sqrt().recip();
+    let (qw, qx, qy, qz) = (qw * inv_norm, qx * inv_norm, qy * inv_norm, qz * inv_norm);
 
     let projected_gravity = rotate_unit_neg_z_by_quat(qw, qx, qy, qz);
     if projected_gravity.iter().any(|v| !v.is_finite()) {
@@ -159,4 +161,36 @@ pub fn decode_hi91_payload(bytes: &[u8], monotonic_us: u64) -> Result<ImuState> 
         timestamp_us: monotonic_us,
         online: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_hi91_normalizes_non_unit_quaternion_and_rejects_oversized() {
+        let make_payload = |quat: [f32; 4]| {
+            let mut bytes = [0u8; HI91_PAYLOAD_LEN];
+            bytes[0] = 0x91;
+            bytes[20..24].copy_from_slice(&1.0f32.to_le_bytes());
+            for (i, v) in quat.iter().enumerate() {
+                let off = 60 + i * 4;
+                bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            bytes
+        };
+
+        // Upside-down quaternion scaled by 0.5 (norm^2 = 0.25): without normalization rz would be -0.5.
+        let imu = decode_hi91_payload(&make_payload([0.0, 0.5, 0.0, 0.0]), 1_000).unwrap();
+        let norm_sq: f64 = imu.quat_wxyz.iter().map(|v| v * v).sum();
+        assert!((norm_sq - 1.0).abs() < 1e-6, "norm_sq={norm_sq}");
+        assert!(
+            imu.projected_gravity[2] > 0.99,
+            "pg={:?}",
+            imu.projected_gravity
+        );
+
+        // Oversized quaternion (norm^2 = 9.0 > 4.0) must be rejected.
+        assert!(decode_hi91_payload(&make_payload([3.0, 0.0, 0.0, 0.0]), 2_000).is_err());
+    }
 }

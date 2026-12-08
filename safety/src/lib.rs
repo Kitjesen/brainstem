@@ -513,11 +513,7 @@ impl SafetyGate {
             return Err(latched);
         }
         if let Err(reason) = Self::validate_mit_frame(cmd, None) {
-            self.rejected_frames += 1;
-            tracing::warn!(
-                ?reason,
-                "SafetyGate rejected malformed gesture MIT frame (keeping motors enabled)"
-            );
+            self.trip_into_damp(hal, proprio, reason);
             return Err(reason);
         }
         if let Err(reason) = self.check_proprio_health(proprio, now_us) {
@@ -966,5 +962,35 @@ mod tests {
             gate.latched_fault(),
             Some(SafetyTripReason::MotorFaultOrOvertemp)
         );
+    }
+
+    #[test]
+    fn dispatch_gesture_frame_malformed_damps_and_disables_motors() {
+        let mut hal = BenchNullHal::new(true);
+        let mut gate = SafetyGate::new(SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        });
+        gate.enable_motors(&mut hal).unwrap();
+        let proprio = hal.sample_proprio(10_000);
+        let mut active_cmd = MitCmd16::default();
+        active_cmd.0[0] = MitTarget::leg_pd(0.1, 80.0, 4.0);
+        gate.dispatch_gesture_frame(&mut hal, &proprio, 10_000, &active_cmd)
+            .unwrap();
+
+        let mut malformed = active_cmd;
+        malformed.0[0].q = f64::NAN;
+        assert_eq!(
+            gate.dispatch_gesture_frame(&mut hal, &proprio, 15_000, &malformed)
+                .unwrap_err(),
+            SafetyTripReason::NonFiniteCommand
+        );
+        assert!(!gate.motor_output_enabled());
+        assert_eq!(
+            gate.latched_fault(),
+            Some(SafetyTripReason::NonFiniteCommand)
+        );
+        assert_eq!(hal.last_cmd().0[0].kp, 0.0);
+        assert_eq!(hal.last_cmd().0[0].kd, gate.config().damp_kd_leg);
     }
 }

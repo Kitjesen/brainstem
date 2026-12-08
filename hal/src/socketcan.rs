@@ -27,8 +27,8 @@ pub const VBUS_HIGH_RATE_POLL_INTERVAL_US: u64 = 0;
 pub const VBUS_LOW_POLL_THRESHOLD_V: f32 = 46.0;
 pub const MOTORS_PER_LEG: usize = 4;
 pub const RX_MMSG_BATCH: usize = 16;
-/// Worst-case per-tick maintenance TX count: up to 16 disable retries + 1 round-robin `get_vbus`.
-pub const MAX_MAINTENANCE_FRAMES_PER_TICK: usize = NUM_JOINTS + 1;
+/// Worst-case per-tick maintenance TX count: up to 16 disable retries, OR 1 round-robin `get_vbus` + up to 3 offline init/report frames.
+pub const MAX_MAINTENANCE_FRAMES_PER_TICK: usize = NUM_JOINTS + 4;
 
 /// Stack-allocated 4-frame CAN batch for a single leg (`can_id = 1..=4` in order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +242,7 @@ pub struct SocketCanCore {
     vbus_next_sweep_us: u64,
     vbus_high_rate: bool,
     offline_report_next_us: [u64; NUM_JOINTS],
+    needs_runtime_init: [bool; NUM_JOINTS],
     stale_disable_retry_next_us: [u64; NUM_JOINTS],
     fault_last_seen_us: [u64; NUM_JOINTS],
     seq: u64,
@@ -266,6 +267,7 @@ impl SocketCanCore {
             vbus_next_sweep_us: 0,
             vbus_high_rate: false,
             offline_report_next_us: [3_000_000; NUM_JOINTS],
+            needs_runtime_init: [false; NUM_JOINTS],
             stale_disable_retry_next_us: [0; NUM_JOINTS],
             fault_last_seen_us: [0; NUM_JOINTS],
             seq: 0,
@@ -383,6 +385,7 @@ impl SocketCanCore {
                     slot.error_bits = m.error_bits | fault_bits_to_error_u8(slot.fault_bits);
                     slot.last_seen_us = now_us;
                     slot.online = true;
+                    self.needs_runtime_init[flat_idx] = false;
                     self.offline_report_next_us[flat_idx] = 0;
                     if m.status_code == 0 {
                         self.pending_disable_mask &= !(1u16 << flat_idx);
@@ -445,6 +448,7 @@ impl SocketCanCore {
                     self.fault_last_seen_us[flat_idx] = if fault_bits != 0 { now_us } else { 0 };
                     slot.last_seen_us = now_us;
                     slot.online = true;
+                    self.needs_runtime_init[flat_idx] = false;
                     self.offline_report_next_us[flat_idx] = 0;
                 }
             }
@@ -460,12 +464,13 @@ impl SocketCanCore {
         mut on_tx: impl FnMut(CanBusFrame),
     ) -> ProprioFrame {
         self.seq = self.seq.wrapping_add(1);
-        for j in &mut self.joints {
+        for (idx, j) in self.joints.iter_mut().enumerate() {
             if j.last_seen_us == 0
                 || now_us < j.last_seen_us
                 || now_us.saturating_sub(j.last_seen_us) > JOINT_STALE_TIMEOUT_US
             {
                 j.online = false;
+                self.needs_runtime_init[idx] = true;
             }
         }
 
@@ -546,6 +551,20 @@ impl SocketCanCore {
                         };
                         self.offline_report_next_us[idx] = now_us.saturating_add(interval_us);
                         let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+                        if self.needs_runtime_init[idx] {
+                            if let Ok(frame) =
+                                RsEvent::set_run_mode(can_id, RsRunMode::Control).encode()
+                            {
+                                on_tx(CanBusFrame { leg, frame });
+                            }
+                            if can_id == 4 {
+                                if let Ok(frame) =
+                                    RsEvent::set_cantimeout_us(4, WHEEL_CAN_TIMEOUT_US).encode()
+                                {
+                                    on_tx(CanBusFrame { leg, frame });
+                                }
+                            }
+                        }
                         if let Ok(frame) = RsEvent::set_reporting(can_id, true).encode() {
                             on_tx(CanBusFrame { leg, frame });
                         }
@@ -1452,7 +1471,13 @@ mod linux_hal {
             let _ = self.send_raw_checked(leg, raw);
         }
 
-        fn send_raw_retry_transient(&mut self, leg: LegId, raw: RawCanFrame) -> bool {
+        fn send_raw_retry_bounded(
+            &mut self,
+            leg: LegId,
+            raw: RawCanFrame,
+            max_attempts: usize,
+            backoff: Duration,
+        ) -> bool {
             if !self.core.tx_enabled() {
                 return false;
             }
@@ -1469,7 +1494,8 @@ mod linux_hal {
                 len8_dlc: 0,
                 data: raw.data,
             };
-            for attempt in 0..10 {
+            let attempts = max_attempts.max(1);
+            for attempt in 0..attempts {
                 let written = unsafe {
                     libc::send(
                         fd,
@@ -1487,8 +1513,8 @@ mod linux_hal {
                     || errno == Some(libc::EWOULDBLOCK)
                     || errno == Some(libc::ENOBUFS)
                     || errno == Some(libc::EINTR);
-                if attempt < 9 && transient {
-                    thread::sleep(Duration::from_millis(1));
+                if attempt + 1 < attempts && transient {
+                    thread::sleep(backoff);
                     continue;
                 }
                 self.tx_dropped += 1;
@@ -1496,6 +1522,10 @@ mod linux_hal {
             }
             self.tx_dropped += 1;
             false
+        }
+
+        fn send_raw_retry_transient(&mut self, leg: LegId, raw: RawCanFrame) -> bool {
+            self.send_raw_retry_bounded(leg, raw, 10, Duration::from_millis(1))
         }
     }
 
@@ -1552,7 +1582,8 @@ mod linux_hal {
         fn enable_motors(&mut self) -> Result<()> {
             let frames = self.core.enable_motors()?;
             for item in frames {
-                if !self.send_raw_retry_transient(item.leg, item.frame) {
+                if !self.send_raw_retry_bounded(item.leg, item.frame, 3, Duration::from_micros(200))
+                {
                     tracing::warn!(
                         leg = ?item.leg,
                         "SocketCAN motor enable frame dropped after transient TX retries; reverting enable"
@@ -1574,7 +1605,8 @@ mod linux_hal {
             }
             let frames = self.core.disable_motors(clear_errors)?;
             for item in frames {
-                if !self.send_raw_retry_transient(item.leg, item.frame) {
+                if !self.send_raw_retry_bounded(item.leg, item.frame, 3, Duration::from_micros(200))
+                {
                     tracing::warn!(
                         leg = ?item.leg,
                         "SocketCAN motor disable frame dropped after transient TX retries"
@@ -1911,5 +1943,65 @@ mod tests {
         assert!(!maint2
             .iter()
             .any(|f| f.leg == LegId::Fr && f.frame == expected_rec));
+    }
+
+    #[test]
+    fn offline_wheel_recovery_emits_control_mode_and_can_timeout() {
+        let (mut core, _) = SocketCanCore::new(true).unwrap();
+        // Mark joints online initially, then let wheel idx 12 (FR, can_id=4) go offline.
+        for idx in 0..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            core.ingest_rx_frame(
+                leg,
+                RsDataFrame {
+                    mode: 0x18,
+                    data2: can_id as u16,
+                    can_id: DEFAULT_HOST_ID,
+                    data1: [0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x2C],
+                }
+                .to_can_frame(),
+                10_000,
+            );
+        }
+        for step in 0..NUM_JOINTS as u64 {
+            core.sample_proprio_step(15_000 + step * 5_000, |_| {});
+        }
+        let wheel_idx = leg_can_to_flat_index(LegId::Fr, 4).unwrap();
+        let recover_us = 15_000 + 2_000_000;
+        for idx in 0..NUM_JOINTS {
+            if idx == wheel_idx {
+                continue;
+            }
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            core.ingest_rx_frame(
+                leg,
+                RsDataFrame {
+                    mode: 0x18,
+                    data2: can_id as u16,
+                    can_id: DEFAULT_HOST_ID,
+                    data1: [0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x2C],
+                }
+                .to_can_frame(),
+                recover_us,
+            );
+        }
+        let mut maint = Vec::new();
+        core.sample_proprio_step(recover_us, |f| maint.push(f));
+        let exp_mode = RsEvent::set_run_mode(4, RsRunMode::Control)
+            .encode()
+            .unwrap();
+        let exp_timeout = RsEvent::set_cantimeout_us(4, WHEEL_CAN_TIMEOUT_US)
+            .encode()
+            .unwrap();
+        let exp_report = RsEvent::set_reporting(4, true).encode().unwrap();
+        assert!(maint
+            .iter()
+            .any(|f| f.leg == LegId::Fr && f.frame == exp_mode));
+        assert!(maint
+            .iter()
+            .any(|f| f.leg == LegId::Fr && f.frame == exp_timeout));
+        assert!(maint
+            .iter()
+            .any(|f| f.leg == LegId::Fr && f.frame == exp_report));
     }
 }

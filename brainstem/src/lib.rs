@@ -4,6 +4,7 @@ pub mod hot_deploy;
 pub mod watchdog;
 pub mod zenoh_telemetry;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -14,9 +15,36 @@ use tracing::{info, warn};
 use crate::hot_deploy::{PersistedSlotBindings, SLOT_BINDINGS_FILE};
 
 /// Preloads the 10 active Thunder policy packages (`flat`, `stairs`, `platform`, `handstand`,
-/// `broadjump`, `runjump`, `elbow`, `height`, `backflip`, `recovery`), any extra hot-persisted
-/// packages found in `packages_dir`, and restores persisted slot bindings (if `.doso_slots.json` is present).
+/// `broadjump`, `runjump`, `elbow`, `height`, `backflip`, `recovery`), persisted slot-referenced
+/// hot-deploy packages found in `packages_dir`, and restores persisted slot bindings (if `.doso_slots.json` is present).
 pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result<()> {
+    let slots_file = packages_dir.join(SLOT_BINDINGS_FILE);
+    let saved_bindings: Option<PersistedSlotBindings> = if slots_file.is_file() {
+        match std::fs::read_to_string(&slots_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PersistedSlotBindings>(&raw).ok())
+        {
+            Some(saved) => Some(saved),
+            None => {
+                warn!(path = %slots_file.display(), "ignored unreadable persisted slot bindings file");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut referenced_names: HashSet<String> = HashSet::new();
+    if let Some(ref saved) = saved_bindings {
+        referenced_names.extend(saved.slots.values().cloned());
+        referenced_names.extend(saved.previous_slots.values().cloned());
+        if let Some(ref active) = saved.active_profile {
+            if !active.is_empty() {
+                referenced_names.insert(active.clone());
+            }
+        }
+    }
+
     let slot_defaults = [
         ("thunder_flat_v1_0_0", Some("flat")),
         ("thunder_stairs_v0_0_10", Some("stairs")),
@@ -30,6 +58,7 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
         ("thunder_recovery_v0_0_2", Some("recovery")),
     ];
     let legacy_compat_dirs = [("stairs_cts_v39", "stairs"), ("recovery_v89", "recovery")];
+    let mut baseline_loaded = 0usize;
     for (dir_name, slot) in slot_defaults {
         let pkg_path = packages_dir.join(dir_name);
         if pkg_path.join("policy.yaml").is_file() {
@@ -37,6 +66,7 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
                 format!("failed loading baseline package {}", pkg_path.display())
             })?;
             let r = engine.register_policy(pkg, slot)?;
+            baseline_loaded += 1;
             info!(
                 policy = %r.name,
                 slot = ?slot,
@@ -57,6 +87,7 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
                 format!("failed loading fallback package {}", pkg_path.display())
             })?;
             let r = engine.register_policy(pkg, Some(slot))?;
+            baseline_loaded += 1;
             info!(
                 policy = %r.name,
                 slot = slot,
@@ -78,10 +109,16 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
                 };
                 // Skip hidden staging/backup dirs (e.g. `.foo.prev`, `.foo.tmp.*`),
                 // canonical 10 baseline dirs, and legacy compatibility fixture dirs.
-                !fname.starts_with('.')
+                let is_non_baseline = !fname.starts_with('.')
                     && !slot_defaults.iter().any(|(d, _)| *d == fname)
                     && !legacy_compat_dirs.iter().any(|(d, _)| *d == fname)
-                    && p.join("policy.yaml").is_file()
+                    && p.join("policy.yaml").is_file();
+                if !is_non_baseline {
+                    return false;
+                }
+                // Avoid mlockall-ing stale historical directories when baseline packages are loaded;
+                // only load extras referenced by `.doso_slots.json`.
+                baseline_loaded == 0 || referenced_names.contains(fname)
             })
             .collect();
         extra_dirs.sort();
@@ -103,36 +140,25 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
     }
 
     // Restore persisted hot-deploy slot bindings & active profile across restarts.
-    let slots_file = packages_dir.join(SLOT_BINDINGS_FILE);
-    if slots_file.is_file() {
-        match std::fs::read_to_string(&slots_file)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<PersistedSlotBindings>(&raw).ok())
-        {
-            Some(saved) => {
-                for (slot, target) in saved.slots {
-                    match engine.policies.bind_slot(&slot, &target) {
-                        Ok(()) => {
-                            if slot == "recovery" {
-                                engine.recovery.set_policy(target.clone(), true);
-                            }
-                        }
-                        Err(err) => {
-                            warn!(slot = %slot, target = %target, error = %err, "skipped stale persisted slot binding");
-                        }
+    if let Some(saved) = saved_bindings {
+        for (slot, target) in saved.slots {
+            match engine.policies.bind_slot(&slot, &target) {
+                Ok(()) => {
+                    if slot == "recovery" {
+                        engine.recovery.set_policy(target.clone(), true);
                     }
                 }
-                if !saved.previous_slots.is_empty() {
-                    engine.policies.restore_previous_slots(saved.previous_slots);
-                }
-                if let Some(active) = saved.active_profile {
-                    if engine.switch_profile(&active).is_ok() {
-                        return Ok(());
-                    }
+                Err(err) => {
+                    warn!(slot = %slot, target = %target, error = %err, "skipped stale persisted slot binding");
                 }
             }
-            None => {
-                warn!(path = %slots_file.display(), "ignored unreadable persisted slot bindings file")
+        }
+        if !saved.previous_slots.is_empty() {
+            engine.policies.restore_previous_slots(saved.previous_slots);
+        }
+        if let Some(active) = saved.active_profile {
+            if engine.switch_profile(&active).is_ok() {
+                return Ok(());
             }
         }
     }

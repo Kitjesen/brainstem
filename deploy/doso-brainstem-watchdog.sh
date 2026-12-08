@@ -15,6 +15,7 @@ set -euo pipefail
 
 BRAINSTEM_ROOT="${DOSO_BRAINSTEM_ROOT:-/opt/doso/components/brainstem}"
 CURRENT_LINK="${DOSO_BRAINSTEM_CURRENT_LINK:-$BRAINSTEM_ROOT/current}"
+LEGACY_CURRENT_LINK="${DOSO_BRAINSTEM_LEGACY_CURRENT_LINK:-/opt/doso/current}"
 LKG_LINK="${DOSO_BRAINSTEM_LKG_LINK:-$BRAINSTEM_ROOT/last-known-good}"
 PREV_LINK="${DOSO_BRAINSTEM_PREV_LINK:-$BRAINSTEM_ROOT/previous-good}"
 RELEASES_DIR="${DOSO_BRAINSTEM_RELEASES_DIR:-$BRAINSTEM_ROOT/releases}"
@@ -257,6 +258,12 @@ fi
 
 log_msg "Release $cur_target failed $count checks (on_failure=$ON_FAILURE); auto-rolling back to $rollback_target"
 ln -sfn "$rollback_target" "$CURRENT_LINK"
+if { [ "$SKIP_SYSTEMCTL" != "1" ] || [ -n "${DOSO_BRAINSTEM_LEGACY_CURRENT_LINK:-}" ]; } && [ -L "$LEGACY_CURRENT_LINK" ]; then
+    legacy_raw="$(readlink "$LEGACY_CURRENT_LINK" 2>/dev/null || true)"
+    if [ "$legacy_raw" != "$CURRENT_LINK" ]; then
+        ln -sfn "$CURRENT_LINK" "$LEGACY_CURRENT_LINK"
+    fi
+fi
 write_state_atomic "$rollback_target" "$now" 0 "$now"
 
 if [ "$SKIP_SYSTEMCTL" != "1" ]; then

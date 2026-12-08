@@ -193,6 +193,24 @@ def detect_git_commit(repo_root: pathlib.Path) -> str:
         return "unknown"
 
 
+def detect_git_commit_time_utc(repo_root: pathlib.Path) -> str:
+    try:
+        raw = (
+            subprocess.check_output(
+                ["git", "-C", str(repo_root), "show", "-s", "--format=%cI", "HEAD"],
+                stderr=subprocess.DEVNULL,
+            )
+            .decode("utf-8")
+            .strip()
+        )
+        if raw:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        pass
+    return "1970-01-01T00:00:00Z"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Package DOSO Brainstem universal ARM64 release assets")
     parser.add_argument("--tag", required=True, help="Release tag (e.g. v0.0.4)")
@@ -237,7 +255,7 @@ def main() -> int:
     if not tag.startswith("v"):
         raise SystemExit(f"Tag must start with 'v', got: {tag!r}")
     commit = (args.commit or detect_git_commit(repo_root)).strip()
-    built_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    built_at = detect_git_commit_time_utc(repo_root)
 
     bs_bin = bin_dir / "doso-brainstem"
     cli_bin = bin_dir / "doso-cli"

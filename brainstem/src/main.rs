@@ -322,7 +322,7 @@ fn prepare_linux_cpu_isolation(requested_rt_cpus: &[usize]) -> Vec<usize> {
     let active_rt: Vec<usize> = requested_rt_cpus
         .iter()
         .copied()
-        .filter(|&cpu| cpu < max_cpus)
+        .filter(|&cpu| cpu < max_cpus && unsafe { libc::CPU_ISSET(cpu, &orig_set) })
         .collect();
     if active_rt.is_empty() {
         info!(
@@ -940,10 +940,15 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
                 {
                     last_shm_open_attempt = Some(Instant::now());
                     #[cfg(target_os = "linux")]
+                    const MIN_EXTERNAL_CMD_SHM_BYTES: u64 = (64
+                        + doso_shm_ipc::DOSO_SHM_CMD_SLOTS
+                            * std::mem::size_of::<doso_shm_ipc::DosoExternalCmdPayload>())
+                        as u64;
+                    #[cfg(target_os = "linux")]
                     let shm_ready = {
                         let clean = shm_cmd_name.trim_start_matches('/');
                         std::fs::metadata(format!("/dev/shm/{clean}"))
-                            .map(|m| m.len() >= 4096)
+                            .map(|m| m.len() >= MIN_EXTERNAL_CMD_SHM_BYTES)
                             .unwrap_or(false)
                     };
                     #[cfg(not(target_os = "linux"))]
@@ -995,6 +1000,8 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
                 } else {
                     shm_session_id.clear();
                     last_shm_cmd_seq = 0;
+                    shm_cmd_reader = None;
+                    last_shm_open_attempt = None;
                 }
                 last_external_active = guard.external.active;
                 guard.tick_200hz(now_us);
@@ -1032,7 +1039,11 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
                 }
             });
         })?;
-    let _ = rt_ready_rx.await;
+    if rt_ready_rx.await.is_err() {
+        let _ = rt_handle.join();
+        let _ = doso_brainstem::fatal_cleanup::emergency_disable_motors(&shared);
+        anyhow::bail!("RT loop thread exited before becoming ready");
+    }
 
     // Best-effort boot_id marker for OTA health gate when `/run/doso` is present & writable.
     write_boot_id_marker(Path::new(DEFAULT_BOOT_ID_MARKER_PATH), &boot_id);
@@ -1125,9 +1136,13 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
 
     // 3) Stop RT loop -> passive damping + disable_motors(false)
     stop_flag.store(true, Ordering::SeqCst);
-    if let Err(err) = rt_handle.join() {
-        warn!("RT loop thread joined after panic: {err:?}");
-    }
+    let rt_panicked = match rt_handle.join() {
+        Ok(()) => false,
+        Err(err) => {
+            warn!("RT loop thread joined after panic: {err:?}");
+            true
+        }
+    };
 
     if doso_brainstem::fatal_cleanup::emergency_disable_motors(&shared) {
         info!("Motors safely damped and disabled (disable_motors(false))");
@@ -1156,6 +1171,11 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
             "local-status-grpc"
         ),
     );
+    if rt_panicked || signal_name == "RT_LOOP_EXIT" {
+        anyhow::bail!(
+            "doso-rt-loop terminated unexpectedly (signal={signal_name}, panicked={rt_panicked})"
+        );
+    }
     Ok(())
 }
 

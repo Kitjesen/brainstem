@@ -129,6 +129,11 @@ impl RecoveryRuntime {
         self.verified = verified;
     }
 
+    pub fn clear_policy(&mut self) {
+        self.policy_name = None;
+        self.verified = false;
+    }
+
     pub fn policy_name(&self) -> Option<&str> {
         self.policy_name.as_deref()
     }

@@ -470,6 +470,12 @@ fn promote_staged_policy_package(staged: StagedPolicyDir) -> Result<PathBuf> {
             )
         });
     }
+    #[cfg(unix)]
+    if let Some(parent) = target_dir.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
 
     Ok(target_dir)
 }
@@ -1429,21 +1435,30 @@ async fn handle_push_policy(
                 .to_string(),
             )
         } else {
+            let pkg_kind = pkg.graph.manifest().kind;
+            let prev_slots = guard.policies.slots().clone();
+            let prev_previous_slots = guard.policies.previous_slots().clone();
+            let prev_recovery_policy = guard.recovery.policy_name().map(str::to_string);
             match guard.register_policy_returning_prev(pkg, req.slot.as_deref()) {
                 Ok((report, displaced_pkg)) => {
                     let dropped_extra;
                     let mut rejected_body = None;
-                    if req.activate {
+                    if req.activate && pkg_kind == doso_policy::PolicyKind::Locomotion {
                         let target = req.slot.as_deref().unwrap_or(&report.name);
                         if let Err(e) = guard.switch_profile(target) {
-                            if let Some(s) = req.slot.as_deref() {
-                                let _ = guard.policies.rollback_slot(s);
-                            }
                             dropped_extra = if let Some(prev) = displaced_pkg {
                                 guard.policies.restore_package(prev)
                             } else {
                                 guard.policies.remove_package(&report.name)
                             };
+                            guard
+                                .policies
+                                .restore_slots_state(prev_slots, prev_previous_slots);
+                            match prev_recovery_policy {
+                                Some(prev_rec) => guard.recovery.set_policy(prev_rec, true),
+                                None => guard.recovery.clear_policy(),
+                            }
+                            guard.sync_height_spec();
                             rejected_body = Some(
                                 serde_json::json!({
                                     "ok": false,

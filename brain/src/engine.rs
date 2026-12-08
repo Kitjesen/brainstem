@@ -372,6 +372,7 @@ enum TransitionTask {
         landing_min_upright_cos: f64,
         landing_grace_ticks: usize,
         last_tick_us: u64,
+        last_imu_ts_us: u64,
         gyro_gravity: [f64; 3],
         prev_gyro_rad_s: [f64; 3],
         gyro_low_rate_hold_s: f64,
@@ -545,7 +546,7 @@ impl BrainEngine {
             self.fsm,
             self.arbiter.owner(),
             self.safety.motor_output_enabled(),
-            self.external.active,
+            self.safety.latched_fault().is_some(),
         )
     }
 
@@ -1154,6 +1155,13 @@ impl BrainEngine {
         self.recovery.authorize_for_enable(token, now_us)?;
         self.validate_enable_proprio_at(Some(now_us))?;
         let pos = self.latest_proprio.positions();
+        if has_any_elbow_rear_calf(&pos.0) {
+            bail!(
+                "Recovery.Enable refused: rear calves are on All-Elbow branch (RR_calf={:.2}, RL_calf={:.2}); disable motors and return rear legs to X-zero before recovery",
+                pos.0[8],
+                pos.0[11]
+            );
+        }
         self.safety.enable_motors(self.hal.as_mut())?;
         if let Err(err) = self.recovery.enable(token, pos, now_us) {
             let _ = self.safety.disable_motors(self.hal.as_mut(), false);
@@ -1186,12 +1194,31 @@ impl BrainEngine {
             if let Some(pkg) = self.policies.active_mut() {
                 pkg.reset();
             }
-            if self.height.supported {
-                self.height.anchor_height(self.height.max_m);
-                self.height.start_handover(hold_pose, stand_kp, stand_kd);
+            let target_elbow = self
+                .policies
+                .active()
+                .is_some_and(|p| is_all_elbow_pose(&p.graph.manifest().kinematics.standing_pose));
+            if target_elbow {
+                let active_name = self.policies.active_name().to_string();
+                self.begin_stance_flip(
+                    active_name,
+                    StanceDirection::XToElbow,
+                    hold_pose,
+                    stand_kp,
+                    stand_kd,
+                    false,
+                );
+                tracing::info!(
+                    "Recovery exited cleanly from Standing -> chaining XToElbow StanceFlip for active All-Elbow profile"
+                );
+            } else {
+                if self.height.supported {
+                    self.height.anchor_height(self.height.max_m);
+                    self.height.start_handover(hold_pose, stand_kp, stand_kd);
+                }
+                self.fsm = FsmState::Standing;
+                tracing::info!("Recovery exited cleanly from Standing -> handed over to Standing");
             }
-            self.fsm = FsmState::Standing;
-            tracing::info!("Recovery exited cleanly from Standing -> handed over to Standing");
         } else if matches!(
             phase,
             RecoveryPhase::Recovering
@@ -1267,6 +1294,8 @@ impl BrainEngine {
             );
         }
         self.validate_enable_proprio()?;
+        self.external.latest_cmd = None;
+        self.external.last_sequence = 0;
         self.safety.enable_motors(self.hal.as_mut())
     }
 
@@ -1284,6 +1313,8 @@ impl BrainEngine {
             bail!("ExternalControl.Enable refused: lease already expired");
         }
         self.validate_enable_proprio()?;
+        self.external.latest_cmd = None;
+        self.external.last_sequence = 0;
         self.safety.enable_motors(self.hal.as_mut())
     }
 
@@ -1304,6 +1335,8 @@ impl BrainEngine {
         self.low_voltage_ticks = 0;
         self.grounded_hold_pose = None;
         self.last_active_mit = None;
+        self.external.latest_cmd = None;
+        self.external.last_sequence = 0;
         if self.fsm != FsmState::External && self.fsm != FsmState::Recovery {
             self.fsm = FsmState::Grounded;
         }
@@ -1839,7 +1872,16 @@ impl BrainEngine {
             return true;
         }
         if self.fsm == FsmState::Damping {
-            return false;
+            return self.transition_task.is_none();
+        }
+        if self.fsm == FsmState::Recovery && self.recovery.phase() == RecoveryPhase::Standing {
+            self.recovery.force_abort();
+            self.fsm = FsmState::Standing;
+        }
+        if (self.fsm == FsmState::Walking || self.fsm == FsmState::Standing)
+            && self.transition_task.is_none()
+        {
+            let _ = self.sit_down();
         }
         if self.transition_task.is_none() {
             if let Some(started_us) = self.shutdown_started_us {
@@ -1853,15 +1895,6 @@ impl BrainEngine {
                     return false;
                 }
             }
-        }
-        if self.fsm == FsmState::Recovery && self.recovery.phase() == RecoveryPhase::Standing {
-            self.recovery.force_abort();
-            self.fsm = FsmState::Standing;
-        }
-        if (self.fsm == FsmState::Walking || self.fsm == FsmState::Standing)
-            && self.transition_task.is_none()
-        {
-            let _ = self.sit_down();
         }
         false
     }
@@ -1892,17 +1925,22 @@ impl BrainEngine {
         self.handstand_ramped_yaw = 0.0;
         self.force_wheel_stop = false;
         self.grounded_hold_pose = None;
+        let entry = self.last_commanded_pose.discard_wheels();
+        let entry_kp = self.last_commanded_kp.discard_wheels();
+        let entry_kd = self.last_commanded_kd;
         self.safety.enter_cushioned_damp(&self.latest_proprio);
-        self.last_active_mit = Some((
-            self.safety.passive_damping_frame(&self.latest_proprio),
-            MitDispatchMode::ProtectiveDamp,
-        ));
+        let initial_mit = if entry_kp.0[..WHEEL_START_INDEX].iter().any(|&k| k > 0.0) {
+            MitCmd16::from_action_and_gains(&entry, &entry_kp, &entry_kd)
+        } else {
+            self.safety.passive_damping_frame(&self.latest_proprio)
+        };
+        self.last_active_mit = Some((initial_mit, MitDispatchMode::ProtectiveDamp));
         self.fsm = FsmState::Damping;
         tracing::info!("Entered analytic Damping soft-stop");
         self.transition_task = Some(TransitionTask::Damp {
-            entry: self.last_commanded_pose.discard_wheels(),
-            entry_kp: self.last_commanded_kp.discard_wheels(),
-            entry_kd: self.last_commanded_kd,
+            entry,
+            entry_kp,
+            entry_kd,
             tick: 0,
             ramp_counts: DAMP_RAMP_COUNTS,
             settled_ticks: 0,
@@ -1919,7 +1957,9 @@ impl BrainEngine {
         self.jump_stable_ticks = 0;
         self.cancel_broadjump("passive_damp");
         self.hal.set_vbus_high_rate(false);
-        self.recovery.force_abort();
+        if self.recovery.selected() {
+            self.recovery.abort_to_failed(false);
+        }
         self.external = ExternalSessionState::default();
         self.arbiter.force_revoke();
         self.walk_cmd = WalkCommand::default();
@@ -2816,7 +2856,9 @@ impl BrainEngine {
                     "Remote input lost (>500ms); zeroing velocity commands and keeping upright balance"
                 );
                 self.arbiter.release_yunzhuo();
-                self.cancel_broadjump("remote_lost");
+                if self.broadjump.active_step.is_none() {
+                    self.cancel_broadjump("remote_lost");
+                }
                 self.walk_cmd = WalkCommand::default();
                 self.handstand_cmd = false;
                 self.handstand_ramped_yaw = 0.0;
@@ -3043,6 +3085,7 @@ impl BrainEngine {
             wheel_q_rel,
             prev_wheel_dq,
             last_tick_us,
+            last_imu_ts_us,
             gyro_gravity,
             prev_gyro_rad_s,
             gyro_low_rate_hold_s,
@@ -3065,23 +3108,26 @@ impl BrainEngine {
                     wheel_q_rel[w] += 0.5 * (prev_wheel_dq[w] + dq) * dt_s;
                     prev_wheel_dq[w] = dq;
                 }
-                let g_now: [f64; 3] = std::array::from_fn(|k| {
-                    let v = proprio.imu.gyro_rad_s[k];
-                    if v.is_finite() {
-                        v
-                    } else {
-                        0.0
-                    }
-                });
-                *gyro_gravity = doso_policy::step_gyro_gravity(
-                    *gyro_gravity,
-                    *prev_gyro_rad_s,
-                    g_now,
-                    proprio.imu.projected_gravity,
-                    dt_s,
-                    gyro_low_rate_hold_s,
-                );
-                *prev_gyro_rad_s = g_now;
+                if proprio.imu.online && proprio.imu.timestamp_us != *last_imu_ts_us {
+                    let g_now: [f64; 3] = std::array::from_fn(|k| {
+                        let v = proprio.imu.gyro_rad_s[k];
+                        if v.is_finite() {
+                            v
+                        } else {
+                            0.0
+                        }
+                    });
+                    *gyro_gravity = doso_policy::step_gyro_gravity(
+                        *gyro_gravity,
+                        *prev_gyro_rad_s,
+                        g_now,
+                        proprio.imu.projected_gravity,
+                        dt_s,
+                        gyro_low_rate_hold_s,
+                    );
+                    *prev_gyro_rad_s = g_now;
+                    *last_imu_ts_us = proprio.imu.timestamp_us;
+                }
             }
             for j in &proprio.joints[..WHEEL_START_INDEX] {
                 if j.tau.is_finite() {
@@ -4358,7 +4404,8 @@ impl BrainEngine {
                     walk_cmd.yaw = walk_cmd.yaw.clamp(-cap, cap);
                     let increasing_same_dir = walk_cmd.yaw.abs() > self.handstand_ramped_yaw.abs()
                         && walk_cmd.yaw * self.handstand_ramped_yaw >= 0.0;
-                    if increasing_same_dir && hs.yaw_ramp_s > 0.0 {
+                    let reversing_dir = walk_cmd.yaw * self.handstand_ramped_yaw < 0.0;
+                    if (increasing_same_dir || reversing_dir) && hs.yaw_ramp_s > 0.0 {
                         let max_step = (cap / hs.yaw_ramp_s) * step_dt;
                         self.handstand_ramped_yaw +=
                             (walk_cmd.yaw - self.handstand_ramped_yaw).clamp(-max_step, max_step);
@@ -5466,6 +5513,7 @@ impl BrainEngine {
             landing_min_upright_cos: mj.landing_min_upright_cos,
             landing_grace_ticks: 0,
             last_tick_us: now_us,
+            last_imu_ts_us: self.latest_proprio.imu.timestamp_us,
             gyro_gravity: init_gyro_gravity,
             prev_gyro_rad_s: init_gyro_rad_s,
             gyro_low_rate_hold_s: 0.25,
@@ -5602,7 +5650,7 @@ impl BrainEngine {
         }))
     }
 
-    fn sync_height_spec(&mut self) {
+    pub fn sync_height_spec(&mut self) {
         if self.active_handstand_spec().is_none() {
             self.handstand_cmd = false;
         }
@@ -9850,5 +9898,239 @@ capabilities:
         p.joints[11].q = 1.96;
         engine.step_with_inputs(p, doso_core::RemotePadState::default(), 20_000, true);
         assert!(engine.switch_profile("elbow").is_err());
+    }
+
+    #[test]
+    fn rt_shm_flags_and_external_enable_disable_clear_stale_cmd() {
+        let mut engine = standing_engine("thunder_flat_v1_0_0");
+        engine.disable_motors(false).unwrap();
+        assert!(!engine.rt_shm_flags().3);
+
+        let now_us = 100_000u64;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 50.4, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.external_enter("ext-1", now_us).unwrap();
+        assert!(engine.external.active);
+        assert!(
+            !engine.rt_shm_flags().3,
+            "active External session without fault must NOT set critical_motor_fault"
+        );
+
+        engine.external_enable_motors_at(now_us).unwrap();
+        let mut cmd = doso_core::MitCmd16::default();
+        cmd.0[0] = doso_core::MitTarget::leg_pd(0.2, 60.0, 4.0);
+        engine.external_submit_frame(1, cmd, now_us).unwrap();
+        assert!(engine.external.latest_cmd.is_some());
+
+        engine.disable_motors(false).unwrap();
+        assert!(engine.external.latest_cmd.is_none());
+        assert_eq!(engine.external.last_sequence, 0);
+
+        engine
+            .external_submit_frame(1, cmd, now_us + 5_000)
+            .unwrap();
+        assert!(engine.external.latest_cmd.is_some());
+        engine.external_enable_motors_at(now_us + 5_000).unwrap();
+        assert!(engine.external.latest_cmd.is_none());
+        assert_eq!(engine.external.last_sequence, 0);
+
+        let p = standing_proprio(now_us + 10_000, 50.4, 30.0);
+        let mut bad = cmd;
+        bad.0[0].q = f64::NAN;
+        let _ =
+            engine
+                .safety
+                .filter_and_dispatch(engine.hal.as_mut(), &p, now_us + 10_000, None, &bad);
+        assert!(engine.rt_shm_flags().3);
+    }
+
+    #[test]
+    fn enter_damp_internal_seeds_entry_kp_without_zero_dip() {
+        let mut engine = standing_engine("thunder_flat_v1_0_0");
+        assert!(engine.last_commanded_kp.0[0] > 0.0);
+        let expected_kp = engine.last_commanded_kp.0[0];
+
+        engine.enter_damp();
+        assert_eq!(engine.fsm, FsmState::Damping);
+        let (seeded_cmd, _) = engine
+            .last_active_mit
+            .expect("last_active_mit must be seeded");
+        assert!(
+            (seeded_cmd.0[0].kp - expected_kp).abs() < 1e-9,
+            "enter_damp must preserve entry kp={expected_kp} across 200Hz sub-ticks, got {}",
+            seeded_cmd.0[0].kp
+        );
+
+        let p = standing_proprio(6_000_000, 50.4, 30.0);
+        engine.step_with_inputs(p, doso_core::RemotePadState::default(), 6_005_000, false);
+        let (subtick_cmd, _) = engine.last_active_mit.unwrap();
+        assert!(
+            (subtick_cmd.0[0].kp - expected_kp).abs() < 1e-9,
+            "200Hz sub-tick before 50Hz ramp step must not dip kp to 0"
+        );
+    }
+
+    #[test]
+    fn recovery_blocks_all_elbow_enable_and_chains_x_to_elbow_on_exit() {
+        let pkg_dir = repo_root().join("models").join("packages");
+        let elbow_pkg =
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_elbow_v0_2_5")).unwrap();
+        let rec_pkg =
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_recovery_v0_0_2")).unwrap();
+
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine.register_policy(elbow_pkg, Some("elbow")).unwrap();
+        engine.register_policy(rec_pkg, Some("recovery")).unwrap();
+        engine.switch_profile("elbow").unwrap();
+
+        let mut now_us = 20_000u64;
+        engine.step_with_inputs(
+            pose_proprio(now_us, &crate::stance_transition::E_POSE),
+            doso_core::RemotePadState::default(),
+            now_us,
+            false,
+        );
+        let tok_elbow = engine.recovery_enter("op-elbow-block", now_us).unwrap();
+        assert!(
+            engine.recovery_enable_motors(&tok_elbow, now_us).is_err(),
+            "All-Elbow rear calves must block Recovery.Enable before energizing motors"
+        );
+        assert!(!engine.safety.motor_output_enabled());
+        engine.recovery_cancel(&tok_elbow).unwrap();
+        engine.recovery.force_abort();
+
+        now_us += 40_000;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 50.4, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            false,
+        );
+        let tok = engine.recovery_enter("op-elbow-exit", now_us).unwrap();
+        engine.recovery_enable_motors(&tok, now_us).unwrap();
+        {
+            let rec_name = engine.recovery.policy_name().unwrap().to_owned();
+            let pkg = engine.policies.get_mut(&rec_name).unwrap();
+            engine
+                .recovery
+                .start(&tok, "op-elbow-exit", pkg, now_us)
+                .unwrap();
+        }
+        for _ in 0..220 {
+            now_us += 20_000;
+            engine.recovery.heartbeat(&tok, now_us).unwrap();
+            engine.step_with_inputs(
+                standing_proprio(now_us, 50.4, 30.0),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+            if engine.recovery.phase() == super::super::recovery::RecoveryPhase::Standing {
+                break;
+            }
+        }
+        assert_eq!(
+            engine.recovery.phase(),
+            super::super::recovery::RecoveryPhase::Standing
+        );
+        engine.recovery_exit(&tok).unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        assert_eq!(
+            engine.status_snapshot(now_us).gesture_name,
+            "stance_x_to_elbow"
+        );
+    }
+
+    #[test]
+    fn handstand_yaw_sign_reversal_ramps_smoothly() {
+        let mut engine = standing_engine("thunder_handstand_v3_0_0");
+        let mut now_us = 6_000_000u64;
+        let pad_pos = doso_core::RemotePadState {
+            active: true,
+            rx: -1.0,
+            ..Default::default()
+        };
+        for _ in 0..25 {
+            now_us += 20_000;
+            engine.step_with_inputs(standing_proprio(now_us, 50.4, 30.0), pad_pos, now_us, true);
+        }
+        assert!(engine.ramped_walk_cmd.yaw > 8.0);
+
+        // Sudden full reversal of right stick must ramp smoothly rather than snapping negative in 1 tick.
+        let pad_neg = doso_core::RemotePadState {
+            active: true,
+            rx: 1.0,
+            ..Default::default()
+        };
+        now_us += 20_000;
+        engine.step_with_inputs(standing_proprio(now_us, 50.4, 30.0), pad_neg, now_us, true);
+        assert!(
+            engine.ramped_walk_cmd.yaw > 0.0,
+            "yaw reversal must ramp through zero instead of 1-tick snap, got {}",
+            engine.ramped_walk_cmd.yaw
+        );
+    }
+
+    #[test]
+    fn poll_graceful_shutdown_sits_down_after_3s_motion_jump_and_frozen_imu_ts_skips_gyro() {
+        let mut engine = standing_engine("thunder_flat_v1_0_0");
+        let now_us = 100_000u64;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 50.4, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        assert!(engine.begin_graceful_shutdown());
+        // Simulate MotionJump finishing >3s after shutdown began, landing cleanly in Standing.
+        engine.transition_task = None;
+        engine.fsm = FsmState::Standing;
+        let later_us = now_us + 5_500_000;
+        engine.latest_proprio = standing_proprio(later_us, 50.4, 30.0);
+        assert!(!engine.poll_graceful_shutdown_sit_down());
+        assert_eq!(
+            engine.fsm,
+            FsmState::Transitioning,
+            "finished Standing after >3s shutdown must initiate SitDown, not Damping"
+        );
+        assert!(matches!(
+            engine.transition_task,
+            Some(super::TransitionTask::SitDown { .. })
+        ));
+
+        // Verify frozen IMU timestamp skips step_gyro_gravity integration during MotionJump.
+        let mut j_engine = standing_engine("thunder_flat_v1_0_0");
+        register_mock_jump(&mut j_engine);
+        let mut j_us = settle_standing_with_jump(&mut j_engine, 100_000);
+        j_engine.set_jump_armed(true, j_us).unwrap();
+        j_engine.trigger_jump(j_us, true).unwrap();
+        let frozen_imu_ts = j_engine.latest_proprio.imu.timestamp_us;
+        for tick in 0..12u64 {
+            j_us += 5_000;
+            let mut p = standing_proprio(j_us, 50.4, 30.0);
+            p.imu.timestamp_us = frozen_imu_ts; // frozen!
+            p.imu.gyro_rad_s = [0.0, -9.817_477_042, 0.0];
+            j_engine.step_with_inputs(p, doso_core::RemotePadState::default(), j_us, tick % 4 == 0);
+        }
+        if let Some(super::TransitionTask::MotionJump { gyro_gravity, .. }) =
+            j_engine.transition_task
+        {
+            assert!(
+                gyro_gravity[2] < -0.99 && gyro_gravity[0].abs() < 0.01,
+                "frozen IMU timestamp must not integrate stale gyro, got {gyro_gravity:?}"
+            );
+        } else {
+            panic!("expected active MotionJump");
+        }
     }
 }

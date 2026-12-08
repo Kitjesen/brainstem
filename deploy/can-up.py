@@ -46,6 +46,17 @@ def inspect_and_plan(ifaces: tuple[str, ...], strict_routes: dict[str, str]) -> 
             bitrate = link["linkinfo"].get("info_data", {}).get("bittiming", {}).get("bitrate")
             if bitrate != 1000000:
                 raise RuntimeError(f"{name}: already UP at unexpected bitrate {bitrate} (expected 1000000)")
+            restart_ms = link["linkinfo"].get("info_data", {}).get("restart_ms", 0)
+            txqlen = link.get("txqlen", 0)
+            if not restart_ms:
+                commands.extend([
+                    [IP, "link", "set", "dev", name, "down"],
+                    [IP, "link", "set", "dev", name, "type", "can", "bitrate", "1000000", "restart-ms", "100"],
+                    [IP, "link", "set", "dev", name, "txqueuelen", "128"],
+                    [IP, "link", "set", "dev", name, "up"],
+                ])
+            elif txqlen < 128:
+                commands.append([IP, "link", "set", "dev", name, "txqueuelen", "128"])
         else:
             commands.extend([
                 [IP, "link", "set", "dev", name, "type", "can", "bitrate", "1000000", "restart-ms", "100"],

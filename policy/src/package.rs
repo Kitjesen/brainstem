@@ -425,6 +425,15 @@ impl PolicyRegistry {
         &self.previous_slot_target
     }
 
+    pub fn restore_slots_state(
+        &mut self,
+        slots: HashMap<String, String>,
+        previous_slots: HashMap<String, String>,
+    ) {
+        self.slots = slots;
+        self.previous_slot_target = previous_slots;
+    }
+
     pub fn restore_previous_slots<I>(&mut self, entries: I)
     where
         I: IntoIterator<Item = (String, String)>,

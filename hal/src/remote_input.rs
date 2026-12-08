@@ -1379,10 +1379,10 @@ mod linux_reader {
                                     preferred_mode = probe.mode;
                                 }
                                 if let Some(target_mode) = next_mode {
-                                    preferred_mode = target_mode;
                                     if let Err(err) =
                                         Self::configure_yunzhuo_serial(serial_fd, target_mode)
                                     {
+                                        preferred_mode = SerialMode::Subs115200_8N1;
                                         Self::close_serial_and_log(
                                             &mut serial_fd,
                                             port_label,
@@ -1394,6 +1394,7 @@ mod linux_reader {
                                         );
                                         break;
                                     }
+                                    preferred_mode = target_mode;
                                 }
                             } else if n == 0 {
                                 Self::close_serial_and_log(
@@ -1544,7 +1545,9 @@ mod linux_reader {
                     } else if snap.direction_armed {
                         guard.unarmed_warned = false;
                     }
-                    guard.yunzhuo_last_rx = Some(now_inst);
+                    if (flags & 0x04) == 0 {
+                        guard.yunzhuo_last_rx = Some(now_inst);
+                    }
                     if snap.standup_triggered {
                         guard.pending_l1 = true;
                     }
@@ -1590,15 +1593,19 @@ mod linux_reader {
                     }
                     guard.prev_aux_high = Some(aux_mask);
                 } else {
-                    // Drop `failsafe` (0x08) frames without immediately wiping `yunzhuo_last_rx` or
-                    // `yunzhuo_pad`. A transient dip recovers on the next healthy frame, while sustained
-                    // loss (>500ms without healthy frames) trips the `sample()` input watchdog.
+                    // On SBUS hardware failsafe (0x08), zero stick velocities immediately so the
+                    // robot never drives blindly, while leaving `yunzhuo_last_rx` untouched so a
+                    // transient dip can recover and sustained loss expires at the 500ms watchdog.
+                    guard.yunzhuo_pad.lx = 0.0;
+                    guard.yunzhuo_pad.ly = 0.0;
+                    guard.yunzhuo_pad.rx = 0.0;
+                    guard.yunzhuo_pad.ry = 0.0;
                     if !guard.unhealthy_warned {
                         tracing::warn!(
                             port = port_label,
                             protocol = protocol.as_str(),
                             flags = format_args!("0x{:02x}", flags),
-                            "YunZhuo RF frame failsafe (0x08); dropping frame (500ms watchdog active)"
+                            "YunZhuo RF frame failsafe (0x08); zeroing sticks (500ms watchdog active)"
                         );
                         guard.unhealthy_warned = true;
                     }
@@ -1819,9 +1826,10 @@ mod linux_reader {
                 js_mapper: JoystickPadMapper::new(),
             }));
             let mut ch = [1002u16; 16];
+            ch[2] = crate::yunzhuo::SBUS_HIGH; // full forward ly
             ch[5] = crate::yunzhuo::SBUS_HIGH; // H = on
 
-            // Healthy frame activates YunZhuo link
+            // Healthy frame activates YunZhuo link with non-zero stick command
             LinuxRemoteInputReader::apply_yunzhuo_channels(
                 &shared,
                 "/dev/yunzhuo",
@@ -1833,11 +1841,12 @@ mod linux_reader {
             {
                 let g = shared.lock().unwrap();
                 assert!(g.yunzhuo_pad.active);
+                assert!(g.yunzhuo_pad.ly.abs() > 0.5);
                 assert_eq!(g.yunzhuo_pad.h_enabled, Some(true));
                 assert_eq!(g.yunzhuo_last_rx, Some(t0 + Duration::from_millis(20)));
             }
 
-            // Single 2.4GHz RF frame_lost (0x04) packet keeps link active and refreshes yunzhuo_last_rx
+            // Single 2.4GHz RF frame_lost (0x04) packet keeps link active WITHOUT refreshing yunzhuo_last_rx
             LinuxRemoteInputReader::apply_yunzhuo_channels(
                 &shared,
                 "/dev/yunzhuo",
@@ -1854,12 +1863,12 @@ mod linux_reader {
                 );
                 assert_eq!(
                     g.yunzhuo_last_rx,
-                    Some(t0 + Duration::from_millis(34)),
-                    "transient frame_lost (0x04) should refresh yunzhuo_last_rx"
+                    Some(t0 + Duration::from_millis(20)),
+                    "frame_lost (0x04) must NOT extend yunzhuo_last_rx watchdog timestamp"
                 );
             }
 
-            // Failsafe (0x08) packet is dropped without advancing or immediately wiping yunzhuo_last_rx
+            // Failsafe (0x08) packet zeroes stick velocities immediately without advancing or wiping yunzhuo_last_rx
             LinuxRemoteInputReader::apply_yunzhuo_channels(
                 &shared,
                 "/dev/yunzhuo",
@@ -1874,9 +1883,13 @@ mod linux_reader {
                     g.yunzhuo_pad.active,
                     "single failsafe packet must not immediately drop active link"
                 );
+                assert_eq!(g.yunzhuo_pad.lx, 0.0);
+                assert_eq!(g.yunzhuo_pad.ly, 0.0);
+                assert_eq!(g.yunzhuo_pad.rx, 0.0);
+                assert_eq!(g.yunzhuo_pad.ry, 0.0);
                 assert_eq!(
                     g.yunzhuo_last_rx,
-                    Some(t0 + Duration::from_millis(34)),
+                    Some(t0 + Duration::from_millis(20)),
                     "failsafe frame must neither advance nor wipe yunzhuo_last_rx"
                 );
             }
