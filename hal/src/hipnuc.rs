@@ -5,6 +5,7 @@ pub const SYNC1: u8 = 0x5A;
 pub const SYNC2: u8 = 0xA5;
 pub const HEADER_SIZE: usize = 6;
 pub const HI91_PAYLOAD_LEN: usize = 76;
+pub const MAX_HIPNUC_PAYLOAD_LEN: usize = 256;
 pub const STANDARD_GRAVITY_MPS2: f64 = 9.80665;
 
 /// Exact CRC16-CCITT (`poly = 0x1021`, `init = 0x0000`) matching `protoframe/lib/data.dart`.
@@ -45,6 +46,10 @@ pub struct ProtoframeStreamDecoder {
 }
 
 impl ProtoframeStreamDecoder {
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
     pub fn push_and_decode<F: FnMut(&[u8])>(&mut self, chunk: &[u8], mut on_payload: F) {
         self.buf.extend_from_slice(chunk);
         let mut start = 0usize;
@@ -58,7 +63,7 @@ impl ProtoframeStreamDecoder {
                 continue;
             }
             let len = u16::from_le_bytes([self.buf[start + 2], self.buf[start + 3]]) as usize;
-            if len > 65516 {
+            if len > MAX_HIPNUC_PAYLOAD_LEN {
                 start += 1;
                 continue;
             }
@@ -124,7 +129,17 @@ pub fn decode_hi91_payload(bytes: &[u8], monotonic_us: u64) -> Result<ImuState> 
     let qy = f32_at(68);
     let qz = f32_at(72);
 
+    if [ax, ay, az, gx, gy, gz, qw, qx, qy, qz]
+        .iter()
+        .any(|v| !v.is_finite())
+    {
+        bail!("Hi91 payload contains non-finite IMU values");
+    }
+
     let projected_gravity = rotate_unit_neg_z_by_quat(qw, qx, qy, qz);
+    if projected_gravity.iter().any(|v| !v.is_finite()) {
+        bail!("Hi91 payload produced non-finite projected_gravity");
+    }
     Ok(ImuState {
         gyro_rad_s: [gx, gy, gz],
         accel_m_s2: [ax, ay, az],

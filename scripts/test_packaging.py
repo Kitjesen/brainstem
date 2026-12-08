@@ -137,6 +137,43 @@ class TestBrainstemPackagers(unittest.TestCase):
             sums = (dist_dir / "SHA256SUMS.txt").read_text(encoding="utf-8")
             self.assertIn("doso-policy-thunder_flat_v1_0_0-v0.0.99.tar.gz", sums)
 
+    def test_standalone_policy_entries_support_map_and_string_model_forms(self) -> None:
+        import importlib.util
+
+        pkg_script = pathlib.Path(__file__).resolve().parent / "package_release.py"
+        spec = importlib.util.spec_from_file_location("package_release", pkg_script)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            map_dir = root / "map_pkg"
+            (map_dir / "sub").mkdir(parents=True)
+            (map_dir / "sub" / "net.onnx").write_bytes(b"ONNX-MAP")
+            (map_dir / "policy.yaml").write_text(
+                "name: map_pol\nmeta:\n  file: keep_me.txt\nmodel:\n  file: \"sub/net.onnx\"\n  step_dt_s: 0.02\n",
+                encoding="utf-8",
+            )
+            map_entries = dict((k, v) for k, v, _ in mod.build_standalone_policy_entries(map_dir))
+            map_yaml = map_entries["policy.yaml"].decode("utf-8")
+            self.assertIn('  file: keep_me.txt', map_yaml)
+            self.assertIn('  file: "model.onnx"', map_yaml)
+            self.assertEqual(map_entries["model.onnx"], b"ONNX-MAP")
+
+            str_dir = root / "str_pkg"
+            (str_dir / "models").mkdir(parents=True)
+            (str_dir / "models" / "short.onnx").write_bytes(b"ONNX-STR")
+            (str_dir / "policy.yaml").write_text(
+                "name: str_pol\nmeta:\n  file: keep_me.txt\nmodel: \"models/short.onnx\" # inline\n",
+                encoding="utf-8",
+            )
+            str_entries = dict((k, v) for k, v, _ in mod.build_standalone_policy_entries(str_dir))
+            str_yaml = str_entries["policy.yaml"].decode("utf-8")
+            self.assertIn('  file: keep_me.txt', str_yaml)
+            self.assertIn('model: "model.onnx"', str_yaml)
+            self.assertEqual(str_entries["model.onnx"], b"ONNX-STR")
+
 
 if __name__ == "__main__":
     unittest.main()

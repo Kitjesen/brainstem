@@ -1,8 +1,20 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static TMP_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_tmp_nonce() -> u128 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_NONCE_SEQ.fetch_add(1, Ordering::Relaxed) as u128;
+    nanos ^ (seq << 64)
+}
 
 use anyhow::{bail, Context, Result};
 use axum::body::Bytes;
@@ -65,6 +77,7 @@ struct HotDeployState {
     shared: Arc<SharedBrain>,
     cfg: Arc<HotDeployConfig>,
     signing_key: Option<Arc<Ed25519KeyPair>>,
+    persist_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,6 +169,7 @@ struct HealthCorePayload {
 struct HealthResponse {
     #[serde(flatten)]
     core: HealthCorePayload,
+    rt_alive: bool,
     battery_alert: &'static str,
     low_voltage_lockout: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -248,6 +262,7 @@ pub fn build_hot_deploy_router_with_config(
         shared,
         cfg: Arc::new(cfg),
         signing_key,
+        persist_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     Router::new()
@@ -290,6 +305,19 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+type JsonResponseTuple = (StatusCode, [(header::HeaderName, &'static str); 1], String);
+
+fn check_not_shutting_down(shared: &SharedBrain) -> Option<JsonResponseTuple> {
+    if shared.is_shutting_down() {
+        Some(json_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"ok":false,"error":"shutting down"}"#.to_string(),
+        ))
+    } else {
+        None
+    }
+}
+
 fn check_admin_auth(headers: &HeaderMap, cfg: &HotDeployConfig) -> Option<impl IntoResponse> {
     let expected = cfg.admin_token.as_deref()?;
     let provided = headers
@@ -330,15 +358,18 @@ fn sanitize_policy_dir_name(name: &str) -> Result<String> {
 fn normalize_persisted_manifest_yaml(raw_yaml: &str) -> Result<String> {
     let mut doc: serde_yaml::Value =
         serde_yaml::from_str(raw_yaml).context("failed parsing manifest YAML for persistence")?;
-    if let Some(model_map) = doc
+    if let Some(model_val) = doc
         .as_mapping_mut()
         .and_then(|m| m.get_mut(serde_yaml::Value::String("model".into())))
-        .and_then(|v| v.as_mapping_mut())
     {
-        model_map.insert(
-            serde_yaml::Value::String("file".into()),
-            serde_yaml::Value::String("model.onnx".into()),
-        );
+        if let Some(model_map) = model_val.as_mapping_mut() {
+            model_map.insert(
+                serde_yaml::Value::String("file".into()),
+                serde_yaml::Value::String("model.onnx".into()),
+            );
+        } else if model_val.is_string() {
+            *model_val = serde_yaml::Value::String("model.onnx".into());
+        }
     }
     let normalized = serde_yaml::to_string(&doc)
         .context("failed serializing normalized policy.yaml for persistence")?;
@@ -348,24 +379,25 @@ fn normalize_persisted_manifest_yaml(raw_yaml: &str) -> Result<String> {
     Ok(normalized)
 }
 
-/// Atomically persists `(policy.yaml, model.onnx, golden.json)` into `<packages_dir>/<name>/`
-/// via staging `.tmp` + rename, preserving the prior directory as `.<name>.prev`.
-fn persist_policy_package_atomic(
+struct StagedPolicyDir {
+    tmp_dir: PathBuf,
+    target_dir: PathBuf,
+    prev_dir: PathBuf,
+}
+
+fn stage_policy_package_atomic(
     packages_dir: &Path,
     policy_name: &str,
     manifest_yaml: &str,
     onnx_bytes: &[u8],
     golden_json: Option<&str>,
-) -> Result<PathBuf> {
+) -> Result<StagedPolicyDir> {
     let safe_name = sanitize_policy_dir_name(policy_name)?;
     let normalized_yaml = normalize_persisted_manifest_yaml(manifest_yaml)?;
     std::fs::create_dir_all(packages_dir)
         .with_context(|| format!("failed creating packages_dir {}", packages_dir.display()))?;
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nonce = next_tmp_nonce();
     let tmp_dir = packages_dir.join(format!(".{safe_name}.tmp.{}.{nonce}", std::process::id()));
     let target_dir = packages_dir.join(&safe_name);
     let prev_dir = packages_dir.join(format!(".{safe_name}.prev"));
@@ -384,6 +416,19 @@ fn persist_policy_package_atomic(
         return Err(err).context("failed staging hot-pushed policy package");
     }
 
+    Ok(StagedPolicyDir {
+        tmp_dir,
+        target_dir,
+        prev_dir,
+    })
+}
+
+fn promote_staged_policy_package(staged: StagedPolicyDir) -> Result<PathBuf> {
+    let StagedPolicyDir {
+        tmp_dir,
+        target_dir,
+        prev_dir,
+    } = staged;
     let mut backed_up = false;
     if target_dir.exists() {
         if prev_dir.exists() {
@@ -416,6 +461,24 @@ fn persist_policy_package_atomic(
     Ok(target_dir)
 }
 
+#[allow(dead_code)]
+fn persist_policy_package_atomic(
+    packages_dir: &Path,
+    policy_name: &str,
+    manifest_yaml: &str,
+    onnx_bytes: &[u8],
+    golden_json: Option<&str>,
+) -> Result<PathBuf> {
+    let staged = stage_policy_package_atomic(
+        packages_dir,
+        policy_name,
+        manifest_yaml,
+        onnx_bytes,
+        golden_json,
+    )?;
+    promote_staged_policy_package(staged)
+}
+
 fn persist_slot_bindings(
     packages_dir: &Path,
     slots: &BTreeMap<String, String>,
@@ -432,7 +495,11 @@ fn persist_slot_bindings(
         },
     };
     let payload = serde_json::to_vec_pretty(&bindings)?;
-    let tmp = packages_dir.join(format!(".doso_slots.tmp.{}", std::process::id()));
+    let tmp = packages_dir.join(format!(
+        ".doso_slots.tmp.{}.{}",
+        std::process::id(),
+        next_tmp_nonce()
+    ));
     let dst = packages_dir.join(SLOT_BINDINGS_FILE);
     std::fs::write(&tmp, payload)?;
     std::fs::rename(&tmp, &dst)?;
@@ -544,6 +611,9 @@ async fn handle_remote_delegation(
             return unauth.into_response();
         }
     }
+    if let Some(down) = check_not_shutting_down(&state.shared) {
+        return down.into_response();
+    }
     let req: RemoteDelegationRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -577,6 +647,9 @@ async fn handle_handstand(
 ) -> impl IntoResponse {
     if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
         return unauth.into_response();
+    }
+    if let Some(down) = check_not_shutting_down(&state.shared) {
+        return down.into_response();
     }
     let req: HandstandRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -647,6 +720,9 @@ async fn handle_broadjump_trigger(
     if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
         return unauth.into_response();
     }
+    if let Some(down) = check_not_shutting_down(&state.shared) {
+        return down.into_response();
+    }
     let req: BroadjumpTriggerRequest = if body.is_empty() {
         BroadjumpTriggerRequest::default()
     } else {
@@ -695,6 +771,9 @@ async fn handle_switch_profile(
     if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
         return unauth.into_response();
     }
+    if let Some(down) = check_not_shutting_down(&state.shared) {
+        return down.into_response();
+    }
     let req: SwitchProfileRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -706,6 +785,7 @@ async fn handle_switch_profile(
             .into_response();
         }
     };
+    let _persist_guard = state.persist_lock.lock().await;
     let (code, payload, persist_info) = {
         let mut guard = state
             .shared
@@ -747,14 +827,19 @@ async fn handle_switch_profile(
         }
     };
     if let (Some(pkg_root), Some((slots_snapshot, previous_slots_snapshot, active_after))) =
-        (&state.cfg.packages_dir, persist_info)
+        (state.cfg.packages_dir.clone(), persist_info)
     {
-        if let Err(err) = persist_slot_bindings(
-            pkg_root,
-            &slots_snapshot,
-            &previous_slots_snapshot,
-            &active_after,
-        ) {
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            persist_slot_bindings(
+                &pkg_root,
+                &slots_snapshot,
+                &previous_slots_snapshot,
+                &active_after,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("slot persist join failed: {e}")))
+        {
             warn!(error = %err, "Failed persisting slot bindings after profile switch");
         }
     }
@@ -790,6 +875,9 @@ async fn handle_jump_arm(
 ) -> impl IntoResponse {
     if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
         return unauth.into_response();
+    }
+    if let Some(down) = check_not_shutting_down(&state.shared) {
+        return down.into_response();
     }
     let req: JumpArmRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -842,6 +930,9 @@ async fn handle_jump_trigger(
     if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
         return unauth.into_response();
     }
+    if let Some(down) = check_not_shutting_down(&state.shared) {
+        return down.into_response();
+    }
     let (status_code, payload) = {
         let now = state.shared.now_us();
         let mut guard = state
@@ -880,6 +971,8 @@ async fn handle_jump_trigger(
 }
 
 async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse {
+    let rt_alive = state.shared.is_rt_alive(500_000);
+    let shutting_down = state.shared.is_shutting_down();
     let (core, battery_alert, low_voltage_lockout) = {
         let now = state.shared.now_us();
         let guard = state
@@ -891,7 +984,8 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
         let proprio = guard.latest_proprio();
         let active_profile = guard.policies.active_name().to_string();
         let strategy_ready = !active_profile.is_empty();
-        let brainstem_ready = strategy_ready && !st.critical_motor_fault;
+        let brainstem_ready =
+            strategy_ready && !st.critical_motor_fault && rt_alive && !shutting_down;
         let can_read_only = !guard.hal.tx_enabled();
         let uptime_s = state.shared.boot_instant.elapsed().as_secs();
         let online_mask = proprio.online_mask();
@@ -938,6 +1032,7 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
 
     let resp = HealthResponse {
         core,
+        rt_alive,
         battery_alert,
         low_voltage_lockout,
         zenoh_listen: state.cfg.zenoh_listen.clone(),
@@ -1013,6 +1108,9 @@ async fn handle_push_policy(
 ) -> impl IntoResponse {
     if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
         return unauth.into_response();
+    }
+    if let Some(down) = check_not_shutting_down(&state.shared) {
+        return down.into_response();
     }
 
     let t0 = Instant::now();
@@ -1170,13 +1268,14 @@ async fn handle_push_policy(
         }
     }
 
-    // 3. Persist verified package atomically to `<packages_dir>/<name>/` OFF-LOCK before registration.
-    let persisted_path: Option<String> = if let Some(pkg_root) = state.cfg.packages_dir.clone() {
+    // 3. Serialize disk + slot mutations cleanly via stage -> verify/activate -> promote.
+    let _persist_guard = state.persist_lock.lock().await;
+    let staged: Option<StagedPolicyDir> = if let Some(pkg_root) = state.cfg.packages_dir.clone() {
         let policy_name = pkg.report.name.clone();
         let manifest_yaml = req.manifest_yaml.clone();
         let golden_json = req.golden_json.clone();
-        let persist_res = tokio::task::spawn_blocking(move || {
-            persist_policy_package_atomic(
+        let stage_res = tokio::task::spawn_blocking(move || {
+            stage_policy_package_atomic(
                 &pkg_root,
                 &policy_name,
                 &manifest_yaml,
@@ -1185,8 +1284,8 @@ async fn handle_push_policy(
             )
         })
         .await;
-        match persist_res {
-            Ok(Ok(path)) => Some(path.display().to_string()),
+        match stage_res {
+            Ok(Ok(s)) => Some(s),
             Ok(Err(e)) => {
                 return json_resp(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1216,7 +1315,8 @@ async fn handle_push_policy(
         None
     };
 
-    // 4. Briefly re-acquire lock ONLY for atomic safety re-check + in-memory slot registration + optional activation.
+    // 4. Briefly acquire lock for safety re-check + in-memory registration + optional activation,
+    //    rolling back on activation failure and dropping displaced policies OFF-LOCK.
     let (report, active_after, slots_snapshot, previous_slots_snapshot) = {
         let now = state.shared.now_us();
         let mut guard = state
@@ -1226,6 +1326,10 @@ async fn handle_push_policy(
             .unwrap_or_else(|p| p.into_inner());
         if req.activate {
             if let Err(err_msg) = check_policy_activation_safety(&guard, now) {
+                drop(guard);
+                if let Some(s) = staged {
+                    let _ = std::fs::remove_dir_all(&s.tmp_dir);
+                }
                 return json_resp(
                     StatusCode::CONFLICT,
                     serde_json::json!({
@@ -1238,25 +1342,40 @@ async fn handle_push_policy(
                 .into_response();
             }
         }
-        let report = match guard.register_policy(pkg, req.slot.as_deref()) {
-            Ok(r) => r,
-            Err(e) => {
-                return json_resp(
-                    StatusCode::BAD_REQUEST,
-                    serde_json::json!({
-                        "ok": false,
-                        "stage": "register",
-                        "error": e.to_string()
-                    })
-                    .to_string(),
-                )
-                .into_response();
-            }
-        };
+        let (report, displaced_pkg) =
+            match guard.register_policy_returning_prev(pkg, req.slot.as_deref()) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    drop(guard);
+                    if let Some(s) = staged {
+                        let _ = std::fs::remove_dir_all(&s.tmp_dir);
+                    }
+                    return json_resp(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({
+                            "ok": false,
+                            "stage": "register",
+                            "error": e.to_string()
+                        })
+                        .to_string(),
+                    )
+                    .into_response();
+                }
+            };
 
         if req.activate {
             let target = req.slot.as_deref().unwrap_or(&report.name);
             if let Err(e) = guard.switch_profile(target) {
+                if let Some(s) = req.slot.as_deref() {
+                    let _ = guard.rollback_slot(s);
+                }
+                if let Some(prev) = displaced_pkg {
+                    let _ = guard.register_policy(prev, req.slot.as_deref());
+                }
+                drop(guard);
+                if let Some(s) = staged {
+                    let _ = std::fs::remove_dir_all(&s.tmp_dir);
+                }
                 return json_resp(
                     StatusCode::CONFLICT,
                     serde_json::json!({
@@ -1282,6 +1401,8 @@ async fn handle_push_policy(
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        drop(guard);
+        drop(displaced_pkg);
         (
             report,
             active_after,
@@ -1290,13 +1411,33 @@ async fn handle_push_policy(
         )
     };
 
-    if let Some(pkg_root) = &state.cfg.packages_dir {
-        if let Err(err) = persist_slot_bindings(
-            pkg_root,
-            &slots_snapshot,
-            &previous_slots_snapshot,
-            &active_after,
-        ) {
+    let persisted_path: Option<String> = match staged {
+        Some(s) => {
+            match tokio::task::spawn_blocking(move || promote_staged_policy_package(s)).await {
+                Ok(Ok(path)) => Some(path.display().to_string()),
+                Ok(Err(e)) => {
+                    warn!(error = %e, "Failed promoting staged hot-pushed policy package");
+                    None
+                }
+                Err(e) => {
+                    warn!(error = %e, "Promote worker join failed");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
+    if let Some(pkg_root) = state.cfg.packages_dir.clone() {
+        let slots_c = slots_snapshot.clone();
+        let prev_slots_c = previous_slots_snapshot.clone();
+        let active_c = active_after.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            persist_slot_bindings(&pkg_root, &slots_c, &prev_slots_c, &active_c)
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("slot persist join failed: {e}")))
+        {
             warn!(error = %err, "Failed persisting slot bindings after hot push");
         }
     }
@@ -1327,6 +1468,9 @@ async fn handle_rollback_policy(
     if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
         return unauth.into_response();
     }
+    if let Some(down) = check_not_shutting_down(&state.shared) {
+        return down.into_response();
+    }
 
     let req: RollbackRequest = match serde_yaml::from_slice(&body) {
         Ok(r) => r,
@@ -1338,12 +1482,22 @@ async fn handle_rollback_policy(
             .into_response();
         }
     };
+    let _persist_guard = state.persist_lock.lock().await;
     let (restored, active_after, slots_snapshot, previous_slots_snapshot) = {
+        let now = state.shared.now_us();
         let mut guard = state
             .shared
             .engine
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        if let Err(err_msg) = check_policy_activation_safety(&guard, now) {
+            return json_resp(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "ok": false, "stage": "safety_gate", "error": err_msg })
+                    .to_string(),
+            )
+            .into_response();
+        }
         match guard.rollback_slot(&req.slot) {
             Ok(restored) => {
                 let active_after = guard.policies.active_name().to_string();
@@ -1376,13 +1530,16 @@ async fn handle_rollback_policy(
         }
     };
 
-    if let Some(pkg_root) = &state.cfg.packages_dir {
-        if let Err(err) = persist_slot_bindings(
-            pkg_root,
-            &slots_snapshot,
-            &previous_slots_snapshot,
-            &active_after,
-        ) {
+    if let Some(pkg_root) = state.cfg.packages_dir.clone() {
+        let slots_c = slots_snapshot.clone();
+        let prev_slots_c = previous_slots_snapshot.clone();
+        let active_c = active_after.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            persist_slot_bindings(&pkg_root, &slots_c, &prev_slots_c, &active_c)
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("slot persist join failed: {e}")))
+        {
             warn!(error = %err, "Failed persisting slot bindings after rollback");
         }
     }

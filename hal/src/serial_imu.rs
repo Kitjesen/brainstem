@@ -52,10 +52,12 @@ impl ImuSerialState {
     /// until `IMU_STALE_TIMEOUT_US` elapses so a single USB hiccup does not trip motors.
     pub fn mark_disconnected(&mut self) {
         self.connected = false;
+        self.decoder.clear();
     }
 
     pub fn mark_connected(&mut self) {
         self.connected = true;
+        self.decoder.clear();
     }
 
     /// Streams an arbitrary serial byte chunk through `ProtoframeStreamDecoder` + `decode_hi91_payload`.
@@ -249,16 +251,29 @@ mod linux_reader {
             stop: Arc<AtomicBool>,
         ) {
             let mut buf = [0u8; 1024];
+            let mut reopen_warned = false;
             while !stop.load(Ordering::Relaxed) {
                 if fd < 0 {
                     thread::sleep(Duration::from_millis(200));
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Ok(new_fd) = Self::open_and_configure_tty(port_path, baud) {
-                        fd = new_fd;
-                        if let Ok(mut guard) = shared.lock() {
+                    match Self::open_and_configure_tty(port_path, baud) {
+                        Ok(new_fd) => {
+                            fd = new_fd;
+                            reopen_warned = false;
+                            let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                             guard.state.mark_connected();
+                        }
+                        Err(err) => {
+                            if !reopen_warned {
+                                reopen_warned = true;
+                                tracing::warn!(
+                                    port = port_path,
+                                    error = %err,
+                                    "Serial IMU TTY open/reopen failed; retrying in background"
+                                );
+                            }
                         }
                     }
                     continue;
@@ -294,11 +309,10 @@ mod linux_reader {
                     if n > 0 {
                         let now_inst = Instant::now();
                         let rel_us = now_inst.saturating_duration_since(boot).as_micros() as u64;
-                        if let Ok(mut guard) = shared.lock() {
-                            let decoded = guard.state.push_chunk(&buf[..n as usize], rel_us);
-                            if decoded > 0 {
-                                guard.last_rx_instant = Some(now_inst);
-                            }
+                        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        let decoded = guard.state.push_chunk(&buf[..n as usize], rel_us);
+                        if decoded > 0 {
+                            guard.last_rx_instant = Some(now_inst);
                         }
                     } else if n == 0 {
                         Self::disconnect_fd(&mut fd, &shared);
@@ -330,9 +344,8 @@ mod linux_reader {
                 }
                 *fd = -1;
             }
-            if let Ok(mut guard) = shared.lock() {
-                guard.state.mark_disconnected();
-            }
+            let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+            guard.state.mark_disconnected();
         }
     }
 

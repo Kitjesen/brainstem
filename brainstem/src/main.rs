@@ -743,7 +743,16 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         current_exe.as_deref(),
     );
 
-    // 2. Build shared unified customer-facing `doso.v1` BaseGatewayService in the SAME process!
+    // 2. Bind `:5052` BaseGateway gRPC and `:5054` Admin HTTP listeners FIRST so port
+    //    conflicts fail fast BEFORE mounting Zenoh/telemetry background tasks.
+    let prebound_gw_listener = if let Some(addr_str) = optional_listen_addr(&args.gateway_listen) {
+        Some(TcpListener::bind(addr_str).await?)
+    } else {
+        None
+    };
+    let admin_listener = TcpListener::bind(&args.admin_listen).await?;
+    let admin_addr = admin_listener.local_addr()?;
+
     let askme_cfg = args.askme_endpoint.as_ref().map(|ep| AskMeVoiceConfig {
         endpoint: ep.clone(),
         operator_id: args.askme_operator_id.clone(),
@@ -821,10 +830,7 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
     };
 
     // 2b. Optional legacy HTTP/2 gRPC BaseGateway (:5052) for smooth migration
-    let (gw_shutdown_tx, gw_handle) = if let Some(addr_str) =
-        optional_listen_addr(&args.gateway_listen)
-    {
-        let gw_listener = TcpListener::bind(addr_str).await?;
+    let (gw_shutdown_tx, gw_handle) = if let Some(gw_listener) = prebound_gw_listener {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let (gw_addr, handle) = spawn_base_gateway_on_listener(gw_service, gw_listener, rx).await?;
         info!(addr = %gw_addr, version = %resolved_version, "Unified doso.v1 legacy gRPC Base Gateway listening (compat)");
@@ -835,8 +841,6 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
     };
 
     // 3. Start <10s Zero-Restart Policy Hot-Deploy & `/health` HTTP API (:5054)
-    let admin_listener = TcpListener::bind(&args.admin_listen).await?;
-    let admin_addr = admin_listener.local_addr()?;
     let hot_cfg = HotDeployConfig {
         packages_dir: Some(args.packages_dir.clone()),
         admin_token: args.admin_token.clone(),
@@ -875,10 +879,28 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
     let shm_proprio_name = args.shm_proprio_name.clone();
     let shm_cmd_name = args.shm_cmd_name.clone();
     let (rt_ready_tx, rt_ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let (rt_exit_tx, mut rt_exit_rx) = tokio::sync::oneshot::channel::<()>();
+
+    struct RtExitGuard {
+        shared: Arc<SharedBrain>,
+        tx: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+    impl Drop for RtExitGuard {
+        fn drop(&mut self) {
+            self.shared.mark_rt_exited();
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
 
     let rt_handle = std::thread::Builder::new()
         .name(doso_brainstem::fatal_cleanup::RT_LOOP_THREAD_NAME.into())
         .spawn(move || {
+            let _rt_exit_guard = RtExitGuard {
+                shared: rt_shared.clone(),
+                tx: Some(rt_exit_tx),
+            };
             let mut shm_writer = if shm_enabled {
                 match ProprioRingWriter::open(&shm_proprio_name) {
                     Ok(w) => {
@@ -895,38 +917,57 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
             };
             let mut shm_cmd_reader: Option<ExternalCmdReader> = None;
             let mut last_shm_cmd_seq = 0u64;
+            let mut shm_session_id = String::new();
 
             pin_rt_thread_cpus_best_effort(&active_rt_cpus);
             lock_process_memory_best_effort();
+            rt_shared.mark_rt_tick(rt_shared.now_us());
             let _ = rt_ready_tx.send(());
 
             run_rt_loop_paced(&rt_stop, || {
                 let now_us = rt_shared.now_us();
+                rt_shared.mark_rt_tick(now_us);
                 let mut guard = rt_shared
                     .engine
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if shm_enabled && guard.external.active {
+                    let active_sid = guard.external.session_id.as_str();
                     if shm_cmd_reader.is_none() {
                         shm_cmd_reader = ExternalCmdReader::open(&shm_cmd_name).ok();
                     }
+                    if shm_session_id != active_sid {
+                        shm_session_id.clear();
+                        shm_session_id.push_str(active_sid);
+                        last_shm_cmd_seq = shm_cmd_reader
+                            .as_ref()
+                            .map(|reader| reader.write_seq())
+                            .unwrap_or(0);
+                    }
                     if let Some(reader) = &shm_cmd_reader {
+                        let expected_hash = doso_shm_ipc::fnv1a_64(shm_session_id.as_bytes());
                         if let Some((seq, cmd_payload)) = reader.read_latest(last_shm_cmd_seq) {
                             last_shm_cmd_seq = seq;
-                            let targets = std::array::from_fn(|i| MitTarget {
-                                q: cmd_payload.q[i],
-                                dq: cmd_payload.dq[i],
-                                kp: cmd_payload.kp[i],
-                                kd: cmd_payload.kd[i],
-                                tau: cmd_payload.tau[i],
-                            });
-                            let _ = guard.external_submit_frame(
-                                cmd_payload.sequence,
-                                MitCmd16(targets),
-                                now_us,
-                            );
+                            let age_us = doso_shm_ipc::monotonic_us()
+                                .saturating_sub(cmd_payload.monotonic_us);
+                            if cmd_payload.session_id_hash == expected_hash && age_us <= 200_000 {
+                                let targets = std::array::from_fn(|i| MitTarget {
+                                    q: cmd_payload.q[i],
+                                    dq: cmd_payload.dq[i],
+                                    kp: cmd_payload.kp[i],
+                                    kd: cmd_payload.kd[i],
+                                    tau: cmd_payload.tau[i],
+                                });
+                                let _ = guard.external_submit_frame(
+                                    cmd_payload.sequence,
+                                    MitCmd16(targets),
+                                    now_us,
+                                );
+                            }
                         }
                     }
+                } else {
+                    shm_session_id.clear();
                 }
                 guard.tick_200hz(now_us);
 
@@ -971,7 +1012,11 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
     // 5. Notify systemd READY=1 and start native Watchdog keepalive if running under Type=notify
     let mut watchdog = match watchdog_cfg {
         Some(cfg) => {
-            let wd = doso_brainstem::watchdog::SystemdWatchdog::start(cfg)?;
+            let wd_shared = shared.clone();
+            let wd = doso_brainstem::watchdog::SystemdWatchdog::start_with_liveness(
+                cfg,
+                Arc::new(move || wd_shared.is_rt_alive(500_000)),
+            )?;
             info!(
                 interval_ms = wd.interval().map(|d| d.as_millis() as u64),
                 "Systemd READY=1 notified and watchdog active"
@@ -981,7 +1026,11 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         None => None,
     };
 
-    let signal_name = doso_brainstem::fatal_cleanup::wait_for_shutdown_signal().await;
+    let signal_name = tokio::select! {
+        sig = doso_brainstem::fatal_cleanup::wait_for_shutdown_signal() => sig,
+        _ = &mut rt_exit_rx => "RT_LOOP_EXIT",
+    };
+    shared.begin_shutdown();
     info!(signal = signal_name, "Shutting down doso-brainstem...");
 
     // Deterministic shutdown order (total worst-case <= 13.5s < systemd TimeoutStopSec=15s):

@@ -19,6 +19,7 @@ action_decode:
 gains:
   kp: { hip: 100.0, thigh: 100.0, calf: 100.0 }
   kd: { hip: 5.0, thigh: 5.0, calf: 5.0, wheel: 1.0 }
+  stand_kd: { hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 5.0 }
 command_limits:
   vx_max: 1.5
   vy_max: 0.6

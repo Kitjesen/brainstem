@@ -1,7 +1,47 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use anyhow::{bail, Result};
 use doso_core::{JointVec16, MitCmd16, ProprioFrame, WalkCommand};
 use doso_policy::{LoadedPolicyPackage, PolicyEvalContext};
 use serde::{Deserialize, Serialize};
+
+static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Generates an opaque 128-bit hex session token (from OS entropy on Unix, mixed fallback elsewhere).
+pub(crate) fn generate_session_token(prefix: &str, now_us: u64) -> String {
+    let mut bytes = [0u8; 16];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut bytes).is_ok() {
+                return format!(
+                    "{prefix}-{:016x}{:016x}",
+                    u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                    u64::from_le_bytes(bytes[8..].try_into().unwrap())
+                );
+            }
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let a = splitmix64(now_us ^ nanos ^ seq);
+    let b = splitmix64(a ^ (seq.wrapping_mul(0xD6E8_FEB8_6659_FD93)));
+    bytes[..8].copy_from_slice(&a.to_le_bytes());
+    bytes[8..].copy_from_slice(&b.to_le_bytes());
+    format!("{prefix}-{a:016x}{b:016x}")
+}
 
 /// 1-to-1 discriminant match with `brainstem.api.v1.RecoveryPhase` in `recovery.proto`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,7 +195,7 @@ impl RecoveryRuntime {
         self.selected = true;
         self.phase = RecoveryPhase::Preparing;
         self.operation_id = op_id.to_string();
-        self.session_token = format!("rec-{now_us:x}");
+        self.session_token = generate_session_token("rec", now_us);
         self.expires_us = now_us + Self::LEASE_TIMEOUT_US;
         self.hold_pose = JointVec16::zero();
         self.lerp_start_pose = JointVec16::zero();
@@ -227,19 +267,29 @@ impl RecoveryRuntime {
         Ok(())
     }
 
-    pub fn cancel(&mut self, token: &str) -> Result<()> {
+    pub fn verify_token(&self, token: &str) -> Result<()> {
         if !self.selected || token.is_empty() || token != self.session_token {
             bail!("Recovery session mismatch");
         }
+        Ok(())
+    }
+
+    pub fn abort_to_failed(&mut self, motor_disable_confirmed: bool) {
+        if self.selected {
+            self.phase = RecoveryPhase::Failed;
+            self.motor_disable_confirmed = motor_disable_confirmed;
+        }
+    }
+
+    pub fn cancel(&mut self, token: &str) -> Result<()> {
+        self.verify_token(token)?;
         self.phase = RecoveryPhase::Failed;
         self.motor_disable_confirmed = true;
         Ok(())
     }
 
     pub fn exit(&mut self, token: &str) -> Result<()> {
-        if !self.selected || token.is_empty() || token != self.session_token {
-            bail!("Recovery session mismatch");
-        }
+        self.verify_token(token)?;
         self.force_abort();
         Ok(())
     }

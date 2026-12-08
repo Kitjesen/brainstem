@@ -161,7 +161,7 @@ gains:
         &std::fs::read_to_string(root.join("thunder_height_v1_0_0/policy.yaml")).unwrap(),
     )
     .unwrap();
-    assert_eq!(th3f11_m.gains.stand_kd[12], 1.0);
+    assert_eq!(th3f11_m.gains.stand_kd[12], 5.0);
     assert!(!th3f11_m.action_decode.force_zero_wheel_on_stop);
     assert_eq!(th3f11_m.action_decode.raw_clip, Some([-100.0, 100.0]));
     assert_eq!(th3f11_m.command_limits.vx_max, 1.5);

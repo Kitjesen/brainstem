@@ -147,7 +147,7 @@ impl ControlArbiter {
             self.rejected_count += 1;
             return Err("lease_missing");
         }
-        if seq == 0 || seq <= self.last_sequence {
+        if seq == 0 || seq == u64::MAX || seq <= self.last_sequence {
             self.rejected_count += 1;
             return Err("sequence_violation");
         }
@@ -157,14 +157,18 @@ impl ControlArbiter {
         Ok(())
     }
 
-    pub fn release_grpc(&mut self, caller_id: &str) {
-        if self.owner == ControlOwner::Grpc && (caller_id.is_empty() || self.owner_id == caller_id)
-        {
+    pub fn release_grpc(&mut self, caller_id: &str) -> bool {
+        if caller_id.is_empty() {
+            return false;
+        }
+        if self.owner == ControlOwner::Grpc && self.owner_id == caller_id {
             self.owner = ControlOwner::None;
             self.owner_id.clear();
             self.lease_expires_us = 0;
             self.last_sequence = 0;
+            return true;
         }
+        false
     }
 
     pub fn force_revoke(&mut self) {

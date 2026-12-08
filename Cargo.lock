@@ -773,6 +773,7 @@ dependencies = [
  "doso-hal",
  "doso-policy",
  "doso-safety",
+ "libc",
  "serde",
  "serde_yaml",
  "tokio",

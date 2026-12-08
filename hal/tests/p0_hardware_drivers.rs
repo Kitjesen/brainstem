@@ -1243,7 +1243,8 @@ fn type21_overvoltage_survives_interleaved_type2_and_clears_after_hold_or_clear_
     assert_eq!(core.joints()[idx].error_bits, 0x40);
     assert!(core.joints()[idx].online);
 
-    // Interleaved clean Type-2 feedback within the 100ms hold window preserves Type-21 overVoltage.
+    // Interleaved clean Type-2 feedback within the 250ms hold window preserves Type-21 overVoltage
+    // and keeps error_bits folded via fault_bits_to_error_u8.
     let clean_type2 = RsDataFrame {
         mode: 0x02,
         data2: (2u16 << 14) | 4,
@@ -1253,15 +1254,15 @@ fn type21_overvoltage_survives_interleaved_type2_and_clears_after_hold_or_clear_
     .to_can_frame();
     core.ingest_rx_frame(LegId::Fr, clean_type2, 150_000);
     assert_eq!(core.joints()[idx].fault_bits, ROBSTRIDE_FAULT_OVERVOLTAGE);
-    assert_eq!(core.joints()[idx].error_bits, 0);
+    assert_eq!(core.joints()[idx].error_bits, 0x40);
 
-    // Clean Type-2 feedback strictly after the 100ms hold window clears fault_bits automatically.
-    core.ingest_rx_frame(LegId::Fr, clean_type2, 250_000);
+    // Clean Type-2 feedback strictly after the 250ms hold window clears fault_bits and folded error_bits.
+    core.ingest_rx_frame(LegId::Fr, clean_type2, 360_000);
     assert_eq!(core.joints()[idx].fault_bits, 0);
     assert_eq!(core.joints()[idx].error_bits, 0);
 
     // Re-trigger overVoltage, verify disable_motors(false) keeps it and disable_motors(true) clears immediately.
-    core.ingest_rx_frame(LegId::Fr, ov_rx, 300_000);
+    core.ingest_rx_frame(LegId::Fr, ov_rx, 400_000);
     assert_eq!(core.joints()[idx].fault_bits, ROBSTRIDE_FAULT_OVERVOLTAGE);
     core.disable_motors(false).unwrap();
     assert_eq!(core.joints()[idx].fault_bits, ROBSTRIDE_FAULT_OVERVOLTAGE);
@@ -1375,4 +1376,123 @@ fn imu_disconnect_rides_through_stale_budget_and_xbox_lt_keeps_full_scale() {
     let pad = mapper.sample(2_000);
     assert!(pad.lt);
     assert!((pad.ly - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn hipnuc_decoder_rejects_oversized_and_nan_payloads_and_clears_buffer() {
+    use doso_hal::hipnuc::{
+        decode_hi91_payload, encode_protoframe, ProtoframeStreamDecoder, HI91_PAYLOAD_LEN,
+        MAX_HIPNUC_PAYLOAD_LEN,
+    };
+
+    // Oversized length header (> MAX_HIPNUC_PAYLOAD_LEN = 256) must be skipped instead of stalling 65KB.
+    let mut dec = ProtoframeStreamDecoder::default();
+    let bad_len = (MAX_HIPNUC_PAYLOAD_LEN as u16) + 1;
+    let mut stream = vec![
+        0x5A,
+        0xA5,
+        (bad_len & 0xFF) as u8,
+        (bad_len >> 8) as u8,
+        0,
+        0,
+    ];
+    let good = encode_protoframe(&[0u8; HI91_PAYLOAD_LEN]);
+    stream.extend_from_slice(&good);
+    let mut payloads = Vec::new();
+    dec.push_and_decode(&stream, |p| payloads.push(p.to_vec()));
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0].len(), HI91_PAYLOAD_LEN);
+
+    // Partial frame followed by clear() must not bleed across reconnects.
+    dec.push_and_decode(&[0x5A, 0xA5, 0x4C, 0x00, 0x00], |_| {});
+    dec.clear();
+    let mut after_clear = 0;
+    dec.push_and_decode(&good, |_| after_clear += 1);
+    assert_eq!(after_clear, 1);
+
+    // Non-finite Hi91 float fields must fail decode instead of propagating NaN/Inf.
+    let mut nan_payload = [0u8; HI91_PAYLOAD_LEN];
+    nan_payload[60..64].copy_from_slice(&1.0_f32.to_le_bytes());
+    assert!(decode_hi91_payload(&nan_payload, 10_000).is_ok());
+    nan_payload[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(decode_hi91_payload(&nan_payload, 20_000).is_err());
+    nan_payload[12..16].copy_from_slice(&0.0_f32.to_le_bytes());
+    nan_payload[64..68].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    assert!(decode_hi91_payload(&nan_payload, 30_000).is_err());
+}
+
+#[test]
+fn socketcan_preserves_faults_while_enabled_merges_error_bits_and_retries_stale_enable() {
+    let make_motion = |can_id: u8, status_code: u8, error_bits: u8| {
+        make_motion_report_frame(can_id, status_code, error_bits)
+    };
+    let make_fault = |can_id: u8, fault_bits: u32| {
+        let mut data1 = [0u8; 8];
+        data1[0..4].copy_from_slice(&fault_bits.to_le_bytes());
+        RsDataFrame {
+            mode: 0x15,
+            data2: u16::from(can_id),
+            can_id: DEFAULT_HOST_ID,
+            data1,
+        }
+        .to_can_frame()
+    };
+
+    let (mut core, _) = SocketCanCore::new(true).unwrap();
+    for idx in 0..NUM_JOINTS {
+        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+        core.ingest_rx_frame(leg, make_motion(can_id, 0, 0), 10_000);
+    }
+    let _ = core.enable_motors().unwrap();
+
+    // Type-21 overvoltage fault must merge into error_bits and stay held if Type-2 drops to status_code=0 while enabled.
+    let (leg0, cid0) = flat_index_to_leg_can(0).unwrap();
+    core.ingest_rx_frame(leg0, make_fault(cid0, ROBSTRIDE_FAULT_OVERVOLTAGE), 20_000);
+    core.ingest_rx_frame(leg0, make_motion(cid0, 0, 0), 500_000);
+    let p_enabled = core.sample_proprio_step(500_000, |_| {});
+    assert_eq!(p_enabled.joints[0].fault_bits, ROBSTRIDE_FAULT_OVERVOLTAGE);
+    assert_ne!(
+        p_enabled.joints[0].error_bits & fault_bits_to_error_u8(ROBSTRIDE_FAULT_OVERVOLTAGE),
+        0
+    );
+
+    // Calling disable_motors while enabled even if status_code==0 must keep pending via was_enabled,
+    // preserve clear_errors=true across subsequent disable(false), and clear fault_bits past 250ms once disabled.
+    core.disable_motors(true).unwrap();
+    assert!(core.disable_pending());
+    core.disable_motors(false).unwrap();
+    core.ingest_rx_frame(leg0, make_fault(cid0, ROBSTRIDE_FAULT_OVERVOLTAGE), 510_000);
+    core.ingest_rx_frame(leg0, make_motion(cid0, 0, 0), 650_000); // within 250ms hold -> preserved
+    assert_eq!(
+        core.sample_proprio_step(650_000, |_| {}).joints[0].fault_bits,
+        ROBSTRIDE_FAULT_OVERVOLTAGE
+    );
+    core.ingest_rx_frame(leg0, make_motion(cid0, 0, 0), 800_000); // past 250ms while disabled -> clears
+    assert_eq!(
+        core.sample_proprio_step(800_000, |_| {}).joints[0].fault_bits,
+        0
+    );
+
+    // After disable_pending completes, an online joint spuriously reporting status_code=2 gets throttled 50ms disable retries.
+    for idx in 1..NUM_JOINTS {
+        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+        core.ingest_rx_frame(leg, make_motion(can_id, 0, 0), 805_000);
+    }
+    let _ = core.sample_proprio_step(805_000, |_| {});
+    assert!(!core.disable_pending());
+    assert!(core.motor_disable_confirmed());
+
+    core.ingest_rx_frame(leg0, make_motion(cid0, 2, 0), 810_000);
+    let mut tx1 = Vec::new();
+    core.sample_proprio_step(810_000, |f| tx1.push(f));
+    let expected_dis = RsEvent::disable(cid0, false).encode().unwrap();
+    assert!(tx1.iter().any(|f| f.leg == leg0 && f.frame == expected_dis));
+
+    let mut tx2 = Vec::new();
+    core.sample_proprio_step(820_000, |f| tx2.push(f));
+    assert!(!tx2.iter().any(|f| f.leg == leg0 && f.frame == expected_dis));
+
+    let mut tx3 = Vec::new();
+    core.sample_proprio_step(865_000, |f| tx3.push(f));
+    assert!(tx3.iter().any(|f| f.leg == leg0 && f.frame == expected_dis));
 }

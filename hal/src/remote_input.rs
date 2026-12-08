@@ -818,13 +818,35 @@ mod linux_reader {
         ) -> bool {
             let mut decoded = false;
             while self.sbus_buf.len() >= STANDARD_SBUS_FRAME_SIZE {
+                if !self.locked && self.sbus_buf.len() < 2 * STANDARD_SBUS_FRAME_SIZE {
+                    break;
+                }
                 if self.sbus_buf[0] != SUBS_SYNC {
                     self.sbus_buf.remove(0);
                     continue;
                 }
-                let mut raw25 = [0u8; STANDARD_SBUS_FRAME_SIZE];
-                raw25.copy_from_slice(&self.sbus_buf[..STANDARD_SBUS_FRAME_SIZE]);
-                if let Some((channels, flags)) = decode_standard_sbus_frame(&raw25) {
+                let mut raw1 = [0u8; STANDARD_SBUS_FRAME_SIZE];
+                raw1.copy_from_slice(&self.sbus_buf[..STANDARD_SBUS_FRAME_SIZE]);
+                if !self.locked {
+                    let mut raw2 = [0u8; STANDARD_SBUS_FRAME_SIZE];
+                    raw2.copy_from_slice(
+                        &self.sbus_buf[STANDARD_SBUS_FRAME_SIZE..2 * STANDARD_SBUS_FRAME_SIZE],
+                    );
+                    if let (Some((ch1, fl1)), Some((ch2, fl2))) = (
+                        decode_standard_sbus_frame(&raw1),
+                        decode_standard_sbus_frame(&raw2),
+                    ) {
+                        self.sbus_buf.drain(..2 * STANDARD_SBUS_FRAME_SIZE);
+                        self.locked = true;
+                        on_frame(&ch1, fl1, YunZhuoWireProtocol::Sbus100k8E2);
+                        on_frame(&ch2, fl2, YunZhuoWireProtocol::Sbus100k8E2);
+                        decoded = true;
+                        continue;
+                    }
+                    self.sbus_buf.remove(0);
+                    continue;
+                }
+                if let Some((channels, flags)) = decode_standard_sbus_frame(&raw1) {
                     self.sbus_buf.drain(..STANDARD_SBUS_FRAME_SIZE);
                     on_frame(&channels, flags, YunZhuoWireProtocol::Sbus100k8E2);
                     decoded = true;
@@ -968,12 +990,17 @@ mod linux_reader {
             let worker_shared = Arc::clone(&shared);
             let worker_stop = Arc::clone(&stop_flag);
 
-            let handle = thread::Builder::new()
-                .name("doso-remote-rx".into())
-                .spawn(move || {
+            let handle = match thread::Builder::new().name("doso-remote-rx".into()).spawn(
+                move || {
                     Self::reader_loop(serial_port, preferred_js_dev, worker_shared, worker_stop);
-                })
-                .ok();
+                },
+            ) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to spawn doso-remote-rx reader thread");
+                    None
+                }
+            };
 
             Self {
                 shared,
@@ -985,31 +1012,31 @@ mod linux_reader {
         pub fn live_status(&self) -> YunZhuoLiveStatus {
             self.shared
                 .lock()
-                .map(|g| g.live_status.clone())
-                .unwrap_or_default()
+                .unwrap_or_else(|p| p.into_inner())
+                .live_status
+                .clone()
         }
 
         /// Mirrors current HAL motor-enable state into the YunZhuo reader so sticks and L1/L2/R1
         /// work seamlessly when motors are enabled via App gRPC while physical `H` remains low.
         pub fn set_motors_enabled(&self, enabled: bool) {
-            if let Ok(mut guard) = self.shared.lock() {
-                if guard.externally_enabled == enabled {
-                    return;
-                }
-                guard.externally_enabled = enabled;
-                if !enabled && !guard.live_status.h {
-                    guard.yunzhuo_machine.disarm_directions();
-                    guard.yunzhuo_pad.lx = 0.0;
-                    guard.yunzhuo_pad.ly = 0.0;
-                    guard.yunzhuo_pad.rx = 0.0;
-                    guard.yunzhuo_pad.ry = 0.0;
-                    guard.pending_l1 = false;
-                    guard.pending_l2 = false;
-                    guard.pending_r1 = false;
-                    guard.pending_r2 = false;
-                    guard.unarmed_warned = false;
-                    guard.live_status.direction_armed = false;
-                }
+            let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.externally_enabled == enabled {
+                return;
+            }
+            guard.externally_enabled = enabled;
+            if !enabled && !guard.live_status.h {
+                guard.yunzhuo_machine.disarm_directions();
+                guard.yunzhuo_pad.lx = 0.0;
+                guard.yunzhuo_pad.ly = 0.0;
+                guard.yunzhuo_pad.rx = 0.0;
+                guard.yunzhuo_pad.ry = 0.0;
+                guard.pending_l1 = false;
+                guard.pending_l2 = false;
+                guard.pending_r1 = false;
+                guard.pending_r2 = false;
+                guard.unarmed_warned = false;
+                guard.live_status.direction_armed = false;
             }
         }
 
@@ -1185,7 +1212,8 @@ mod linux_reader {
                 reason,
                 "YunZhuo serial port disconnected; waiting to reopen"
             );
-            if let Ok(mut guard) = shared.lock() {
+            {
+                let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                 guard.live_status.serial_open = false;
                 guard.live_status.protocol = None;
                 guard.live_status.last_error = Some(reason.to_string());
@@ -1227,7 +1255,9 @@ mod linux_reader {
                                         "YunZhuo serial device not found; waiting for udev/hotplug"
                                     );
                                     last_serial_err = Some(msg.clone());
-                                    if let Ok(mut guard) = shared.lock() {
+                                    {
+                                        let mut guard =
+                                            shared.lock().unwrap_or_else(|p| p.into_inner());
                                         guard.live_status.serial_open = false;
                                         guard.live_status.last_error = Some(msg);
                                     }
@@ -1243,7 +1273,9 @@ mod linux_reader {
                                             mode = preferred_mode.label(),
                                             "YunZhuo serial port opened (DTR asserted)"
                                         );
-                                        if let Ok(mut guard) = shared.lock() {
+                                        {
+                                            let mut guard =
+                                                shared.lock().unwrap_or_else(|p| p.into_inner());
                                             guard.live_status.serial_open = true;
                                             guard.live_status.protocol = None;
                                             guard.live_status.last_error = None;
@@ -1261,7 +1293,10 @@ mod linux_reader {
                                                 "Failed to open YunZhuo serial port (check dialout permissions or udev rule)"
                                             );
                                             last_serial_err = Some(msg.clone());
-                                            if let Ok(mut guard) = shared.lock() {
+                                            {
+                                                let mut guard = shared
+                                                    .lock()
+                                                    .unwrap_or_else(|p| p.into_inner());
                                                 guard.live_status.serial_open = false;
                                                 guard.live_status.last_error = Some(msg);
                                             }
@@ -1279,7 +1314,8 @@ mod linux_reader {
                                 device = opened_path.as_deref().unwrap_or(&preferred_js_dev),
                                 "Linux joystick connected"
                             );
-                            if let Ok(mut guard) = shared.lock() {
+                            {
+                                let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                                 let rel_us = guard.boot.elapsed().as_micros() as u64;
                                 guard.js_mapper.mark_connected(rel_us);
                             }
@@ -1392,7 +1428,9 @@ mod linux_reader {
                             };
                             if n >= LinuxJsEvent::SIZE as isize {
                                 let count = (n as usize) / LinuxJsEvent::SIZE;
-                                if let Ok(mut guard) = shared.lock() {
+                                {
+                                    let mut guard =
+                                        shared.lock().unwrap_or_else(|p| p.into_inner());
                                     let rel_us = guard.boot.elapsed().as_micros() as u64;
                                     for i in 0..count {
                                         let off = i * LinuxJsEvent::SIZE;
@@ -1404,6 +1442,9 @@ mod linux_reader {
                                         );
                                     }
                                 }
+                            } else if n == 0 {
+                                Self::disconnect_js(&mut js_fd, &shared);
+                                break;
                             } else if n < 0 {
                                 let errno = std::io::Error::last_os_error().raw_os_error();
                                 if errno == Some(libc::EAGAIN)
@@ -1438,7 +1479,8 @@ mod linux_reader {
             channels: &[u16; 16],
             flags: u8,
         ) {
-            if let Ok(mut guard) = shared.lock() {
+            {
+                let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                 let rel_us = now_inst.saturating_duration_since(guard.boot).as_micros() as u64;
                 let yz = YunZhuoState::from_channels(channels, flags);
                 guard.live_status.protocol = Some(protocol);
@@ -1564,7 +1606,8 @@ mod linux_reader {
                 *js_fd = -1;
             }
             tracing::warn!("Linux joystick disconnected");
-            if let Ok(mut guard) = shared.lock() {
+            {
+                let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                 guard.js_mapper.mark_disconnected();
             }
         }
@@ -1716,10 +1759,24 @@ mod linux_reader {
                 }),
                 None
             );
+            assert!(
+                !probe.locked,
+                "single 25B SBUS frame must not lock before 2 consecutive aligned frames"
+            );
+            assert!(frames.is_empty());
+
+            assert_eq!(
+                probe.feed(&sbus_frame, t1 + Duration::from_millis(34), |ch, fl, p| {
+                    frames.push((*ch, fl, p))
+                }),
+                None
+            );
             assert!(probe.locked);
-            assert_eq!(frames.len(), 1);
+            assert_eq!(frames.len(), 2);
             assert_eq!(frames[0].0, expected);
             assert_eq!(frames[0].2, YunZhuoWireProtocol::Sbus100k8E2);
+            assert_eq!(frames[1].0, expected);
+            assert_eq!(frames[1].2, YunZhuoWireProtocol::Sbus100k8E2);
 
             let t2 = t1 + Duration::from_millis(40);
             assert_eq!(

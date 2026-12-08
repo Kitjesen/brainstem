@@ -902,9 +902,9 @@ async fn single_process_rust_brainstem_native_zenoh_e2e_with_200hz_broadcast() {
     use prost::Message as _;
 
     let mut engine = BrainEngine::new(
-        Box::new(BenchNullHal::new(false)),
+        Box::new(BenchNullHal::new(true)),
         SafetyConfig {
-            allow_motor_enable: false,
+            allow_motor_enable: true,
             ..SafetyConfig::default()
         },
     );
@@ -1087,7 +1087,46 @@ async fn single_process_rust_brainstem_native_zenoh_e2e_with_200hz_broadcast() {
     drop(imu_stream);
     drop(joints_stream);
 
-    // 8. Live Teleop bidi stream over Zenoh
+    // 8. Live Teleop bidi stream over Zenoh: rejected when Grounded, accepted once Standing.
+    let mut teleop_grounded = robot.motion().claim_control(None).await.unwrap();
+    let grounded_ack = teleop_grounded
+        .send_velocity(
+            doso_sdk::TeleopVelocity {
+                vx_m_s: 0.5,
+                vy_m_s: 0.0,
+                yaw_rad_s: 0.1,
+                deadman: true,
+                manual_mode: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !grounded_ack.accepted,
+        "Teleop velocity while Grounded must be rejected"
+    );
+    let _ = teleop_grounded.release_control(None).await;
+
+    robot.motion().enable_motors(None).await.unwrap();
+    robot.motion().stand_up(None).await.unwrap();
+    let stand_deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if shared
+            .lock_engine()
+            .status_snapshot(shared.now_us())
+            .fsm_state
+            == doso_core::FsmState::Standing
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < stand_deadline,
+            "robot failed to reach Standing within 6s"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
     let mut teleop = robot.motion().claim_control(None).await.unwrap();
     let ack = teleop
         .send_velocity(
@@ -1102,7 +1141,7 @@ async fn single_process_rust_brainstem_native_zenoh_e2e_with_200hz_broadcast() {
         )
         .await
         .unwrap();
-    assert!(ack.accepted);
+    assert!(ack.accepted, "teleop send_velocity rejected: {ack:?}");
     assert!(teleop.release_control(None).await.unwrap().accepted);
 
     drop(robot);
@@ -1713,7 +1752,16 @@ async fn grpc_external_control_enforces_session_token() {
         .unwrap()
         .into_inner();
     let tok = enter_rep.session_token;
-    assert_eq!(tok, "ext-e2e-1");
+    assert_eq!(enter_rep.session_id, "ext-e2e-1");
+    assert!(!tok.is_empty() && tok != enter_rep.session_id);
+
+    let pub_id_spoof = rpc::ExternalSession {
+        session_token: enter_rep.session_id.clone(),
+    };
+    assert_eq!(
+        ext.enable(pub_id_spoof).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
 
     let bad = rpc::ExternalSession {
         session_token: "wrong-token".into(),
@@ -1746,13 +1794,156 @@ async fn grpc_external_control_enforces_session_token() {
     let err = ctrl_stream.message().await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::PermissionDenied);
 
-    // Valid token enables motors and cleanly exits.
-    let good = rpc::ExternalSession { session_token: tok };
+    // Valid token allows 0-target heartbeat frame and rejects partial target vectors (e.g. len=3).
+    let good = rpc::ExternalSession {
+        session_token: tok.clone(),
+    };
     let enabled = ext.enable(good.clone()).await.unwrap().into_inner();
     assert!(enabled.motor_output_enabled);
+    let partial_stream = tokio_stream::iter(vec![
+        rpc::ExternalFrame {
+            session_token: tok.clone(),
+            sequence: 1,
+            targets: Vec::new(),
+            input_window: 0,
+        },
+        rpc::ExternalFrame {
+            session_token: tok,
+            sequence: 2,
+            targets: vec![rpc::ExternalJointCommand::default(); 3],
+            input_window: 0,
+        },
+    ]);
+    let mut partial_ctrl = ext.control(partial_stream).await.unwrap().into_inner();
+    let hb_ack = partial_ctrl.message().await.unwrap().unwrap();
+    assert!(hb_ack.active);
+    let partial_err = partial_ctrl.message().await.unwrap_err();
+    assert_eq!(partial_err.code(), tonic::Code::InvalidArgument);
+
     let exited = ext.exit(good).await.unwrap().into_inner();
     assert!(!exited.selected);
     assert!(!exited.motor_output_enabled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_exposes_rt_alive_and_shutdown_returns_503_on_mutations() {
+    let mut engine = BrainEngine::new(Box::new(BenchNullHal::new(false)), SafetyConfig::default());
+    preload_packages(&mut engine, &packages_root()).expect("preload packages");
+    let shared = Arc::new(SharedBrain::new(engine));
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let router = build_hot_deploy_router(shared.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(admin_listener, router).await;
+    });
+
+    shared.mark_rt_tick(shared.now_us());
+    let (code, body) = admin_http("GET", admin_addr, "/health", None).await;
+    assert_eq!(code, 200);
+    let health: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(health["rt_alive"], true);
+
+    shared.begin_shutdown();
+    let (mut_code, _) = admin_http(
+        "POST",
+        admin_addr,
+        "/v1/policies/switch",
+        Some(r#"{"target":"flat"}"#),
+    )
+    .await;
+    assert_eq!(mut_code, 503);
+
+    shared.mark_rt_exited();
+    let (down_code, down_body) = admin_http("GET", admin_addr, "/health", None).await;
+    assert_eq!(down_code, 503);
+    let down_health: serde_json::Value = serde_json::from_str(&down_body).unwrap();
+    assert_eq!(down_health["rt_alive"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn walk_checked_rejects_nan_and_grounded_and_release_verifies_token() {
+    let mut engine = BrainEngine::new(Box::new(BenchNullHal::new(false)), SafetyConfig::default());
+    preload_packages(&mut engine, &packages_root()).expect("preload packages");
+    let shared = Arc::new(SharedBrain::new(engine));
+    let bs_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bs_addr = bs_listener.local_addr().unwrap();
+    let bs_svc = Arc::new(BrainstemGrpcServer {
+        shared: shared.clone(),
+    });
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(RobotControlServer::from_arc(bs_svc))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(bs_listener))
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut ctrl = RobotControlClient::connect(format!("http://{bs_addr}"))
+        .await
+        .unwrap();
+    let lease = ctrl
+        .acquire_control(rpc::AcquireControlRequest {
+            client_id: "owner-1".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(lease.accepted);
+
+    // Wrong caller token cannot release_control.
+    let bad_rel = ctrl
+        .release_control(rpc::ControlLeaseRequest {
+            token: "wrong-caller".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(bad_rel.grpc_lease_active);
+
+    // Non-finite velocity -> InvalidVector (1).
+    let nan_ack = ctrl
+        .walk_checked(rpc::WalkRequest {
+            token: lease.token.clone(),
+            sequence: 1,
+            direction: Some(rpc::Vector3 {
+                x: f64::NAN,
+                y: 0.0,
+                z: 0.0,
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!nan_ack.accepted);
+    assert_eq!(
+        nan_ack.reason,
+        rpc::CommandRejectReason::InvalidVector as i32
+    );
+
+    // Valid finite non-zero walk in Grounded -> FsmNotReady (3).
+    let fsm_ack = ctrl
+        .walk_checked(rpc::WalkRequest {
+            token: lease.token.clone(),
+            sequence: 2,
+            direction: Some(rpc::Vector3 {
+                x: 0.2,
+                y: 0.0,
+                z: 0.0,
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!fsm_ack.accepted);
+    assert_eq!(fsm_ack.reason, rpc::CommandRejectReason::FsmNotReady as i32);
+
+    // True owner releases control.
+    let ok_rel = ctrl
+        .release_control(rpc::ControlLeaseRequest { token: lease.token })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!ok_rel.grpc_lease_active);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

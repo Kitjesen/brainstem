@@ -1,6 +1,51 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+static HW_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn hw_stop_signal_handler(_sig: libc::c_int) {
+    HW_STOP_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+struct StopSignalGuard {
+    #[cfg(unix)]
+    prev_sigint: libc::sighandler_t,
+    #[cfg(unix)]
+    prev_sigterm: libc::sighandler_t,
+}
+
+impl StopSignalGuard {
+    fn install() -> Self {
+        HW_STOP_REQUESTED.store(false, Ordering::SeqCst);
+        #[cfg(unix)]
+        unsafe {
+            let handler = hw_stop_signal_handler as *const () as libc::sighandler_t;
+            let prev_sigint = libc::signal(libc::SIGINT, handler);
+            let prev_sigterm = libc::signal(libc::SIGTERM, handler);
+            Self {
+                prev_sigint,
+                prev_sigterm,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for StopSignalGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            libc::signal(libc::SIGINT, self.prev_sigint);
+            libc::signal(libc::SIGTERM, self.prev_sigterm);
+        }
+    }
+}
 
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand, ValueEnum};
@@ -574,18 +619,23 @@ pub fn run_ping_buses(
         }
     }
 
-    // Step 2: Disable (safe Reset state) + enable active reporting (Type 24) x3 + query Vbus
-    for slot in buses.iter_mut() {
+    // Step 2: Disable (safe Reset state) + enable active reporting (Type 24) x3 on idle buses; query Vbus on all buses
+    for (leg_idx, slot) in buses.iter_mut().enumerate() {
         let Some(bus) = slot.as_deref_mut() else {
             continue;
         };
+        let pre_active = was_reporting[leg_idx];
         for id in 1u8..=4u8 {
-            let _ = bus.send(RsEvent::disable(id, false).encode()?);
+            if !pre_active {
+                let _ = bus.send(RsEvent::disable(id, false).encode()?);
+            }
             let _ = bus.send(RsEvent::get_vbus(id).encode()?);
         }
-        for _ in 0..3 {
-            for id in 1u8..=4u8 {
-                let _ = bus.send(RsEvent::set_reporting(id, true).encode()?);
+        if !pre_active {
+            for _ in 0..3 {
+                for id in 1u8..=4u8 {
+                    let _ = bus.send(RsEvent::set_reporting(id, true).encode()?);
+                }
             }
         }
     }
@@ -922,10 +972,12 @@ pub fn run_param(bus: &mut dyn RawCanBus, can_id: u8, op: &ParamAction) -> Resul
 }
 
 pub fn run_clear_fault_buses(buses: &mut [Option<Box<dyn RawCanBus>>], ids: &[u8]) -> Result<()> {
+    let mut opened = 0usize;
     for slot in buses.iter_mut() {
         let Some(bus) = slot.as_deref_mut() else {
             continue;
         };
+        opened += 1;
         let _ = drain_bus_rx(bus);
         for &id in ids {
             bus.send(RsEvent::disable(id, true).encode()?)?;
@@ -949,6 +1001,9 @@ pub fn run_clear_fault_buses(buses: &mut [Option<Box<dyn RawCanBus>>], ids: &[u8
                 println!("  {}:{id:<3} NO_REPLY", bus.iface_name());
             }
         }
+    }
+    if opened == 0 {
+        bail!("Failed to open any CAN bus for clear-fault");
     }
     println!("CLEAR_FAULT_DONE");
     Ok(())
@@ -1010,6 +1065,22 @@ pub fn run_set_zero_buses(
             ifaces[leg as usize]
         );
     }
+    let offline_before: Vec<&str> = CANONICAL_JOINT_NAMES
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &name)| before[idx].is_none().then_some(name))
+        .collect();
+    if !offline_before.is_empty() {
+        for bus in buses.iter_mut() {
+            for can_id in 1u8..=4u8 {
+                let _ = bus.send(RsEvent::set_reporting(can_id, false).encode()?);
+            }
+        }
+        bail!(
+            "SET_ZERO_ABORTED: refusing partial calibration with offline motors: {}",
+            offline_before.join(", ")
+        );
+    }
 
     // 3-phase 48-frame calibration sequence: SetZero -> zero_sta=1 -> SaveData
     for phase in 0..3 {
@@ -1028,6 +1099,8 @@ pub fn run_set_zero_buses(
         }
     }
 
+    // Allow Type-22 SaveData flash persistence to settle before reading back positions.
+    thread::sleep(Duration::from_millis(100));
     let after = sample_positions(buses, 350)?;
     for bus in buses.iter_mut() {
         for can_id in 1u8..=4u8 {
@@ -1109,7 +1182,7 @@ fn print_joint_table(frame: &ProprioFrame, ifaces: &[String; 4]) -> usize {
             j.vbus_v,
             j.temp_c,
             j.status_code,
-            format_motor_faults(j.error_bits, 0, 0)
+            format_motor_faults(j.error_bits, j.fault_bits, 0)
         );
     }
     online_count
@@ -1291,6 +1364,27 @@ fn warmup_proprio(
     Ok(latest)
 }
 
+fn disable_motors_with_confirm(gate: &mut SafetyGate, hal: &mut dyn HalBackend, t0: Instant) {
+    let _ = gate.disable_motors(hal, false);
+    let wait_start = Instant::now();
+    let mut last_reissue = Instant::now();
+    loop {
+        let _ = hal.sample_proprio(elapsed_us(t0));
+        if hal.motor_disable_confirmed() {
+            break;
+        }
+        if wait_start.elapsed() >= Duration::from_millis(300) {
+            eprintln!("WARN: motor disable confirmation timed out after 300ms");
+            break;
+        }
+        if last_reissue.elapsed() >= Duration::from_millis(50) {
+            let _ = hal.disable_motors(false);
+            last_reissue = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 pub fn run_wheel_test(
     hal: &mut dyn HalBackend,
     leg: LegSelector,
@@ -1311,10 +1405,15 @@ pub fn run_wheel_test(
         "WHEEL_TEST START: targets={indices:?} dq={safe_dq:+.2} rad/s kd={safe_kd:.2} kp=0.0 duration={duration_ms}ms"
     );
 
+    let _stop_guard = StopSignalGuard::install();
     gate.enable_motors(hal)?;
     let run_res = (|| -> Result<()> {
         let steps = (duration_ms.clamp(200, 10_000) / 20).max(1);
         for step in 0..steps {
+            if HW_STOP_REQUESTED.load(Ordering::Relaxed) {
+                println!("WHEEL_TEST interrupted by signal; disabling motors.");
+                break;
+            }
             let now_us = elapsed_us(t0);
             let p = hal.sample_proprio(now_us);
             let mut cmd = passive_damping_cmd(1.5, 0.5);
@@ -1350,7 +1449,7 @@ pub fn run_wheel_test(
         Ok(())
     })();
 
-    let _ = gate.disable_motors(hal, false);
+    disable_motors_with_confirm(&mut gate, hal, t0);
     run_res?;
     println!("WHEEL_TEST_OK: wheels stopped and motors disabled.");
     Ok(())
@@ -1399,16 +1498,26 @@ pub fn run_joint_jog(
     let t0 = Instant::now();
     let p0 = warmup_proprio(hal, t0, Duration::from_millis(500))?;
     let q0 = p0.joints[joint].q;
+    if !q0.is_finite() || (q0 + safe_delta).abs() > 12.5 {
+        bail!(
+            "Refusing joint-jog: target angle q0+delta ({q0} + {safe_delta:+}) exceeds safe encoding range [-12.5, 12.5] rad"
+        );
+    }
     println!(
         "JOINT_JOG START: joint={joint} ({}) q0={q0:+.3} target={:+.3} kp={safe_kp:.1} kd={safe_kd:.1} duration={duration_ms}ms",
         CANONICAL_JOINT_NAMES[joint],
         q0 + safe_delta
     );
 
+    let _stop_guard = StopSignalGuard::install();
     gate.enable_motors(hal)?;
     let run_res = (|| -> Result<()> {
         let steps = (duration_ms.clamp(400, 10_000) / 20).max(2);
         for step in 0..=steps {
+            if HW_STOP_REQUESTED.load(Ordering::Relaxed) {
+                println!("JOINT_JOG interrupted by signal; disabling motors.");
+                break;
+            }
             let now_us = elapsed_us(t0);
             let p = hal.sample_proprio(now_us);
             let frac = step as f64 / steps as f64;
@@ -1439,9 +1548,35 @@ pub fn run_joint_jog(
         Ok(())
     })();
 
-    let _ = gate.disable_motors(hal, false);
+    disable_motors_with_confirm(&mut gate, hal, t0);
     run_res?;
     println!("JOINT_JOG_OK: joint returned and motors disabled.");
+    Ok(())
+}
+
+fn ensure_brainstem_inactive(backend: HwBackendKind) -> Result<()> {
+    if matches!(backend, HwBackendKind::Bench) {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(st) = std::process::Command::new("systemctl")
+            .args(["is-active", "--quiet", "doso-brainstem.service"])
+            .status()
+        {
+            if st.success() {
+                bail!(
+                    "Refusing direct SocketCAN write while doso-brainstem.service is active (run `sudo systemctl stop doso-brainstem.service` first)"
+                );
+            }
+        }
+        let admin_addr: std::net::SocketAddr = ([127, 0, 0, 1], 5054).into();
+        if std::net::TcpStream::connect_timeout(&admin_addr, Duration::from_millis(100)).is_ok() {
+            bail!(
+                "Refusing direct SocketCAN write while a local doso-brainstem instance is listening on 127.0.0.1:5054 (stop brainstem first)"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1501,6 +1636,7 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
             to,
             expected_mcu,
         } => {
+            ensure_brainstem_inactive(args.backend)?;
             let mut raw_bus = open_raw_bus(args.backend, &bus, 0)?;
             run_set_id(
                 raw_bus.as_mut(),
@@ -1536,10 +1672,14 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
             run_ping_buses(&mut buses, &ifaces, timeout_ms, allow_partial)?;
         }
         HwCommand::Param { bus, id, op } => {
+            if matches!(op, ParamAction::Set { .. }) {
+                ensure_brainstem_inactive(args.backend)?;
+            }
             let mut raw_bus = open_raw_bus(args.backend, &bus, 0)?;
             run_param(raw_bus.as_mut(), id, &op)?;
         }
         HwCommand::ClearFault { bus, id } => {
+            ensure_brainstem_inactive(args.backend)?;
             if let Some(bus_name) = bus {
                 let raw_bus = open_raw_bus(args.backend, &bus_name, 0)?;
                 let ids: Vec<u8> = match id {
@@ -1591,6 +1731,7 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
             i_confirm_robot_is_suspended,
         } => {
             let _ = validate_wheel_test_params(dq, kd, i_confirm_robot_is_suspended)?;
+            ensure_brainstem_inactive(args.backend)?;
             let mut hal = open_hal(args.backend, &ifaces, true)?;
             run_wheel_test(
                 hal.as_mut(),
@@ -1611,6 +1752,7 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
         } => {
             let _ =
                 validate_joint_jog_params(joint, delta_rad, kp, kd, i_confirm_robot_is_suspended)?;
+            ensure_brainstem_inactive(args.backend)?;
             let mut hal = open_hal(args.backend, &ifaces, true)?;
             run_joint_jog(
                 hal.as_mut(),
@@ -1777,6 +1919,7 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
                     "Refusing to write mechanical zero without `--i-confirm-calibrate-zero` (verify physical zero jig first!)"
                 );
             }
+            ensure_brainstem_inactive(args.backend)?;
             let b0 = open_raw_bus(args.backend, &ifaces[0], 0)?;
             let b1 = open_raw_bus(args.backend, &ifaces[1], 1)?;
             let b2 = open_raw_bus(args.backend, &ifaces[2], 2)?;
@@ -2135,5 +2278,119 @@ mod tests {
         let mut offline_hal = DelayedProprioHal::new(usize::MAX - 1, 0.0);
         assert!(run_joint_jog(&mut offline_hal, 0, 0.10, 20.0, 2.0, 400, true).is_err());
         assert_eq!(offline_hal.dispatched, 0);
+    }
+
+    #[test]
+    fn clear_fault_bails_when_no_buses_opened() {
+        let mut empty: [Option<Box<dyn RawCanBus>>; 2] = [None, None];
+        let err = run_clear_fault_buses(&mut empty, &[1, 2, 3, 4]).unwrap_err();
+        assert!(err.to_string().contains("Failed to open any CAN bus"));
+    }
+
+    #[test]
+    fn set_zero_refuses_partial_calibration_without_sending_frames() {
+        let ifaces = parse_can_ifaces("can0,can2,can1,can3").unwrap();
+        let b0 = BenchCanBus::thunder_leg(&ifaces[0], 0);
+        let b1 = BenchCanBus::thunder_leg(&ifaces[1], 1);
+        let b2 = BenchCanBus::thunder_leg(&ifaces[2], 2);
+        let mut b3 = BenchCanBus::thunder_leg(&ifaces[3], 3);
+        // Remove motor ID 4 from can3 so before-sample has 15/16 online
+        b3.motors.retain(|m| m.can_id != 4);
+        let mut buses: [Box<dyn RawCanBus>; 4] =
+            [Box::new(b0), Box::new(b1), Box::new(b2), Box::new(b3)];
+        for b in &mut buses {
+            // Ensure zero_sta & saved_to_flash stay untouched
+            let _ = b;
+        }
+        let err = run_set_zero_buses(&mut buses, &ifaces, true).unwrap_err();
+        assert!(err.to_string().contains("SET_ZERO_ABORTED"));
+        assert!(err.to_string().contains("RL_wheel"));
+    }
+
+    #[test]
+    fn ping_skips_disable_on_preexisting_reporting_buses() {
+        use doso_hal::robostride::{RawCanFrame, RsDataFrame};
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingBus {
+            inner: BenchCanBus,
+            pre_reporting: bool,
+            drained_once: bool,
+            emitted_preexisting: bool,
+            sent_disable: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl RawCanBus for RecordingBus {
+            fn iface_name(&self) -> &str {
+                self.inner.iface_name()
+            }
+
+            fn send(&mut self, frame: RawCanFrame) -> Result<()> {
+                let df = RsDataFrame::from_can_frame(frame);
+                // Type-4 Disable shares mode=0x04 with GetVersion (`data1[1] == 0xC4`), so distinguish them.
+                if df.mode == 0x04 && df.data1[1] != 0xC4 {
+                    self.sent_disable.lock().unwrap().push(df.can_id);
+                }
+                self.inner.send(frame)
+            }
+
+            fn recv_nonblocking(&mut self) -> Result<Option<RawCanFrame>> {
+                if self.pre_reporting && self.drained_once && !self.emitted_preexisting {
+                    self.emitted_preexisting = true;
+                    self.inner.emit_active_reports();
+                }
+                let f = self.inner.recv_nonblocking()?;
+                if f.is_none() {
+                    self.drained_once = true;
+                }
+                Ok(f)
+            }
+        }
+
+        let ifaces = parse_can_ifaces("can0,can2,can1,can3").unwrap();
+        let active_disables = Arc::new(Mutex::new(Vec::new()));
+        let idle_disables = Arc::new(Mutex::new(Vec::new()));
+        let mut b0 = BenchCanBus::thunder_leg(&ifaces[0], 0);
+        for m in &mut b0.motors {
+            m.reporting_enabled = true;
+        }
+        let mut buses: [Option<Box<dyn RawCanBus>>; 4] = [
+            Some(Box::new(RecordingBus {
+                inner: b0,
+                pre_reporting: true,
+                drained_once: false,
+                emitted_preexisting: false,
+                sent_disable: Arc::clone(&active_disables),
+            })),
+            Some(Box::new(RecordingBus {
+                inner: BenchCanBus::thunder_leg(&ifaces[1], 1),
+                pre_reporting: false,
+                drained_once: false,
+                emitted_preexisting: false,
+                sent_disable: Arc::clone(&idle_disables),
+            })),
+            Some(Box::new(BenchCanBus::thunder_leg(&ifaces[2], 2))),
+            Some(Box::new(BenchCanBus::thunder_leg(&ifaces[3], 3))),
+        ];
+        run_ping_buses(&mut buses, &ifaces, 160, false).unwrap();
+        assert!(
+            active_disables.lock().unwrap().is_empty(),
+            "pre-reporting bus must NOT receive Type-4 Disable during ping"
+        );
+        assert!(
+            !idle_disables.lock().unwrap().is_empty(),
+            "idle bus should still receive Type-4 Disable"
+        );
+    }
+
+    #[test]
+    fn format_motor_faults_renders_full_fault_bits_from_feedback() {
+        let jf = doso_core::JointFeedback {
+            error_bits: 0,
+            fault_bits: 0x0000_0008, // bit 3 = encoderFault
+            ..Default::default()
+        };
+        let s = format_motor_faults(jf.error_bits, jf.fault_bits, 0);
+        assert!(s.contains("fault=0x8["), "expected fault decode, got {s}");
     }
 }

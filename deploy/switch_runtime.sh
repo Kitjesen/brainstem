@@ -6,9 +6,10 @@
 
 set -euo pipefail
 
-RUST_RELEASE="${RUST_RELEASE:-/opt/doso/releases/v0.0.1}"
-CURRENT_LINK="${CURRENT_LINK:-/opt/doso/current}"
-LAST_GOOD_LINK="${LAST_GOOD_LINK:-/opt/doso/last-known-good}"
+RUST_RELEASE="${RUST_RELEASE:-/opt/doso/components/brainstem/releases/v0.0.19}"
+CURRENT_LINK="${CURRENT_LINK:-/opt/doso/components/brainstem/current}"
+LAST_GOOD_LINK="${LAST_GOOD_LINK:-/opt/doso/components/brainstem/last-known-good}"
+LEGACY_CURRENT_LINK="${LEGACY_CURRENT_LINK:-/opt/doso/current}"
 DART_RELEASE="${DART_RELEASE:-/opt/brainstem/releases/v0.0.2-unified}"
 DART_CURRENT_LINK="${DART_CURRENT_LINK:-/opt/brainstem/current}"
 GATEWAY_HOST="${GATEWAY_HOST:-127.0.0.1}"
@@ -56,7 +57,7 @@ check_port_open() {
 
 check_health_http() {
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 2 "http://${GATEWAY_HOST}:${ADMIN_PORT}/health" | grep -q '"ok":true'
+    curl -fsS --noproxy '*' --max-time 2 "http://${GATEWAY_HOST}:${ADMIN_PORT}/health" | grep -q '"ok":true'
   else
     check_port_open "${GATEWAY_HOST}" "${ADMIN_PORT}"
   fi
@@ -128,6 +129,8 @@ case "${TARGET}" in
     echo "[switch_runtime] Linking ${CURRENT_LINK} -> ${RUST_RELEASE}"
     ${SUDO} mkdir -p "$(dirname "${CURRENT_LINK}")"
     ${SUDO} ln -sfn "${RUST_RELEASE}" "${CURRENT_LINK}"
+    ${SUDO} mkdir -p "$(dirname "${LEGACY_CURRENT_LINK}")"
+    ${SUDO} ln -sfn "${CURRENT_LINK}" "${LEGACY_CURRENT_LINK}"
     ${SUDO} systemctl daemon-reload
     ${SUDO} systemctl enable doso-brainstem.service >/dev/null
     ${SUDO} systemctl restart doso-brainstem.service

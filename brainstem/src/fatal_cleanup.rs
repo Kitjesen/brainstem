@@ -58,7 +58,8 @@ pub fn install_panic_motor_kill_hook(shared: Arc<SharedBrain>) {
         let current_thread = std::thread::current();
         let thread_name = current_thread.name().unwrap_or("<unnamed>");
         if thread_name == RT_LOOP_THREAD_NAME {
-            let disabled = emergency_disable_motors_with_attempts(&shared, 40);
+            shared.mark_rt_exited();
+            let disabled = emergency_disable_motors_with_attempts(&shared, 1);
             if !disabled {
                 let deferred = shared.clone();
                 let _ = std::thread::Builder::new()

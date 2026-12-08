@@ -1,3 +1,5 @@
+use std::cell::UnsafeCell;
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,20 +14,99 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt as _;
 use tonic::{Request, Response, Status};
 
+#[repr(align(64))]
+struct SeqlockSlot {
+    ver: AtomicU64,
+    data: UnsafeCell<ProprioFrame>,
+}
+
+/// Wait-free single-writer multi-reader 4-slot seqlock ring for 200Hz proprioception snapshots.
+/// Zero mutexes, zero RwLocks, and zero Tokio wakers touched on the `doso-rt-loop` RT thread.
+pub struct ProprioSnapshotRing {
+    slots: [SeqlockSlot; 4],
+    latest_idx: AtomicUsize,
+    write_seq: AtomicU64,
+}
+
+// SAFETY: Synchronized via seqlock sequence numbers (`Acquire`/`Release`) + single writer (`doso-rt-loop`)
+// and `ProprioFrame: Copy`. Readers validate `ver` is even and unchanged before and after copying.
+unsafe impl Sync for ProprioSnapshotRing {}
+
+impl ProprioSnapshotRing {
+    pub fn new(initial: ProprioFrame) -> Self {
+        let mk_slot = || SeqlockSlot {
+            ver: AtomicU64::new(0),
+            data: UnsafeCell::new(initial),
+        };
+        Self {
+            slots: [mk_slot(), mk_slot(), mk_slot(), mk_slot()],
+            latest_idx: AtomicUsize::new(0),
+            write_seq: AtomicU64::new(0),
+        }
+    }
+
+    pub fn publish(&self, frame: ProprioFrame) {
+        let prev = self.write_seq.load(Ordering::Relaxed);
+        let idx = (prev as usize) & 3;
+        let slot = &self.slots[idx];
+        let v = slot.ver.load(Ordering::Relaxed);
+        slot.ver.store(v.wrapping_add(1), Ordering::Release);
+        fence(Ordering::Release);
+        unsafe {
+            *slot.data.get() = frame;
+        }
+        fence(Ordering::Release);
+        slot.ver.store(v.wrapping_add(2), Ordering::Release);
+        self.latest_idx.store(idx, Ordering::Release);
+        self.write_seq
+            .store(prev.wrapping_add(1), Ordering::Release);
+    }
+
+    pub fn read_latest(&self) -> Option<ProprioFrame> {
+        if self.write_seq.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        for _ in 0..16 {
+            let idx = self.latest_idx.load(Ordering::Acquire) & 3;
+            let slot = &self.slots[idx];
+            let v1 = slot.ver.load(Ordering::Acquire);
+            if (v1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            fence(Ordering::Acquire);
+            let frame = unsafe { *slot.data.get() };
+            fence(Ordering::Acquire);
+            let v2 = slot.ver.load(Ordering::Acquire);
+            if v1 == v2 {
+                return Some(frame);
+            }
+        }
+        None
+    }
+}
+
 pub struct SharedBrain {
     pub engine: Mutex<BrainEngine>,
     pub boot_instant: Instant,
-    proprio_tx: tokio::sync::watch::Sender<ProprioFrame>,
+    proprio_ring: ProprioSnapshotRing,
+    last_rt_tick_us: AtomicU64,
+    rt_started: AtomicBool,
+    rt_exited: AtomicBool,
+    shutting_down: AtomicBool,
 }
 
 impl SharedBrain {
     pub fn new(engine: BrainEngine) -> Self {
         let initial = *engine.latest_proprio();
-        let (proprio_tx, _) = tokio::sync::watch::channel(initial);
         Self {
             engine: Mutex::new(engine),
             boot_instant: Instant::now(),
-            proprio_tx,
+            proprio_ring: ProprioSnapshotRing::new(initial),
+            last_rt_tick_us: AtomicU64::new(0),
+            rt_started: AtomicBool::new(false),
+            rt_exited: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
         }
     }
 
@@ -38,15 +119,44 @@ impl SharedBrain {
     }
 
     pub fn publish_proprio(&self, frame: ProprioFrame) {
-        let _ = self.proprio_tx.send(frame);
+        self.proprio_ring.publish(frame);
     }
 
     pub fn latest_proprio_lockfree(&self) -> ProprioFrame {
-        let snap = *self.proprio_tx.borrow();
-        if snap.sequence > 0 {
-            return snap;
+        if let Some(snap) = self.proprio_ring.read_latest() {
+            if snap.sequence > 0 {
+                return snap;
+            }
         }
         *self.lock_engine().latest_proprio()
+    }
+
+    pub fn mark_rt_tick(&self, now_us: u64) {
+        self.last_rt_tick_us.store(now_us, Ordering::Release);
+        self.rt_started.store(true, Ordering::Release);
+    }
+
+    pub fn mark_rt_exited(&self) {
+        self.rt_exited.store(true, Ordering::Release);
+    }
+
+    pub fn is_rt_alive(&self, max_stale_us: u64) -> bool {
+        if self.rt_exited.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.rt_started.load(Ordering::Acquire) {
+            return true;
+        }
+        let last = self.last_rt_tick_us.load(Ordering::Acquire);
+        self.now_us().saturating_sub(last) <= max_stale_us
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 }
 
@@ -247,9 +357,10 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
     type ListenJointStream = RpcStream<rpc::Joint>;
 
     async fn enable(&self, _: Request<()>) -> std::result::Result<Response<()>, Status> {
+        let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         guard
-            .enable_motors()
+            .enable_motors_at(now)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         Ok(Response::new(()))
     }
@@ -288,6 +399,18 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         let inner = req.into_inner();
         let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
+        if let Some(ref d) = inner.direction {
+            if !d.x.is_finite() || !d.y.is_finite() || !d.z.is_finite() {
+                let reason = rpc::CommandRejectReason::InvalidVector as i32;
+                let status = control_status_from_guard(&guard, now, reason);
+                return Ok(Response::new(rpc::CommandAck {
+                    accepted: false,
+                    reason,
+                    sequence: inner.sequence,
+                    status: Some(status),
+                }));
+            }
+        }
         let caller = if inner.token.is_empty() {
             "local-grpc@bsrl1"
         } else {
@@ -298,7 +421,11 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             .renew_grpc_seq(caller, inner.sequence, now)
             .is_err()
         {
-            let reason = rpc::CommandRejectReason::LeaseMissing as i32;
+            let reason = if guard.arbiter.owner() == doso_core::ControlOwner::Yunzhuo {
+                rpc::CommandRejectReason::Preempted as i32
+            } else {
+                rpc::CommandRejectReason::LeaseMissing as i32
+            };
             let status = control_status_from_guard(&guard, now, reason);
             return Ok(Response::new(rpc::CommandAck {
                 accepted: false,
@@ -308,11 +435,23 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             }));
         }
         if let Some(d) = inner.direction {
-            let _ = guard.set_walk_velocity(WalkCommand {
-                vx: d.x.clamp(-5.0, 5.0),
-                vy: d.y.clamp(-5.0, 5.0),
-                yaw: d.z.clamp(-12.0, 12.0),
-            });
+            if guard
+                .set_walk_velocity(WalkCommand {
+                    vx: d.x.clamp(-5.0, 5.0),
+                    vy: d.y.clamp(-5.0, 5.0),
+                    yaw: d.z.clamp(-12.0, 12.0),
+                })
+                .is_err()
+            {
+                let reason = rpc::CommandRejectReason::FsmNotReady as i32;
+                let status = control_status_from_guard(&guard, now, reason);
+                return Ok(Response::new(rpc::CommandAck {
+                    accepted: false,
+                    reason,
+                    sequence: inner.sequence,
+                    status: Some(status),
+                }));
+            }
         }
         let reason = rpc::CommandRejectReason::None as i32;
         let status = control_status_from_guard(&guard, now, reason);
@@ -395,8 +534,9 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         let inner = req.into_inner();
         let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
-        guard.arbiter.release_grpc(&inner.token);
-        let _ = guard.set_walk_velocity(WalkCommand::default());
+        if guard.arbiter.release_grpc(&inner.token) {
+            let _ = guard.set_walk_velocity(WalkCommand::default());
+        }
         Ok(Response::new(control_status_from_guard(
             &guard,
             now,
@@ -405,9 +545,10 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
     }
 
     async fn stand_up(&self, _: Request<()>) -> std::result::Result<Response<()>, Status> {
+        let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         guard
-            .stand_up()
+            .stand_up_at(now)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         Ok(Response::new(()))
     }
@@ -845,9 +986,9 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         &self,
         _: Request<()>,
     ) -> std::result::Result<Response<rpc::Voltage>, Status> {
-        let guard = self.shared.lock_engine();
-        let values = guard
-            .latest_proprio()
+        let values = self
+            .shared
+            .latest_proprio_lockfree()
             .joints
             .iter()
             .map(|j| j.vbus_v as f64)
@@ -859,26 +1000,29 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         &self,
         _: Request<()>,
     ) -> std::result::Result<Response<rpc::MotorStatusResponse>, Status> {
-        let guard = self.shared.lock_engine();
-        let motors = guard
-            .latest_proprio()
+        let motors = self
+            .shared
+            .latest_proprio_lockfree()
             .joints
             .iter()
             .enumerate()
-            .map(|(idx, j)| rpc::MotorState {
-                id: idx as u32,
-                online: j.online,
-                status_code: j.status_code as u32,
-                temperature: j.temp_c as f64,
-                voltage: j.vbus_v as f64,
-                position: j.q,
-                velocity: j.dq,
-                torque: j.tau,
-                errors: if j.error_bits == 0 {
-                    Vec::new()
-                } else {
-                    vec![j.error_bits as u32]
-                },
+            .map(|(idx, j)| {
+                let err = j.error_bits | doso_hal::robostride::fault_bits_to_error_u8(j.fault_bits);
+                rpc::MotorState {
+                    id: idx as u32,
+                    online: j.online,
+                    status_code: j.status_code as u32,
+                    temperature: j.temp_c as f64,
+                    voltage: j.vbus_v as f64,
+                    position: j.q,
+                    velocity: j.dq,
+                    torque: j.tau,
+                    errors: if err == 0 {
+                        Vec::new()
+                    } else {
+                        vec![err as u32]
+                    },
+                }
             })
             .collect();
         Ok(Response::new(rpc::MotorStatusResponse { motors }))
@@ -901,10 +1045,14 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
                 "Factory calibration set_zero requires THUNDER_ALLOW_SET_ZERO=true",
             ));
         }
-        let mut guard = self.shared.lock_engine();
-        guard
-            .calibrate_set_zero()
-            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        let shared = self.shared.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = shared.lock_engine();
+            guard.calibrate_set_zero()
+        })
+        .await
+        .map_err(|e| Status::internal(format!("set_zero worker join failed: {e}")))?
+        .map_err(|e| Status::failed_precondition(e.to_string()))?;
         Ok(Response::new(()))
     }
 }
@@ -917,7 +1065,7 @@ fn ext_status(guard: &BrainEngine, include_tok: bool) -> rpc::ExternalStatus {
         active: guard.external.active,
         session_id: guard.external.session_id.clone(),
         session_token: if include_tok {
-            guard.external.session_id.clone()
+            guard.external.session_token.clone()
         } else {
             String::new()
         },
@@ -928,7 +1076,7 @@ fn ext_status(guard: &BrainEngine, include_tok: bool) -> rpc::ExternalStatus {
         } else {
             "builtin".into()
         },
-        motor_disable_confirmed: !guard.safety.motor_output_enabled(),
+        motor_disable_confirmed: guard.hal.motor_disable_confirmed(),
         client_id: "external@sdk".into(),
         input_window: 1,
         joint_count: 16,
@@ -1052,12 +1200,24 @@ impl rpc::robot_external_control_server::RobotExternalControl for BrainstemGrpcS
                                     tau: t.tau,
                                 };
                             }
-                            let _ =
-                                guard.external_submit_frame(frame.sequence, MitCmd16(targets), now);
-                        } else if guard.external.active {
-                            guard.external.expires_us = now + 500_000;
+                            if let Err(err) =
+                                guard.external_submit_frame(frame.sequence, MitCmd16(targets), now)
+                            {
+                                Err(Status::invalid_argument(err.to_string()))
+                            } else {
+                                Ok(ext_status(&guard, false))
+                            }
+                        } else if frame.targets.is_empty() {
+                            if guard.external.active {
+                                guard.external.expires_us = now + 500_000;
+                            }
+                            Ok(ext_status(&guard, false))
+                        } else {
+                            Err(Status::invalid_argument(format!(
+                                "Expected {NUM_JOINTS} joint targets or 0 heartbeat targets, got {}",
+                                frame.targets.len()
+                            )))
                         }
-                        Ok(ext_status(&guard, false))
                     }
                 };
                 let stop = res.is_err();
@@ -1097,10 +1257,8 @@ impl rpc::robot_recovery_server::RobotRecovery for BrainstemGrpcServer {
         let inner = req.into_inner();
         let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
-        let grounded_free = guard.recovery_status().availability == 2 && !guard.recovery.selected();
         let _ = guard
-            .recovery
-            .enter(&inner.operation_id, grounded_free, now)
+            .recovery_enter(&inner.operation_id, now)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         Ok(Response::new(to_rpc_rec_status(
             guard.recovery_status(),
@@ -1147,11 +1305,9 @@ impl rpc::robot_recovery_server::RobotRecovery for BrainstemGrpcServer {
     ) -> std::result::Result<Response<rpc::RecoveryStatus>, Status> {
         let tok = req.into_inner().session_token;
         let mut guard = self.shared.lock_engine();
-        let _ = guard.disable_motors(false);
         guard
-            .recovery
-            .exit(&tok)
-            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+            .recovery_exit(&tok)
+            .map_err(|e| Status::permission_denied(e.to_string()))?;
         Ok(Response::new(to_rpc_rec_status(
             guard.recovery_status(),
             false,
@@ -1207,8 +1363,9 @@ impl rpc::robot_recovery_server::RobotRecovery for BrainstemGrpcServer {
     ) -> std::result::Result<Response<rpc::RecoveryActionReply>, Status> {
         let inner = req.into_inner();
         let mut guard = self.shared.lock_engine();
-        let _ = guard.disable_motors(false);
-        let _ = guard.recovery.cancel(&inner.session_token);
+        guard
+            .recovery_cancel(&inner.session_token)
+            .map_err(|e| Status::permission_denied(e.to_string()))?;
         Ok(Response::new(rpc::RecoveryActionReply {
             operation_id: inner.operation_id,
             decision: rpc::RecoveryActionDecision::Accepted as i32,

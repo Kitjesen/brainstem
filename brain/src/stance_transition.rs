@@ -68,6 +68,16 @@ pub fn crosses_rear_knee_branch(from: &[f64], to: &[f64]) -> bool {
     is_all_elbow_pose(from) != is_all_elbow_pose(to)
 }
 
+/// Returns `true` if either rear calf (`RR=8` or `RL=11`) lies on the All-Elbow branch (`±PI`).
+pub fn has_any_elbow_rear_calf(q: &[f64]) -> bool {
+    q.len() >= 12 && (q[8] < -PI || q[11] > PI)
+}
+
+/// Returns `true` when one rear calf is on All-Elbow while the other is on X (asymmetric branch).
+pub fn is_asymmetric_rear_knee_branch(q: &[f64]) -> bool {
+    has_any_elbow_rear_calf(q) && !is_all_elbow_pose(q)
+}
+
 /// Expands a 12-DoF leg pose to a 16-DoF `JointVec16` with zeroed wheel slots.
 pub fn leg12_to_joint16(q12: &[f64; 12]) -> JointVec16 {
     let mut out = [0.0; NUM_JOINTS];

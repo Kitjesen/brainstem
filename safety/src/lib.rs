@@ -379,6 +379,17 @@ impl SafetyGate {
             && (j.error_bits & !COMPRESSED_BUS_VOLTAGE_MASK) == 0
     }
 
+    pub fn enter_cushioned_damp(&mut self, proprio: &ProprioFrame) {
+        let mut mask = 0u16;
+        for (idx, j) in proprio.joints.iter().enumerate() {
+            if j.error_bits != 0 || j.fault_bits != 0 || j.temp_c > self.cfg.max_temp_c {
+                mask |= 1u16 << idx;
+            }
+        }
+        self.soft_damp_fault_mask = mask;
+        self.soft_damp_allow_proprio_fault = true;
+    }
+
     /// Dispatches controlled damping frames during protective Damping while guarding against
     /// malformed commands, total CAN blackout, or new cascading hardware faults (escalating to
     /// immediate hard disable when triggered).
@@ -411,7 +422,7 @@ impl SafetyGate {
             }
         } else {
             for (idx, j) in proprio.joints.iter().enumerate() {
-                if (j.error_bits != 0 || j.fault_bits != 0)
+                if (j.error_bits != 0 || j.fault_bits != 0 || j.temp_c > self.cfg.max_temp_c)
                     && (self.soft_damp_fault_mask & (1u16 << idx)) == 0
                 {
                     let (leg_label, can_id) = flat_index_to_leg_can(idx)
