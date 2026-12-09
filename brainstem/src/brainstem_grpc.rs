@@ -1160,9 +1160,9 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
     }
 
     async fn set_zero(&self, _: Request<()>) -> std::result::Result<Response<()>, Status> {
-        if std::env::var("THUNDER_ALLOW_SET_ZERO").as_deref() != Ok("true") {
+        if is_set_zero_disabled_by_env(std::env::var("THUNDER_ALLOW_SET_ZERO").ok().as_deref()) {
             return Err(Status::permission_denied(
-                "Factory calibration set_zero requires THUNDER_ALLOW_SET_ZERO=true",
+                "set_zero disabled by THUNDER_ALLOW_SET_ZERO",
             ));
         }
         let shared = self.shared.clone();
@@ -1854,5 +1854,30 @@ impl rpc::robot_control_server::RobotControl for LocalStatusGrpcServer {
 
     async fn set_zero(&self, _: Request<()>) -> std::result::Result<Response<()>, Status> {
         Err(readonly_denied())
+    }
+}
+
+fn is_set_zero_disabled_by_env(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("false" | "0" | "no" | "off")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_set_zero_disabled_by_env;
+
+    #[test]
+    fn set_zero_env_allows_by_default_and_honors_explicit_opt_out() {
+        assert!(!is_set_zero_disabled_by_env(None));
+        assert!(!is_set_zero_disabled_by_env(Some("")));
+        assert!(!is_set_zero_disabled_by_env(Some("true")));
+        assert!(!is_set_zero_disabled_by_env(Some("1")));
+        assert!(is_set_zero_disabled_by_env(Some("false")));
+        assert!(is_set_zero_disabled_by_env(Some("FALSE")));
+        assert!(is_set_zero_disabled_by_env(Some(" 0 ")));
+        assert!(is_set_zero_disabled_by_env(Some("no")));
+        assert!(is_set_zero_disabled_by_env(Some("off")));
     }
 }

@@ -345,8 +345,11 @@ async fn single_process_rust_brainstem_e2e_and_sub_second_hot_deploy() {
         .expect("expected live History frame");
     assert_eq!(live_hist.joint_position.as_ref().unwrap().values.len(), 16);
 
+    // SetZero is permitted by default on the writable control endpoint (unless explicitly
+    // disabled via THUNDER_ALLOW_SET_ZERO=false) and reaches engine/HAL preconditions
+    // (BenchNullHal reports FailedPrecondition: unsupported).
     let sz_err = rc_client.set_zero(()).await.unwrap_err();
-    assert_eq!(sz_err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(sz_err.code(), tonic::Code::FailedPrecondition);
 
     // Stop background 200Hz hardware thread to step simulator deterministically via Step + Tick
     stop.store(true, Ordering::Relaxed);
