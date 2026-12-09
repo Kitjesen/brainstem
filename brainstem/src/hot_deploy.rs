@@ -173,6 +173,9 @@ struct HealthResponse {
     rt_alive: bool,
     battery_alert: &'static str,
     low_voltage_lockout: bool,
+    deferred_overvoltage_reported_mask: u16,
+    deferred_overvoltage_pending_mask: u16,
+    overvoltage_online_recoveries: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     zenoh_listen: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1044,6 +1047,7 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
                 let vbus_min_v = doso_brain::BrainEngine::pack_vbus_v(proprio).unwrap_or(0.0);
                 let battery_alert = guard.battery_alert().as_str();
                 let low_voltage_lockout = guard.low_voltage_lockout();
+                let ov_snap = guard.deferred_overvoltage_snapshot(now);
                 locked_result = Some((
                     HealthCorePayload {
                         ok: brainstem_ready,
@@ -1063,6 +1067,7 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
                     },
                     battery_alert,
                     low_voltage_lockout,
+                    ov_snap,
                 ));
             }
         }
@@ -1073,7 +1078,7 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
-    let (core, battery_alert, low_voltage_lockout) = if let Some(res) = locked_result {
+    let (core, battery_alert, low_voltage_lockout, ov_snap) = if let Some(res) = locked_result {
         res
     } else {
         let proprio = state
@@ -1104,6 +1109,10 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
             },
             "unknown",
             false,
+            doso_brain::DeferredOvervoltageSnapshot {
+                reported_joint_mask: state.shared.deferred_overvoltage_reported_mask(),
+                ..Default::default()
+            },
         )
     };
     let ok = core.ok;
@@ -1125,6 +1134,9 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
         rt_alive,
         battery_alert,
         low_voltage_lockout,
+        deferred_overvoltage_reported_mask: ov_snap.reported_joint_mask,
+        deferred_overvoltage_pending_mask: ov_snap.pending_joint_mask,
+        overvoltage_online_recoveries: ov_snap.recovered_count,
         zenoh_listen: state.cfg.zenoh_listen.clone(),
         zenoh_prefix: state.cfg.zenoh_prefix.clone(),
         algorithm,

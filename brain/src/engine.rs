@@ -2,15 +2,16 @@ use std::collections::VecDeque;
 
 use anyhow::{bail, Result};
 use doso_core::{
-    BodyTransitionKind, ControlArbiter, ControlOwner, FsmState, JointVec16, MitCmd16, MitTarget,
-    ProprioFrame, RemotePadState, WalkCommand, NUM_JOINTS, WHEEL_START_INDEX,
+    flat_index_to_leg_can, BodyTransitionKind, ControlArbiter, ControlOwner, FsmState, JointVec16,
+    MitCmd16, MitTarget, ProprioFrame, RemotePadState, WalkCommand, NUM_JOINTS,
+    ROBSTRIDE_FAULT_OVERVOLTAGE, WHEEL_START_INDEX,
 };
 use doso_hal::{shape_signed_command, HalBackend};
 use doso_policy::{
     CommandLimitsSpec, JoystickJumpSpec, LoadedPolicyPackage, MotionJumpSpec, PolicyEvalContext,
     PolicyLoadReport, PolicyRegistry, ShadowEvalReport, ShadowEvaluator,
 };
-use doso_safety::{SafetyConfig, SafetyGate};
+use doso_safety::{SafetyConfig, SafetyGate, COMPRESSED_OVERVOLTAGE_BIT};
 use serde::{Deserialize, Serialize};
 
 use crate::gestures::{GestureCatalog, GestureClip, GesturePlayer, GesturePose};
@@ -54,6 +55,105 @@ const LOW_VOLTAGE_WARN_DEBOUNCE_TICKS: usize = 100; // 2.0s continuous @ 50Hz
 const LOW_VOLTAGE_CLEAR_DEBOUNCE_TICKS: usize = 75; // 1.5s continuous @ 50Hz
 const LOW_VOLTAGE_DEBOUNCE_TICKS: usize = 150; // 3.0s continuous @ 50Hz
 const LOW_VOLTAGE_SIT_TIMEOUT_TICKS: usize = 650; // Retained in LowVoltageConfig schema compatibility.
+
+/// Bounded single-joint online `overVoltage` self-recovery & deferred post-stabilization reporting.
+const OV_ONLINE_PER_JOINT_COOLDOWN_US: u64 = 30_000;
+const OV_ONLINE_RECOVERING_WINDOW_US: u64 = 25_000;
+const OV_ONLINE_STORM_WINDOW_US: u64 = 5_000_000;
+const OV_ONLINE_MAX_PER_JOINT_IN_WINDOW: usize = 4;
+const OV_ONLINE_MAX_GLOBAL_IN_WINDOW: usize = 8;
+const OV_ONLINE_MAX_SIMULTANEOUS_JOINTS: usize = 4;
+const OV_ONLINE_SUSTAINED_VBUS_ABORT_V: f32 = 60.5;
+const OV_ONLINE_REGEN_RELIEF_US: u64 = 400_000;
+const OV_ONLINE_VBUS_HIGH_RATE_US: u64 = 600_000;
+const OV_REGEN_RELIEF_TOTAL_W: f64 = 350.0;
+const OV_REGEN_RELIEF_PER_WHEEL_W: f64 = 120.0;
+const OV_DEFERRED_STABLE_TICKS_REQUIRED: u32 = 25; // 0.5s @ 50Hz
+const OV_DEFERRED_STABLE_UPRIGHT_COS: f64 = 0.92;
+const OV_DEFERRED_STABLE_WHEEL_MAX_RAD_S: f64 = 0.60;
+const OV_DEFERRED_STABLE_GYRO_MAX_RAD_S: f64 = 0.25;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeferredOvervoltageSnapshot {
+    pub pending_joint_mask: u16,
+    pub reported_joint_mask: u16,
+    pub total_events: u32,
+    pub recovered_count: u32,
+    pub peak_vbus_v: f32,
+    pub regen_relief_active: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OvervoltageRecoveryState {
+    per_joint_recent_us: [[u64; OV_ONLINE_MAX_PER_JOINT_IN_WINDOW]; NUM_JOINTS],
+    global_recent_us: [u64; OV_ONLINE_MAX_GLOBAL_IN_WINDOW],
+    last_attempt_us: [u64; NUM_JOINTS],
+    recovering_until_us: [u64; NUM_JOINTS],
+    regen_relief_until_us: u64,
+    vbus_high_rate_until_us: u64,
+    pending_joint_mask: u16,
+    reported_joint_mask: u16,
+    total_events: u32,
+    recovered_count: u32,
+    peak_vbus_v: f32,
+    last_event_us: u64,
+    stable_ticks: u32,
+}
+
+impl Default for OvervoltageRecoveryState {
+    fn default() -> Self {
+        Self {
+            per_joint_recent_us: [[0; OV_ONLINE_MAX_PER_JOINT_IN_WINDOW]; NUM_JOINTS],
+            global_recent_us: [0; OV_ONLINE_MAX_GLOBAL_IN_WINDOW],
+            last_attempt_us: [0; NUM_JOINTS],
+            recovering_until_us: [0; NUM_JOINTS],
+            regen_relief_until_us: 0,
+            vbus_high_rate_until_us: 0,
+            pending_joint_mask: 0,
+            reported_joint_mask: 0,
+            total_events: 0,
+            recovered_count: 0,
+            peak_vbus_v: 0.0,
+            last_event_us: 0,
+            stable_ticks: 0,
+        }
+    }
+}
+
+impl OvervoltageRecoveryState {
+    fn clear_all(&mut self) {
+        *self = Self::default();
+    }
+
+    fn cancel_active_windows(&mut self) {
+        self.recovering_until_us = [0; NUM_JOINTS];
+        self.regen_relief_until_us = 0;
+        self.vbus_high_rate_until_us = 0;
+        self.stable_ticks = 0;
+    }
+
+    fn flush_pending_to_reported(&mut self) -> u16 {
+        let newly_reported = self.pending_joint_mask;
+        if newly_reported != 0 {
+            self.reported_joint_mask |= newly_reported;
+            self.pending_joint_mask = 0;
+            self.stable_ticks = 0;
+        }
+        newly_reported
+    }
+
+    fn count_in_window(ring: &[u64], now_us: u64) -> usize {
+        ring.iter()
+            .filter(|&&ts| ts > 0 && now_us.saturating_sub(ts) <= OV_ONLINE_STORM_WINDOW_US)
+            .count()
+    }
+
+    fn record_attempt(ring: &mut [u64], now_us: u64) {
+        if let Some(slot) = ring.iter_mut().min() {
+            *slot = now_us.max(1);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -452,6 +552,7 @@ pub struct BrainEngine {
     low_voltage_warn_ticks: usize,
     low_voltage_clear_ticks: usize,
     low_voltage_ticks: usize,
+    ov_recovery: OvervoltageRecoveryState,
     jump_armed_until_us: u64,
     jump_stable_ticks: usize,
     last_jump_completed_us: Option<u64>,
@@ -521,6 +622,7 @@ impl BrainEngine {
             low_voltage_warn_ticks: 0,
             low_voltage_clear_ticks: 0,
             low_voltage_ticks: 0,
+            ov_recovery: OvervoltageRecoveryState::default(),
             jump_armed_until_us: 0,
             jump_stable_ticks: 0,
             last_jump_completed_us: None,
@@ -1125,6 +1227,7 @@ impl BrainEngine {
         self.validate_enable_proprio_at(now_us)?;
         self.safety.enable_motors(self.hal.as_mut())?;
         self.grounded_hold_pose = None;
+        self.ov_recovery.clear_all();
         tracing::info!(
             online_mask = format_args!("0x{:04x}", self.latest_proprio.online_mask()),
             "Motors enabled in Grounded state"
@@ -1168,6 +1271,7 @@ impl BrainEngine {
             return Err(err);
         }
         self.grounded_hold_pose = None;
+        self.ov_recovery.clear_all();
         self.fsm = FsmState::Recovery;
         tracing::info!(
             online_mask = format_args!("0x{:04x}", self.latest_proprio.online_mask()),
@@ -1341,6 +1445,20 @@ impl BrainEngine {
         self.force_wheel_stop = false;
         self.transition_task = None;
         self.low_voltage_ticks = 0;
+        self.ov_recovery.cancel_active_windows();
+        if clear_errors {
+            self.ov_recovery.clear_all();
+        } else {
+            let flushed = self.ov_recovery.flush_pending_to_reported();
+            if flushed != 0 {
+                tracing::warn!(
+                    joint_mask = format_args!("0x{flushed:04x}"),
+                    total_events = self.ov_recovery.total_events,
+                    recovered = self.ov_recovery.recovered_count,
+                    "Reporting deferred online-cleared overVoltage fault(s) on motor disable"
+                );
+            }
+        }
         self.grounded_hold_pose = None;
         self.last_active_mit = None;
         self.external.latest_cmd = None;
@@ -1384,6 +1502,7 @@ impl BrainEngine {
         self.force_wheel_stop = false;
         self.transition_task = None;
         self.low_voltage_ticks = 0;
+        self.ov_recovery.clear_all();
         self.grounded_hold_pose = None;
         self.last_active_mit = None;
         self.recovery.force_abort();
@@ -2042,6 +2161,296 @@ impl BrainEngine {
         self.battery_alert
     }
 
+    pub fn deferred_overvoltage_reported_mask(&self) -> u16 {
+        self.ov_recovery.reported_joint_mask
+    }
+
+    pub fn deferred_overvoltage_snapshot(&self, now_us: u64) -> DeferredOvervoltageSnapshot {
+        DeferredOvervoltageSnapshot {
+            pending_joint_mask: self.ov_recovery.pending_joint_mask,
+            reported_joint_mask: self.ov_recovery.reported_joint_mask,
+            total_events: self.ov_recovery.total_events,
+            recovered_count: self.ov_recovery.recovered_count,
+            peak_vbus_v: self.ov_recovery.peak_vbus_v,
+            regen_relief_active: now_us < self.ov_recovery.regen_relief_until_us,
+        }
+    }
+
+    /// Temporarily limits ONLY wheel regenerative braking power after an online-cleared `overVoltage`
+    /// spike so the shared DC bus drops back to safe margin while all 12 leg joints keep 100% stiffness.
+    fn apply_post_ov_wheel_regen_relief(cmd: &MitCmd16, proprio: &ProprioFrame) -> MitCmd16 {
+        let mut out = *cmd;
+        let mut regen_w = [0.0_f64; 4];
+        let mut total_regen = 0.0_f64;
+        for (w, rw) in regen_w.iter_mut().enumerate() {
+            let idx = WHEEL_START_INDEX + w;
+            let t = cmd.0[idx];
+            let dq_meas = proprio.joints[idx].dq;
+            if !dq_meas.is_finite() || !t.dq.is_finite() || !t.kd.is_finite() || !t.tau.is_finite()
+            {
+                continue;
+            }
+            let tau_est = t.tau + t.kd * (t.dq - dq_meas);
+            let p_regen = -(tau_est * dq_meas);
+            if p_regen > 0.0 {
+                *rw = p_regen;
+                total_regen += p_regen;
+            }
+        }
+        if total_regen <= 0.0 {
+            return out;
+        }
+        let mut per_wheel_scale = [1.0_f64; 4];
+        let mut capped_total = 0.0_f64;
+        for (rw, scale) in regen_w.iter().zip(per_wheel_scale.iter_mut()) {
+            if *rw > OV_REGEN_RELIEF_PER_WHEEL_W {
+                *scale = OV_REGEN_RELIEF_PER_WHEEL_W / *rw;
+            }
+            capped_total += *rw * *scale;
+        }
+        let global_scale = if capped_total > OV_REGEN_RELIEF_TOTAL_W {
+            OV_REGEN_RELIEF_TOTAL_W / capped_total
+        } else {
+            1.0
+        };
+        for (w, (&rw, &pw_scale)) in regen_w.iter().zip(per_wheel_scale.iter()).enumerate() {
+            if rw > 0.0 {
+                let s = (pw_scale * global_scale).clamp(0.0, 1.0);
+                if s < 0.9999 {
+                    let idx = WHEEL_START_INDEX + w;
+                    let t = &mut out.0[idx];
+                    let dq_meas = proprio.joints[idx].dq;
+                    t.dq = (dq_meas + s * (t.dq - dq_meas)).clamp(-44.0, 44.0);
+                    t.tau *= s;
+                }
+            }
+        }
+        out
+    }
+
+    /// Detects pure `overVoltage` on 1..=4 energized joints and triggers non-blocking single-joint
+    /// `Type-4(clear=1) -> Type-3(enable)` online recovery plus a 400ms wheel regen-relief window,
+    /// suppressing immediate `SafetyGate` trips while deferring error reporting until stabilized.
+    fn process_online_overvoltage_recovery(&mut self, proprio: &mut ProprioFrame, now_us: u64) {
+        if self.ov_recovery.vbus_high_rate_until_us > 0
+            && now_us >= self.ov_recovery.vbus_high_rate_until_us
+        {
+            self.ov_recovery.vbus_high_rate_until_us = 0;
+            if !self.is_jump_active() && !self.is_broadjump_active() {
+                self.hal.set_vbus_high_rate(false);
+            }
+        }
+        if !self.safety.motor_output_enabled()
+            || self.safety.latched_fault().is_some()
+            || self.fsm == FsmState::Damping
+        {
+            return;
+        }
+        let max_temp_c = self.safety.config().max_temp_c;
+        let mut ov_mask = 0u16;
+        let mut ov_count = 0usize;
+        let mut any_non_ov_fault = false;
+        for (idx, j) in proprio.joints.iter().enumerate() {
+            if !j.online {
+                continue;
+            }
+            if SafetyGate::is_overvoltage_only_fault(j, max_temp_c) {
+                ov_mask |= 1u16 << idx;
+                ov_count += 1;
+            } else if j.fault_bits != 0
+                || j.error_bits != 0
+                || !j.temp_c.is_finite()
+                || j.temp_c > max_temp_c
+            {
+                any_non_ov_fault = true;
+            }
+        }
+        if ov_count == 0 {
+            return;
+        }
+        let pack_vbus = Self::pack_vbus_v(proprio);
+        if let Some(v) = pack_vbus {
+            if v.is_finite() && v > self.ov_recovery.peak_vbus_v {
+                self.ov_recovery.peak_vbus_v = v;
+            }
+        }
+        if any_non_ov_fault
+            || ov_count > OV_ONLINE_MAX_SIMULTANEOUS_JOINTS
+            || pack_vbus.unwrap_or(0.0) >= OV_ONLINE_SUSTAINED_VBUS_ABORT_V
+        {
+            tracing::warn!(
+                ov_mask = format_args!("0x{ov_mask:04x}"),
+                ov_count,
+                any_non_ov_fault,
+                pack_vbus_v = pack_vbus.unwrap_or(0.0),
+                "Bypassing online overVoltage clear (storm/high-vbus/mixed-fault); letting SafetyGate handle"
+            );
+            self.ov_recovery.pending_joint_mask |= ov_mask;
+            self.ov_recovery.flush_pending_to_reported();
+            return;
+        }
+
+        for idx in 0..NUM_JOINTS {
+            if (ov_mask & (1u16 << idx)) == 0 {
+                continue;
+            }
+            if now_us < self.ov_recovery.recovering_until_us[idx] {
+                proprio.joints[idx].fault_bits &= !ROBSTRIDE_FAULT_OVERVOLTAGE;
+                proprio.joints[idx].error_bits &= !COMPRESSED_OVERVOLTAGE_BIT;
+                continue;
+            }
+            let cooldown_ok = self.ov_recovery.last_attempt_us[idx] == 0
+                || now_us.saturating_sub(self.ov_recovery.last_attempt_us[idx])
+                    >= OV_ONLINE_PER_JOINT_COOLDOWN_US;
+            let joint_attempts = OvervoltageRecoveryState::count_in_window(
+                &self.ov_recovery.per_joint_recent_us[idx],
+                now_us,
+            );
+            let global_attempts = OvervoltageRecoveryState::count_in_window(
+                &self.ov_recovery.global_recent_us,
+                now_us,
+            );
+            if !cooldown_ok
+                || joint_attempts >= OV_ONLINE_MAX_PER_JOINT_IN_WINDOW
+                || global_attempts >= OV_ONLINE_MAX_GLOBAL_IN_WINDOW
+            {
+                tracing::warn!(
+                    joint_idx = idx,
+                    cooldown_ok,
+                    joint_attempts,
+                    global_attempts,
+                    "Online overVoltage recovery budget exhausted; escalating to SafetyGate soft-damp"
+                );
+                self.ov_recovery.pending_joint_mask |= 1u16 << idx;
+                self.ov_recovery.flush_pending_to_reported();
+                continue;
+            }
+            match self.hal.recover_overvoltage_joint(idx, now_us) {
+                Ok(true) => {
+                    OvervoltageRecoveryState::record_attempt(
+                        &mut self.ov_recovery.per_joint_recent_us[idx],
+                        now_us,
+                    );
+                    OvervoltageRecoveryState::record_attempt(
+                        &mut self.ov_recovery.global_recent_us,
+                        now_us,
+                    );
+                    self.ov_recovery.last_attempt_us[idx] = now_us.max(1);
+                    self.ov_recovery.recovering_until_us[idx] =
+                        now_us.saturating_add(OV_ONLINE_RECOVERING_WINDOW_US);
+                    self.ov_recovery.regen_relief_until_us = self
+                        .ov_recovery
+                        .regen_relief_until_us
+                        .max(now_us.saturating_add(OV_ONLINE_REGEN_RELIEF_US));
+                    self.ov_recovery.vbus_high_rate_until_us = self
+                        .ov_recovery
+                        .vbus_high_rate_until_us
+                        .max(now_us.saturating_add(OV_ONLINE_VBUS_HIGH_RATE_US));
+                    self.hal.set_vbus_high_rate(true);
+                    self.ov_recovery.pending_joint_mask |= 1u16 << idx;
+                    self.ov_recovery.total_events = self.ov_recovery.total_events.saturating_add(1);
+                    self.ov_recovery.recovered_count =
+                        self.ov_recovery.recovered_count.saturating_add(1);
+                    self.ov_recovery.last_event_us = now_us;
+                    self.ov_recovery.stable_ticks = 0;
+
+                    proprio.joints[idx].fault_bits &= !ROBSTRIDE_FAULT_OVERVOLTAGE;
+                    proprio.joints[idx].error_bits &= !COMPRESSED_OVERVOLTAGE_BIT;
+
+                    let (leg_label, can_id) = flat_index_to_leg_can(idx)
+                        .map(|(l, id)| (l.label(), id))
+                        .unwrap_or(("?", 0));
+                    tracing::warn!(
+                        joint_idx = idx,
+                        leg = leg_label,
+                        can_id,
+                        vbus_v = proprio.joints[idx].vbus_v,
+                        joint_attempts = joint_attempts + 1,
+                        global_attempts = global_attempts + 1,
+                        "Online single-motor overVoltage clear+reenable initiated (deferring error report until stabilized)"
+                    );
+                }
+                Ok(false) | Err(_) => {
+                    self.ov_recovery.pending_joint_mask |= 1u16 << idx;
+                    self.ov_recovery.flush_pending_to_reported();
+                }
+            }
+        }
+    }
+
+    /// Surfaces deferred online-cleared `overVoltage` warnings once the robot has stabilized
+    /// (upright and stationary for 0.5s in Standing/zero-cmd Walking, or safely Grounded).
+    fn update_deferred_overvoltage_report(&mut self, proprio: &ProprioFrame, now_us: u64) {
+        if self.ov_recovery.pending_joint_mask == 0 {
+            self.ov_recovery.stable_ticks = 0;
+            return;
+        }
+        if self
+            .ov_recovery
+            .recovering_until_us
+            .iter()
+            .any(|&until| now_us < until)
+        {
+            self.ov_recovery.stable_ticks = 0;
+            return;
+        }
+        let upright_cos = -proprio.imu.projected_gravity[2];
+        let max_wheel_dq = proprio.joints[WHEEL_START_INDEX..NUM_JOINTS]
+            .iter()
+            .map(|j| {
+                if j.dq.is_finite() {
+                    j.dq.abs()
+                } else {
+                    f64::INFINITY
+                }
+            })
+            .fold(0.0_f64, f64::max);
+        let max_gyro = proprio
+            .imu
+            .gyro_rad_s
+            .iter()
+            .map(|&g| {
+                if g.is_finite() {
+                    g.abs()
+                } else {
+                    f64::INFINITY
+                }
+            })
+            .fold(0.0_f64, f64::max);
+        let fsm_steady = self.fsm == FsmState::Grounded
+            || self.fsm == FsmState::Standing
+            || (self.fsm == FsmState::Walking
+                && self.walk_cmd.is_zero()
+                && !self.handstand_cmd
+                && !self.is_broadjump_active());
+        let physically_steady = max_wheel_dq <= OV_DEFERRED_STABLE_WHEEL_MAX_RAD_S
+            && max_gyro <= OV_DEFERRED_STABLE_GYRO_MAX_RAD_S
+            && (self.fsm == FsmState::Grounded
+                || (proprio.imu.online
+                    && upright_cos.is_finite()
+                    && upright_cos >= OV_DEFERRED_STABLE_UPRIGHT_COS));
+        if fsm_steady && physically_steady {
+            self.ov_recovery.stable_ticks = self.ov_recovery.stable_ticks.saturating_add(1);
+            if self.fsm == FsmState::Grounded
+                || self.ov_recovery.stable_ticks >= OV_DEFERRED_STABLE_TICKS_REQUIRED
+            {
+                let reported = self.ov_recovery.flush_pending_to_reported();
+                if reported != 0 {
+                    tracing::warn!(
+                        fsm = ?self.fsm,
+                        joint_mask = format_args!("0x{reported:04x}"),
+                        total_events = self.ov_recovery.total_events,
+                        recovered = self.ov_recovery.recovered_count,
+                        peak_vbus_v = format_args!("{:.2}", self.ov_recovery.peak_vbus_v),
+                        "Robot stabilized; reporting deferred online-cleared overVoltage fault(s)"
+                    );
+                }
+            }
+        } else {
+            self.ov_recovery.stable_ticks = 0;
+        }
+    }
+
     pub fn low_voltage_lockout(&self) -> bool {
         false
     }
@@ -2172,7 +2581,7 @@ impl BrainEngine {
         leg_bounds: Option<(&[f64; NUM_JOINTS], &[f64; NUM_JOINTS])>,
         cmd: &MitCmd16,
     ) -> std::result::Result<MitCmd16, doso_safety::SafetyTripReason> {
-        let effective_cmd = if self.fsm == FsmState::Walking {
+        let mut effective_cmd = if self.fsm == FsmState::Walking {
             if let Some(spec) = self.active_joystick_jump_spec() {
                 let bj_active = self.broadjump.active_step.is_some();
                 let bj_phase = if let Some(step) = self.broadjump.active_step {
@@ -2187,6 +2596,9 @@ impl BrainEngine {
         } else {
             *cmd
         };
+        if now_us < self.ov_recovery.regen_relief_until_us {
+            effective_cmd = Self::apply_post_ov_wheel_regen_relief(&effective_cmd, proprio);
+        }
         if self.is_broadjump_active() {
             let trace_step = self.broadjump.active_step.unwrap_or(0) as u16;
             let in_blend = self.broadjump.pending_delay_ticks > 0;
@@ -2236,6 +2648,8 @@ impl BrainEngine {
         self.handstand_ramped_yaw = 0.0;
         self.force_wheel_stop = false;
         self.grounded_hold_pose = None;
+        self.ov_recovery.cancel_active_windows();
+        self.ov_recovery.flush_pending_to_reported();
         if !reason.requires_hard_disable()
             && self.safety.motor_output_enabled()
             && !matches!(
@@ -2565,12 +2979,16 @@ impl BrainEngine {
 
     fn step_with_inputs(
         &mut self,
-        proprio: ProprioFrame,
+        mut proprio: ProprioFrame,
         pad: RemotePadState,
         now_us: u64,
         is_policy_tick: bool,
     ) {
+        self.process_online_overvoltage_recovery(&mut proprio, now_us);
         self.record_proprio(proprio);
+        if is_policy_tick {
+            self.update_deferred_overvoltage_report(&proprio, now_us);
+        }
 
         if self.jump_armed_until_us > 0
             && (now_us >= self.jump_armed_until_us
@@ -10393,5 +10811,208 @@ capabilities:
             .verify_external_token_at(&ext_tok, expired_us)
             .is_err());
         assert!(engine.external_submit_frame(2, cmd, expired_us).is_err());
+    }
+
+    #[test]
+    fn online_overvoltage_clears_without_trip_relieves_wheel_regen_and_reports_after_stabilizing() {
+        use std::sync::{Arc, Mutex};
+
+        struct OvTrackHal {
+            inner: BenchNullHal,
+            captured: Arc<Mutex<doso_core::MitCmd16>>,
+            recovered_joints: Arc<Mutex<Vec<usize>>>,
+        }
+        impl doso_hal::HalBackend for OvTrackHal {
+            fn name(&self) -> &'static str {
+                "ov-track-hal"
+            }
+            fn sample_proprio(&mut self, now_us: u64) -> doso_core::ProprioFrame {
+                self.inner.sample_proprio(now_us)
+            }
+            fn sample_remote(&mut self, now_us: u64) -> doso_core::RemotePadState {
+                self.inner.sample_remote(now_us)
+            }
+            fn set_tx_enabled(&mut self, enabled: bool) {
+                self.inner.set_tx_enabled(enabled);
+            }
+            fn tx_enabled(&self) -> bool {
+                self.inner.tx_enabled()
+            }
+            fn enable_motors(&mut self) -> anyhow::Result<()> {
+                self.inner.enable_motors()
+            }
+            fn disable_motors(&mut self, clear_errors: bool) -> anyhow::Result<()> {
+                self.inner.disable_motors(clear_errors)
+            }
+            fn send_mit_verified(&mut self, cmd: &doso_core::MitCmd16) -> anyhow::Result<()> {
+                *self.captured.lock().unwrap() = *cmd;
+                self.inner.send_mit_verified(cmd)
+            }
+            fn recover_overvoltage_joint(
+                &mut self,
+                flat_idx: usize,
+                now_us: u64,
+            ) -> anyhow::Result<bool> {
+                self.recovered_joints.lock().unwrap().push(flat_idx);
+                self.inner.recover_overvoltage_joint(flat_idx, now_us)
+            }
+            fn diagnostics(&self) -> doso_hal::HalDiagnostics {
+                self.inner.diagnostics()
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(doso_core::MitCmd16::default()));
+        let recovered = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = BrainEngine::new(
+            Box::new(OvTrackHal {
+                inner: BenchNullHal::new(true),
+                captured: captured.clone(),
+                recovered_joints: recovered.clone(),
+            }),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let stand12: [f64; 12] = std::array::from_fn(|i| STANDING[i]);
+        engine
+            .register_policy(
+                make_mock_locomotion_pkg("mock_walk", &stand12),
+                Some("stairs"),
+            )
+            .unwrap();
+        engine.switch_profile("stairs").unwrap();
+
+        let mut now_us = 100_000u64;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 54.0, 32.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.enable_motors().unwrap();
+        engine.stand_up().unwrap();
+        now_us = drive_to_completion(&mut engine, now_us, 200);
+        assert_eq!(engine.fsm, FsmState::Standing);
+
+        // Start fast reverse walk (`vx = -3.0`) and inject pure overVoltage on RL thigh (idx=10)
+        // with high wheel braking speed (32 rad/s).
+        engine
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: -3.0,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        let rl_thigh_idx = 10usize;
+        now_us += 20_000;
+        let mut p_ov = standing_proprio(now_us, 54.2, 32.0);
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            p_ov.joints[w].dq = 32.0;
+        }
+        p_ov.joints[rl_thigh_idx].fault_bits = doso_core::ROBSTRIDE_FAULT_OVERVOLTAGE;
+        p_ov.joints[rl_thigh_idx].error_bits = doso_safety::COMPRESSED_OVERVOLTAGE_BIT;
+        engine.step_with_inputs(p_ov, doso_core::RemotePadState::default(), now_us, true);
+
+        // Must NOT trip SafetyGate or leave Walking; must invoke online single-joint clear!
+        assert_eq!(engine.fsm, FsmState::Walking);
+        assert!(engine.safety.motor_output_enabled());
+        assert_eq!(engine.safety.latched_fault(), None);
+        assert_eq!(*recovered.lock().unwrap(), vec![rl_thigh_idx]);
+
+        // While still moving, error report is DEFERRED (pending != 0, reported == 0) and regen relief is active!
+        let snap_moving = engine.deferred_overvoltage_snapshot(now_us);
+        assert_eq!(snap_moving.pending_joint_mask, 1u16 << rl_thigh_idx);
+        assert_eq!(snap_moving.reported_joint_mask, 0);
+        assert!(snap_moving.regen_relief_active);
+
+        // Verify post-OV wheel regen relief caps aggressive braking power while preserving leg stiffness.
+        let mut brake_cmd = doso_core::MitCmd16::default();
+        for (i, &q) in STANDING.iter().enumerate().take(WHEEL_START_INDEX) {
+            brake_cmd.0[i] = doso_core::MitTarget::leg_pd(q, 90.0, 6.93);
+        }
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            brake_cmd.0[w] = doso_core::MitTarget::wheel_vel(0.0, 5.0);
+        }
+        let mut p_brake = standing_proprio(now_us + 5_000, 54.5, 32.0);
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            p_brake.joints[w].dq = 32.0;
+        }
+        let relieved = engine
+            .dispatch_mit_checked(&p_brake, now_us + 5_000, None, &brake_cmd)
+            .unwrap();
+        let (tot_w, max_w) = total_and_max_regen_w(&relieved, &p_brake);
+        assert!(
+            tot_w <= super::OV_REGEN_RELIEF_TOTAL_W + 1.0
+                && max_w <= super::OV_REGEN_RELIEF_PER_WHEEL_W + 1.0,
+            "post-OV regen relief must bound wheel braking watts: tot={tot_w}, max={max_w}"
+        );
+        assert_eq!(relieved.0[0].kp, 90.0);
+
+        // Stop moving and hold upright & stationary for 0.5s (25 policy ticks after 25ms recovery window):
+        // deferred overVoltage report MUST surface cleanly WITHOUT tripping!
+        engine
+            .set_walk_velocity(doso_core::WalkCommand::default())
+            .unwrap();
+        now_us += 30_000;
+        for _ in 0..super::OV_DEFERRED_STABLE_TICKS_REQUIRED {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                standing_proprio(now_us, 53.8, 32.0),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+        }
+        let snap_stable = engine.deferred_overvoltage_snapshot(now_us);
+        assert_eq!(snap_stable.pending_joint_mask, 0);
+        assert_eq!(snap_stable.reported_joint_mask, 1u16 << rl_thigh_idx);
+        assert_eq!(engine.safety.latched_fault(), None);
+        assert!(engine.safety.motor_output_enabled());
+
+        // ClearFault clears the deferred report cleanly.
+        engine.clear_motor_fault().unwrap();
+        assert_eq!(engine.deferred_overvoltage_reported_mask(), 0);
+    }
+
+    #[test]
+    fn overvoltage_storm_and_non_ov_fault_escalate_to_soft_damp() {
+        let mut engine = standing_engine("thunder_flat_v1_0_0");
+        let mut now_us = 100_000u64;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 54.0, 32.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        let idx = 10usize;
+        // 4 online recoveries within 5s are permitted; the 5th exceeds storm budget and lets SafetyGate soft-damp.
+        for attempt in 0..super::OV_ONLINE_MAX_PER_JOINT_IN_WINDOW {
+            now_us += super::OV_ONLINE_PER_JOINT_COOLDOWN_US + 5_000;
+            let mut p = standing_proprio(now_us, 54.0, 32.0);
+            p.joints[idx].fault_bits = doso_core::ROBSTRIDE_FAULT_OVERVOLTAGE;
+            p.joints[idx].error_bits = doso_safety::COMPRESSED_OVERVOLTAGE_BIT;
+            engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, true);
+            assert_eq!(
+                engine.safety.latched_fault(),
+                None,
+                "attempt {} must recover online without tripping",
+                attempt + 1
+            );
+        }
+        // 5th persistent overVoltage past debounce must escalate to SafetyGate soft-damp and flush report.
+        for _ in 0..10 {
+            now_us += 25_000;
+            let mut p = standing_proprio(now_us, 54.0, 32.0);
+            p.joints[idx].fault_bits = doso_core::ROBSTRIDE_FAULT_OVERVOLTAGE;
+            p.joints[idx].error_bits = doso_safety::COMPRESSED_OVERVOLTAGE_BIT;
+            engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, true);
+        }
+        assert_eq!(
+            engine.safety.latched_fault(),
+            Some(doso_safety::SafetyTripReason::MotorFaultOrOvertemp)
+        );
+        assert_eq!(engine.fsm, FsmState::Damping);
+        assert_eq!(engine.deferred_overvoltage_reported_mask(), 1u16 << idx);
     }
 }

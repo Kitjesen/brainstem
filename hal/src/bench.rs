@@ -115,6 +115,10 @@ impl HalBackend for BenchNullHal {
         Ok(())
     }
 
+    fn recover_overvoltage_joint(&mut self, flat_idx: usize, _now_us: u64) -> Result<bool> {
+        Ok(self.tx_enabled && self.motors_enabled && flat_idx < NUM_JOINTS)
+    }
+
     fn diagnostics(&self) -> HalDiagnostics {
         HalDiagnostics {
             backend_name: self.name(),

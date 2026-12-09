@@ -48,8 +48,16 @@ pub trait HalBackend: Send {
         true
     }
 
-    /// Toggle high-cadence DC bus voltage sweeps (enabled only during jump execution).
+    /// Toggle high-cadence DC bus voltage sweeps (enabled only during jump execution or OV recovery).
     fn set_vbus_high_rate(&mut self, _enabled: bool) {}
+
+    /// Initiates a non-blocking, single-joint online `overVoltage` clear + re-enable sequence
+    /// (`Type-4 clear_errors=1` immediately, followed by `set_run_mode(Control)` + `Type-3 enable`
+    /// on the next 200Hz tick) without disturbing the other 15 joints.
+    /// Returns `Ok(true)` if the backend supports and queued online recovery for `flat_idx`.
+    fn recover_overvoltage_joint(&mut self, _flat_idx: usize, _now_us: u64) -> Result<bool> {
+        Ok(false)
+    }
 
     fn diagnostics(&self) -> HalDiagnostics;
 }

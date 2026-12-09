@@ -53,7 +53,9 @@ pub const DEFAULT_MAX_PROPRIO_AGE_US: u64 = 1_000_000;
 /// Debounce window (us) for transient shared-bus underVoltage/overVoltage bits during dynamic jumps/braking.
 pub const DEFAULT_BUS_VOLTAGE_FAULT_DEBOUNCE_US: u64 = 150_000;
 
-const COMPRESSED_BUS_VOLTAGE_MASK: u8 = (1 << 0) | (1 << 6);
+/// Compressed `error_bits` synthetic bit for RobStride Type-21 `overVoltage`.
+pub const COMPRESSED_OVERVOLTAGE_BIT: u8 = 1 << 6;
+const COMPRESSED_BUS_VOLTAGE_MASK: u8 = (1 << 0) | COMPRESSED_OVERVOLTAGE_BIT;
 
 #[derive(Debug, Clone)]
 pub struct SafetyConfig {
@@ -397,6 +399,17 @@ impl SafetyGate {
         }
         let _ = hal.send_mit_verified(&effective);
         Ok(())
+    }
+
+    pub fn is_overvoltage_only_fault(j: &JointFeedback, max_temp_c: f32) -> bool {
+        if !j.temp_c.is_finite()
+            || j.temp_c > max_temp_c
+            || (j.fault_bits == 0 && j.error_bits == 0)
+        {
+            return false;
+        }
+        (j.fault_bits & !doso_core::ROBSTRIDE_FAULT_OVERVOLTAGE) == 0
+            && (j.error_bits & !COMPRESSED_OVERVOLTAGE_BIT) == 0
     }
 
     pub fn is_bus_voltage_only_fault(j: &JointFeedback, max_temp_c: f32) -> bool {

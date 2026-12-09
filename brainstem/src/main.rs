@@ -1007,11 +1007,13 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
                 guard.tick_200hz(now_us);
 
                 let p = *guard.latest_proprio();
+                let deferred_ov_mask = guard.deferred_overvoltage_reported_mask();
                 let shm_flags = shm_writer.as_ref().map(|_| guard.rt_shm_flags());
                 drop(guard);
 
                 proprio_writer.publish(&p);
                 rt_shared.publish_proprio(p);
+                rt_shared.publish_deferred_overvoltage_mask(deferred_ov_mask);
 
                 if let (Some(writer), Some((fsm_state, control_owner, motor_output_enabled, critical_motor_fault))) =
                     (&mut shm_writer, shm_flags)

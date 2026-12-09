@@ -4,7 +4,7 @@ use anyhow::{bail, Result};
 use doso_core::kinematics::thunder_motor_model_for_can_id;
 use doso_core::{
     flat_index_to_leg_can, leg_can_to_flat_index, ImuState, JointFeedback, LegId, MitCmd16,
-    ProprioFrame, NUM_JOINTS,
+    MitTarget, ProprioFrame, NUM_JOINTS, ROBSTRIDE_FAULT_OVERVOLTAGE, WHEEL_START_INDEX,
 };
 
 use crate::robostride::{
@@ -19,6 +19,13 @@ pub const WHEEL_CAN_TIMEOUT_US: u32 = 500_000;
 pub const JOINT_STALE_TIMEOUT_US: u64 = 1_000_000;
 const TYPE21_FAULT_HOLD_US: u64 = 40_000;
 const DISABLE_PENDING_TIMEOUT_US: u64 = 300_000;
+/// Delay between single-joint `Type-4(clear_errors=1)` and `set_run_mode(Control) + Type-3(enable)`.
+/// Chosen slightly below one 200Hz tick (5ms) so Phase 2 fires deterministically on the next RT tick.
+const OV_REENABLE_DELAY_US: u64 = 4_000;
+/// Absorb already-in-flight pure `overVoltage` Type-21 frames during the brief clear->enable handoff.
+const OV_IN_FLIGHT_ABSORB_US: u64 = 8_000;
+/// If the recovered joint is still reporting `status_code == 0` with zero errors after 20ms, emit one confirmation `enable`.
+const OV_VERIFY_CONFIRM_RETRY_US: u64 = 20_000;
 /// Periodic Vbus sweep cadence at idle/normal control (once at boot, then every 2s, or 200ms below 46V).
 pub const VBUS_POLL_INTERVAL_US: u64 = 2_000_000;
 pub const VBUS_LOW_POLL_INTERVAL_US: u64 = 200_000;
@@ -27,7 +34,7 @@ pub const VBUS_HIGH_RATE_POLL_INTERVAL_US: u64 = 0;
 pub const VBUS_LOW_POLL_THRESHOLD_V: f32 = 46.0;
 pub const MOTORS_PER_LEG: usize = 4;
 pub const RX_MMSG_BATCH: usize = 16;
-/// Worst-case per-tick maintenance TX count: up to 16 disable retries, OR 1 round-robin `get_vbus` + up to 3 offline init/report frames.
+/// Worst-case per-tick maintenance TX count: up to 16 disable retries, OR 1 round-robin `get_vbus` + up to 3 offline init/report frames + up to 4 single-joint OV re-enable sequences (<= 16 frames total).
 pub const MAX_MAINTENANCE_FRAMES_PER_TICK: usize = NUM_JOINTS + 4;
 
 /// Stack-allocated 4-frame CAN batch for a single leg (`can_id = 1..=4` in order).
@@ -245,6 +252,9 @@ pub struct SocketCanCore {
     needs_runtime_init: [bool; NUM_JOINTS],
     stale_disable_retry_next_us: [u64; NUM_JOINTS],
     fault_last_seen_us: [u64; NUM_JOINTS],
+    ov_reenable_due_us: [Option<u64>; NUM_JOINTS],
+    ov_confirm_enable_due_us: [Option<u64>; NUM_JOINTS],
+    ov_in_flight_absorb_until_us: [u64; NUM_JOINTS],
     seq: u64,
     imu: ImuState,
     joints: [JointFeedback; NUM_JOINTS],
@@ -270,6 +280,9 @@ impl SocketCanCore {
             needs_runtime_init: [false; NUM_JOINTS],
             stale_disable_retry_next_us: [0; NUM_JOINTS],
             fault_last_seen_us: [0; NUM_JOINTS],
+            ov_reenable_due_us: [None; NUM_JOINTS],
+            ov_confirm_enable_due_us: [None; NUM_JOINTS],
+            ov_in_flight_absorb_until_us: [0; NUM_JOINTS],
             seq: 0,
             imu: ImuState::default(),
             joints: [JointFeedback::default(); NUM_JOINTS],
@@ -315,6 +328,52 @@ impl SocketCanCore {
         self.imu = imu;
     }
 
+    fn clear_ov_recovery_state(&mut self) {
+        self.ov_reenable_due_us = [None; NUM_JOINTS];
+        self.ov_confirm_enable_due_us = [None; NUM_JOINTS];
+        self.ov_in_flight_absorb_until_us = [0; NUM_JOINTS];
+    }
+
+    /// Starts non-blocking single-joint online `overVoltage` recovery: immediately emits
+    /// `Type-4(clear_errors=1)` + `get_vbus` for ONLY `(leg, can_id)` and schedules Phase 2
+    /// (`set_run_mode(Control)` + `Type-3(enable)`) on the next 200Hz tick without touching the other 15 joints.
+    pub fn begin_overvoltage_recovery(
+        &mut self,
+        flat_idx: usize,
+        now_us: u64,
+    ) -> Result<Vec<CanBusFrame>> {
+        if !self.tx_enabled
+            || !self.motors_enabled
+            || self.disable_pending
+            || flat_idx >= NUM_JOINTS
+        {
+            return Ok(Vec::new());
+        }
+        let Some((leg, can_id)) = flat_index_to_leg_can(flat_idx) else {
+            return Ok(Vec::new());
+        };
+        let slot = &mut self.joints[flat_idx];
+        slot.fault_bits &= !ROBSTRIDE_FAULT_OVERVOLTAGE;
+        if slot.fault_bits == 0 {
+            self.fault_last_seen_us[flat_idx] = 0;
+        }
+        slot.error_bits &= !(1 << 6);
+        self.ov_reenable_due_us[flat_idx] = Some(now_us.saturating_add(OV_REENABLE_DELAY_US));
+        self.ov_confirm_enable_due_us[flat_idx] = None;
+        self.ov_in_flight_absorb_until_us[flat_idx] = now_us.saturating_add(OV_IN_FLIGHT_ABSORB_US);
+
+        Ok(vec![
+            CanBusFrame {
+                leg,
+                frame: RsEvent::disable(can_id, true).encode()?,
+            },
+            CanBusFrame {
+                leg,
+                frame: RsEvent::get_vbus(can_id).encode()?,
+            },
+        ])
+    }
+
     pub fn set_tx_enabled(&mut self, enabled: bool) -> Result<Vec<CanBusFrame>> {
         self.tx_enabled = enabled;
         if !enabled {
@@ -322,6 +381,7 @@ impl SocketCanCore {
             self.disable_pending = false;
             self.disable_pending_since_us = None;
             self.pending_disable_mask = 0;
+            self.clear_ov_recovery_state();
             return Ok(Vec::new());
         }
         self.maybe_take_startup_frames()
@@ -387,6 +447,14 @@ impl SocketCanCore {
                     slot.online = true;
                     self.needs_runtime_init[flat_idx] = false;
                     self.offline_report_next_us[flat_idx] = 0;
+                    if m.error_bits != 0 {
+                        // Never auto-reenable a joint reporting hardware compressed errors (overtemp/driver/encoder).
+                        self.ov_reenable_due_us[flat_idx] = None;
+                        self.ov_confirm_enable_due_us[flat_idx] = None;
+                        self.ov_in_flight_absorb_until_us[flat_idx] = 0;
+                    } else if m.status_code == 2 && slot.fault_bits == 0 {
+                        self.ov_confirm_enable_due_us[flat_idx] = None;
+                    }
                     if m.status_code == 0 {
                         self.pending_disable_mask &= !(1u16 << flat_idx);
                         self.disable_pending = self.pending_disable_mask != 0;
@@ -422,6 +490,23 @@ impl SocketCanCore {
                 ..
             } => {
                 if let Some(flat_idx) = leg_can_to_flat_index(leg, can_id) {
+                    let is_pure_ov =
+                        fault_bits != 0 && (fault_bits & !ROBSTRIDE_FAULT_OVERVOLTAGE) == 0;
+                    if is_pure_ov && now_us <= self.ov_in_flight_absorb_until_us[flat_idx] {
+                        // Already-queued in-flight pure overVoltage Type-21 frame from right before
+                        // `Type-4(clear_errors=1)` landed: keep joint online without re-dirtying fault_bits.
+                        let slot = &mut self.joints[flat_idx];
+                        slot.last_seen_us = now_us;
+                        slot.online = true;
+                        self.needs_runtime_init[flat_idx] = false;
+                        self.offline_report_next_us[flat_idx] = 0;
+                        return;
+                    }
+                    if fault_bits != 0 && !is_pure_ov {
+                        self.ov_reenable_due_us[flat_idx] = None;
+                        self.ov_confirm_enable_due_us[flat_idx] = None;
+                        self.ov_in_flight_absorb_until_us[flat_idx] = 0;
+                    }
                     let slot = &mut self.joints[flat_idx];
                     let prev_err = slot.error_bits;
                     let folded = fault_bits_to_error_u8(fault_bits);
@@ -571,7 +656,57 @@ impl SocketCanCore {
                         break;
                     }
                 }
-                if !self.motors_enabled {
+                if self.motors_enabled {
+                    let mut ov_reenables_emitted = 0usize;
+                    for idx in 0..NUM_JOINTS {
+                        if let Some(due) = self.ov_reenable_due_us[idx] {
+                            if now_us >= due && ov_reenables_emitted < 4 {
+                                self.ov_reenable_due_us[idx] = None;
+                                let j = &self.joints[idx];
+                                let non_ov_fault = (j.fault_bits & !ROBSTRIDE_FAULT_OVERVOLTAGE)
+                                    != 0
+                                    || (j.error_bits & !(1 << 6)) != 0;
+                                if j.online && !non_ov_fault {
+                                    ov_reenables_emitted += 1;
+                                    let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+                                    if let Ok(frame) =
+                                        RsEvent::set_run_mode(can_id, RsRunMode::Control).encode()
+                                    {
+                                        on_tx(CanBusFrame { leg, frame });
+                                    }
+                                    if can_id == 4 {
+                                        if let Ok(frame) =
+                                            RsEvent::set_cantimeout_us(4, WHEEL_CAN_TIMEOUT_US)
+                                                .encode()
+                                        {
+                                            on_tx(CanBusFrame { leg, frame });
+                                        }
+                                    }
+                                    if let Ok(frame) = RsEvent::enable(can_id).encode() {
+                                        on_tx(CanBusFrame { leg, frame });
+                                    }
+                                    self.ov_confirm_enable_due_us[idx] =
+                                        Some(now_us.saturating_add(OV_VERIFY_CONFIRM_RETRY_US));
+                                }
+                            }
+                        } else if let Some(confirm_due) = self.ov_confirm_enable_due_us[idx] {
+                            if now_us >= confirm_due {
+                                self.ov_confirm_enable_due_us[idx] = None;
+                                let j = &self.joints[idx];
+                                if j.online
+                                    && j.status_code == 0
+                                    && j.error_bits == 0
+                                    && j.fault_bits == 0
+                                {
+                                    let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+                                    if let Ok(frame) = RsEvent::enable(can_id).encode() {
+                                        on_tx(CanBusFrame { leg, frame });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
                     for idx in 0..NUM_JOINTS {
                         let j = &self.joints[idx];
                         if j.online
@@ -617,6 +752,7 @@ impl SocketCanCore {
         self.disable_pending = false;
         self.disable_pending_since_us = None;
         self.pending_disable_mask = 0;
+        self.clear_ov_recovery_state();
         Ok(out)
     }
 
@@ -628,6 +764,7 @@ impl SocketCanCore {
         let was_enabled = self.motors_enabled;
         let was_pending = self.disable_pending;
         self.motors_enabled = false;
+        self.clear_ov_recovery_state();
         self.disable_clear_errors = if was_pending {
             self.disable_clear_errors || clear_errors
         } else {
@@ -685,12 +822,32 @@ impl SocketCanCore {
         Ok(out)
     }
 
+    fn mask_cmd_for_clearing_joints(&self, cmd: &MitCmd16) -> MitCmd16 {
+        let mut out = *cmd;
+        for idx in 0..NUM_JOINTS {
+            if self.ov_reenable_due_us[idx].is_some() {
+                if idx < WHEEL_START_INDEX {
+                    let q_safe = if self.joints[idx].q.is_finite() {
+                        self.joints[idx].q.clamp(-POSITION_MAX, POSITION_MAX)
+                    } else {
+                        0.0
+                    };
+                    out.0[idx] = MitTarget::leg_pd(q_safe, 0.0, 0.0);
+                } else {
+                    out.0[idx] = MitTarget::wheel_vel(0.0, 0.0);
+                }
+            }
+        }
+        out
+    }
+
     pub fn encode_mit_cmd(&self, cmd: &MitCmd16) -> Result<Vec<CanBusFrame>> {
         if !self.tx_enabled || self.disable_pending || !self.motors_enabled {
             return Ok(Vec::new());
         }
+        let effective = self.mask_cmd_for_clearing_joints(cmd);
         let mut out = Vec::with_capacity(NUM_JOINTS);
-        for (idx, t) in cmd.0.iter().enumerate() {
+        for (idx, t) in effective.0.iter().enumerate() {
             let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
             let frame = RsEvent::Control {
                 can_id,
@@ -712,7 +869,8 @@ impl SocketCanCore {
         if !self.tx_enabled || self.disable_pending || !self.motors_enabled {
             return Ok(None);
         }
-        partition_mit_cmd_by_leg(cmd).map(Some)
+        let effective = self.mask_cmd_for_clearing_joints(cmd);
+        partition_mit_cmd_by_leg(&effective).map(Some)
     }
 
     pub fn calibrate_set_zero(&mut self) -> Result<Vec<CanBusFrame>> {
@@ -1651,6 +1809,27 @@ mod linux_hal {
             self.core.set_vbus_high_rate(enabled);
         }
 
+        fn recover_overvoltage_joint(&mut self, flat_idx: usize, now_us: u64) -> Result<bool> {
+            let frames = self.core.begin_overvoltage_recovery(flat_idx, now_us)?;
+            if frames.is_empty() {
+                return Ok(false);
+            }
+            let mut any_sent = false;
+            for item in frames {
+                if self.send_raw_retry_bounded(item.leg, item.frame, 2, Duration::from_micros(150))
+                {
+                    any_sent = true;
+                } else {
+                    tracing::warn!(
+                        leg = ?item.leg,
+                        flat_idx,
+                        "SocketCAN single-joint overVoltage clear frame dropped after transient TX retries"
+                    );
+                }
+            }
+            Ok(any_sent)
+        }
+
         fn diagnostics(&self) -> HalDiagnostics {
             HalDiagnostics {
                 backend_name: self.name(),
@@ -2041,5 +2220,85 @@ mod tests {
         let mut retry_tx = Vec::new();
         core.sample_proprio_step(15_000, |f| retry_tx.push(f));
         assert_eq!(retry_tx.len(), NUM_JOINTS);
+    }
+
+    #[test]
+    fn single_motor_overvoltage_recovery_clears_and_reenables_without_disturbing_other_joints() {
+        let (mut core, _) = SocketCanCore::new(true).unwrap();
+        for idx in 0..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            core.ingest_rx_frame(
+                leg,
+                RsDataFrame {
+                    mode: 0x18,
+                    data2: can_id as u16,
+                    can_id: DEFAULT_HOST_ID,
+                    data1: [0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x2C],
+                }
+                .to_can_frame(),
+                10_000,
+            );
+        }
+        let _ = core.enable_motors().unwrap();
+
+        // Simulate RL thigh (flat_idx = 10, leg = Rl, can_id = 2) reporting Type-21 overVoltage.
+        let rl_thigh_idx = leg_can_to_flat_index(LegId::Rl, 2).unwrap();
+        let mut ov_data = [0u8; 8];
+        ov_data[0..4].copy_from_slice(&ROBSTRIDE_FAULT_OVERVOLTAGE.to_le_bytes());
+        let ov_frame = RsDataFrame {
+            mode: 0x15,
+            data2: 2u16,
+            can_id: DEFAULT_HOST_ID,
+            data1: ov_data,
+        }
+        .to_can_frame();
+        core.ingest_rx_frame(LegId::Rl, ov_frame, 20_000);
+        assert_eq!(
+            core.joints()[rl_thigh_idx].fault_bits,
+            ROBSTRIDE_FAULT_OVERVOLTAGE
+        );
+        assert_eq!(core.joints()[rl_thigh_idx].error_bits, 0x40);
+
+        // Phase 1 (t=20ms): emits ONLY Type-4(clear=1) + get_vbus for (Rl, can_id=2).
+        let phase1 = core
+            .begin_overvoltage_recovery(rl_thigh_idx, 20_000)
+            .unwrap();
+        assert_eq!(phase1.len(), 2);
+        assert!(phase1.iter().all(|f| f.leg == LegId::Rl));
+        assert_eq!(phase1[0].frame, RsEvent::disable(2, true).encode().unwrap());
+        assert_eq!(phase1[1].frame, RsEvent::get_vbus(2).encode().unwrap());
+        assert_eq!(core.joints()[rl_thigh_idx].fault_bits, 0);
+        assert_eq!(core.joints()[rl_thigh_idx].error_bits, 0);
+
+        // An in-flight Type-21 overVoltage arriving 2ms later is absorbed without re-dirtying fault_bits.
+        core.ingest_rx_frame(LegId::Rl, ov_frame, 22_000);
+        assert_eq!(core.joints()[rl_thigh_idx].fault_bits, 0);
+
+        // Phase 2 (t=25ms, next 200Hz tick): emits set_run_mode(Control) + enable(2) ONLY on Rl.
+        let mut maint = Vec::new();
+        core.sample_proprio_step(25_000, |f| maint.push(f));
+        let exp_mode = RsEvent::set_run_mode(2, RsRunMode::Control)
+            .encode()
+            .unwrap();
+        let exp_en = RsEvent::enable(2).encode().unwrap();
+        assert!(maint
+            .iter()
+            .any(|f| f.leg == LegId::Rl && f.frame == exp_mode));
+        assert!(maint
+            .iter()
+            .any(|f| f.leg == LegId::Rl && f.frame == exp_en));
+        // Other legs never receive disable/enable during single-joint recovery.
+        assert!(!maint
+            .iter()
+            .any(|f| f.leg != LegId::Rl && f.frame == exp_en));
+
+        // Disabling motors cancels any pending single-joint re-enable so it can never fire after disable.
+        let _ = core
+            .begin_overvoltage_recovery(rl_thigh_idx, 30_000)
+            .unwrap();
+        let _ = core.disable_motors(false).unwrap();
+        let mut after_disable = Vec::new();
+        core.sample_proprio_step(40_000, |f| after_disable.push(f));
+        assert!(!after_disable.iter().any(|f| f.frame == exp_en));
     }
 }

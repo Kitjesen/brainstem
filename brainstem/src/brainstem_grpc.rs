@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,7 @@ pub struct SharedBrain {
     pub boot_instant: Instant,
     proprio_ring: ProprioSnapshotRing,
     last_rt_tick_us: AtomicU64,
+    deferred_ov_reported_mask: AtomicU16,
     rt_started: AtomicBool,
     rt_exited: AtomicBool,
     shutting_down: AtomicBool,
@@ -54,6 +55,7 @@ impl SharedBrain {
             boot_instant: Instant::now(),
             proprio_ring: ProprioSnapshotRing::new(initial),
             last_rt_tick_us: AtomicU64::new(0),
+            deferred_ov_reported_mask: AtomicU16::new(0),
             rt_started: AtomicBool::new(false),
             rt_exited: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
@@ -70,6 +72,15 @@ impl SharedBrain {
 
     pub fn publish_proprio(&self, frame: ProprioFrame) {
         self.proprio_ring.publish(frame);
+    }
+
+    pub fn publish_deferred_overvoltage_mask(&self, mask: u16) {
+        self.deferred_ov_reported_mask
+            .store(mask, Ordering::Release);
+    }
+
+    pub fn deferred_overvoltage_reported_mask(&self) -> u16 {
+        self.deferred_ov_reported_mask.load(Ordering::Acquire)
     }
 
     pub fn latest_proprio_nonblocking(&self) -> Option<ProprioFrame> {
@@ -327,6 +338,8 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         guard
             .enable_motors_at(now)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        self.shared
+            .publish_deferred_overvoltage_mask(guard.deferred_overvoltage_reported_mask());
         Ok(Response::new(()))
     }
 
@@ -338,6 +351,8 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         guard
             .disable_motors(false)
             .map_err(|e| Status::internal(e.to_string()))?;
+        self.shared
+            .publish_deferred_overvoltage_mask(guard.deferred_overvoltage_reported_mask());
         Ok(Response::new(()))
     }
 
@@ -989,6 +1004,8 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         guard
             .clear_motor_fault()
             .map_err(|e| Status::internal(e.to_string()))?;
+        self.shared
+            .publish_deferred_overvoltage_mask(guard.deferred_overvoltage_reported_mask());
         Ok(Response::new(()))
     }
 
@@ -1405,13 +1422,17 @@ fn build_voltage(shared: &SharedBrain) -> rpc::Voltage {
 }
 
 fn build_motor_status(shared: &SharedBrain) -> rpc::MotorStatusResponse {
+    let deferred_ov_mask = shared.deferred_overvoltage_reported_mask();
     let motors = shared
         .latest_proprio_lockfree()
         .joints
         .iter()
         .enumerate()
         .map(|(idx, j)| {
-            let err = j.error_bits | doso_hal::robostride::fault_bits_to_error_u8(j.fault_bits);
+            let mut err = j.error_bits | doso_hal::robostride::fault_bits_to_error_u8(j.fault_bits);
+            if (deferred_ov_mask & (1u16 << idx)) != 0 {
+                err |= doso_safety::COMPRESSED_OVERVOLTAGE_BIT;
+            }
             rpc::MotorState {
                 id: idx as u32,
                 online: j.online,
