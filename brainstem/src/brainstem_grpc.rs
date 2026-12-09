@@ -349,7 +349,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         }
         let mut guard = self.shared.lock_engine();
         guard
-            .disable_motors(false)
+            .safe_sit_and_disable("grpc_disable")
             .map_err(|e| Status::internal(e.to_string()))?;
         self.shared
             .publish_deferred_overvoltage_mask(guard.deferred_overvoltage_reported_mask());
@@ -1109,7 +1109,7 @@ impl rpc::robot_external_control_server::RobotExternalControl for BrainstemGrpcS
             .verify_external_token(&tok)
             .map_err(|e| Status::permission_denied(e.to_string()))?;
         guard
-            .disable_motors(false)
+            .safe_sit_and_disable("external_disable")
             .map_err(|e| Status::internal(e.to_string()))?;
         Ok(Response::new(ext_status(&guard, false)))
     }

@@ -917,8 +917,72 @@ fn walk_tick_zero_does_not_trip_profile_bound_and_damp_ramps_from_infer_kp() {
         );
     }
 
-    // 2. Damp from Walking (infer_kp = 73/80) must ramp from active kp (NO spike to stand_kp=200!)
-    //    and call disable_motors(false) upon completing to Grounded.
+    // 2a. Damp from upright Walking smoothly executes SitDown -> Grounded -> disable (no kp=0 slam!).
+    engine.damp().unwrap();
+    assert_eq!(
+        engine.status_snapshot(now_us).fsm_state,
+        FsmState::Transitioning
+    );
+    assert!(engine.pending_disable_after_sit());
+    for _ in 0..4 {
+        now_us += 5_000;
+        engine.tick_200hz(now_us);
+    }
+    let smooth_sit_cmd = mock_state.lock().unwrap().last_cmd;
+    assert!(
+        smooth_sit_cmd.0[0].kp >= 73.0 - 1e-6,
+        "upright damp() must smoothly sit down with active kp, got {}",
+        smooth_sit_cmd.0[0].kp
+    );
+    for _ in 0..320 {
+        for _ in 0..4 {
+            now_us += 5_000;
+            engine.tick_200hz(now_us);
+        }
+        if engine.status_snapshot(now_us).fsm_state == FsmState::Grounded
+            && !engine.status_snapshot(now_us).motor_output_enabled
+        {
+            break;
+        }
+    }
+    let after_smooth_sit = engine.status_snapshot(now_us);
+    assert_eq!(after_smooth_sit.fsm_state, FsmState::Grounded);
+    assert!(!after_smooth_sit.motor_output_enabled);
+    assert!(!mock_state.lock().unwrap().motors_enabled);
+
+    // 2b. Damp from non-upright/tilted Walking ramps smoothly from active infer_kp (NO spike to 200!)
+    //     over 0.50s (25 ticks: tick 1 = 24/25 = 96% of 73.0) and disables after stationary settle.
+    engine.enable_motors().unwrap();
+    engine.stand_up().unwrap();
+    for _ in 0..=155 {
+        for _ in 0..4 {
+            now_us += 5_000;
+            engine.tick_200hz(now_us);
+        }
+    }
+    engine
+        .set_walk_velocity(WalkCommand {
+            vx: 0.25,
+            vy: 0.0,
+            yaw: 0.0,
+        })
+        .unwrap();
+    for _ in 0..4 {
+        now_us += 5_000;
+        engine.tick_200hz(now_us);
+    }
+    mock_state.lock().unwrap().imu_override = Some(ImuState {
+        gyro_rad_s: [0.0; 3],
+        accel_m_s2: [9.80665, 0.0, 0.0],
+        quat_wxyz: [0.707, 0.0, 0.707, 0.0],
+        projected_gravity: [1.0, 0.0, 0.0],
+        timestamp_us: now_us,
+        online: true,
+    });
+    for _ in 0..4 {
+        now_us += 5_000;
+        engine.tick_200hz(now_us);
+    }
     engine.damp().unwrap();
     for _ in 0..4 {
         now_us += 5_000;
@@ -933,17 +997,18 @@ fn walk_tick_zero_does_not_trip_profile_bound_and_damp_ramps_from_infer_kp() {
         );
     }
     assert!(
-        (damp_tick0_cmd.0[0].kp - 73.0 * 0.8).abs() < 1e-6,
-        "Damp tick 1 hip kp should step immediately to 80% of active infer_kp=73.0 (58.4), got {}",
+        (damp_tick0_cmd.0[0].kp - 73.0 * (24.0 / 25.0)).abs() < 1e-6,
+        "Damp tick 1 hip kp should step smoothly to 24/25 of active infer_kp=73.0 (70.08), got {}",
         damp_tick0_cmd.0[0].kp
     );
 
-    for _ in 0..60 {
+    for _ in 0..90 {
         for _ in 0..4 {
             now_us += 5_000;
             engine.tick_200hz(now_us);
         }
     }
+    mock_state.lock().unwrap().imu_override = None;
     let after_damp = engine.status_snapshot(now_us);
     assert_eq!(after_damp.fsm_state, FsmState::Grounded);
     assert!(!after_damp.motor_output_enabled);
@@ -1112,14 +1177,20 @@ fn stand_up_enable_preconditions_and_safety_trip_clear_fault_reset_fsm() {
         engine.tick_200hz(now_us);
     }
     let soft_tripped = engine.status_snapshot(now_us);
-    assert_eq!(soft_tripped.fsm_state, FsmState::Damping);
+    assert_eq!(soft_tripped.fsm_state, FsmState::Transitioning);
+    assert!(engine.controlled_fault_sit());
+    assert!(engine.pending_disable_after_sit());
     assert!(soft_tripped.motor_output_enabled);
     assert!(soft_tripped.critical_motor_fault);
 
-    for _ in 0..60 {
+    for _ in 0..200 {
         for _ in 0..4 {
             now_us += 5_000;
             engine.tick_200hz(now_us);
+        }
+        let cur = engine.status_snapshot(now_us);
+        if cur.fsm_state == FsmState::Grounded && !cur.motor_output_enabled {
+            break;
         }
     }
     let tripped = engine.status_snapshot(now_us);
@@ -1250,7 +1321,7 @@ fn walk_zero_lease_expiry_stand_up_exit_and_damp_wheel_kd_parity() {
     }
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
 
-    // 4. Damp from Walking ramps kd from infer_kd (wheel=1.0) to buildDampKd (legs=8.0, wheels=3.0)
+    // 4. Damp from tilted Walking ramps kd smoothly over 0.50s (25 ticks) to buildDampKd (legs=8.0, wheels=3.0)
     engine
         .set_walk_velocity(WalkCommand {
             vx: 0.3,
@@ -1259,8 +1330,17 @@ fn walk_zero_lease_expiry_stand_up_exit_and_damp_wheel_kd_parity() {
         })
         .unwrap();
     step_50hz(&mut engine, &mut now_us);
+    mock_state.lock().unwrap().imu_override = Some(ImuState {
+        gyro_rad_s: [0.0; 3],
+        accel_m_s2: [9.80665, 0.0, 0.0],
+        quat_wxyz: [0.707, 0.0, 0.707, 0.0],
+        projected_gravity: [1.0, 0.0, 0.0],
+        timestamp_us: now_us,
+        online: true,
+    });
+    step_50hz(&mut engine, &mut now_us);
     engine.damp().unwrap();
-    for _ in 0..6 {
+    for _ in 0..26 {
         step_50hz(&mut engine, &mut now_us);
     }
     let damp_settled = mock_state.lock().unwrap().last_cmd;
@@ -1365,9 +1445,24 @@ fn yunzhuo_h_interlock_and_stairs_cts_entry_secondary_slew_limit() {
         }
     }
 
-    // 3. Falling H=false immediately disables motors and returns to Grounded
+    // 3. Falling H=false while Walking smoothly executes SitDown -> Grounded -> disable (no slam!)
     mock_state.lock().unwrap().pad.h_enabled = Some(false);
     step_200hz(&mut engine, &mut now_us, 1);
+    let mid_snap = engine.status_snapshot(now_us);
+    assert!(
+        mid_snap.motor_output_enabled,
+        "H falling edge while Walking must smoothly SitDown instead of dropping motors mid-air"
+    );
+    assert_eq!(mid_snap.fsm_state, FsmState::Transitioning);
+    assert!(engine.pending_disable_after_sit());
+
+    for _ in 0..320 {
+        step_200hz(&mut engine, &mut now_us, 4);
+        let cur = engine.status_snapshot(now_us);
+        if cur.fsm_state == FsmState::Grounded && !cur.motor_output_enabled {
+            break;
+        }
+    }
     let snap = engine.status_snapshot(now_us);
     assert!(!snap.motor_output_enabled);
     assert_eq!(snap.fsm_state, FsmState::Grounded);
@@ -1734,7 +1829,12 @@ fn damp_waits_for_stationary_and_times_out_safely() {
     }
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
 
-    // Enter Damp while leg joint is still moving (0.8 rad/s > 0.15 rad/s threshold)
+    // Enter Damp while non-upright (tilted) and leg joint is still moving (0.8 rad/s > 0.15 rad/s threshold)
+    let mut tilted = *engine.latest_proprio();
+    tilted.imu.projected_gravity = [1.0, 0.0, 0.0];
+    engine.inject_sim_state(tilted);
+    now_us += 5_000;
+    engine.tick_200hz(now_us);
     engine.damp().unwrap();
     for _ in 0..80 {
         tick4(&mut engine, &mut now_us);
@@ -1767,8 +1867,13 @@ fn damp_waits_for_stationary_and_times_out_safely() {
         tick4(&mut engine, &mut now_us);
     }
     *joint_vel.lock().unwrap() = 1.2;
+    let mut tilted2 = *engine.latest_proprio();
+    tilted2.imu.projected_gravity = [1.0, 0.0, 0.0];
+    engine.inject_sim_state(tilted2);
+    now_us += 5_000;
+    engine.tick_200hz(now_us);
     engine.damp().unwrap();
-    for _ in 0..260 {
+    for _ in 0..285 {
         tick4(&mut engine, &mut now_us);
     }
     let timeout_snap = engine.status_snapshot(now_us);
@@ -1842,13 +1947,24 @@ fn idle_yunzhuo_allows_grpc_and_h_low_only_disables_on_falling_edge() {
         ControlOwner::Grpc
     );
 
-    // Active falling edge H: true -> false DOES disable motors and release YunZhuo ownership
+    // Active falling edge H: true -> false releases ownership and smoothly executes SitDown -> Grounded -> disable
     mock_state.lock().unwrap().pad.h_enabled = Some(true);
     now_us += 5_000;
     engine.tick_200hz(now_us);
     mock_state.lock().unwrap().pad.h_enabled = Some(false);
     now_us += 5_000;
     engine.tick_200hz(now_us);
+    let mid_fall = engine.status_snapshot(now_us);
+    assert_eq!(mid_fall.source_owner, ControlOwner::None);
+    assert_eq!(mid_fall.fsm_state, FsmState::Transitioning);
+    assert!(engine.pending_disable_after_sit());
+    for _ in 0..320 {
+        tick4(&mut engine, &mut now_us);
+        let cur = engine.status_snapshot(now_us);
+        if cur.fsm_state == FsmState::Grounded && !cur.motor_output_enabled {
+            break;
+        }
+    }
     let after_fall = engine.status_snapshot(now_us);
     assert!(!after_fall.motor_output_enabled);
     assert_eq!(after_fall.fsm_state, FsmState::Grounded);
@@ -2269,7 +2385,8 @@ fn p0_dart_safety_parity_red_estop_r1_l1_settle_soft_trip_and_low_voltage() {
     }
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
 
-    // ── 3. Body tilt alone does NOT trip; real MotorFaultOrOvertemp soft-trips into pure passive damping (kp == 0.0) ──
+    // ── 3. Body tilt alone does NOT trip; sustained MotorFaultOrOvertemp while tilted enters
+    //    slow 0.50s progressive ramp Damping with the faulted joint gated to kp == 0.0 ──
     let mut tilted = *engine.latest_proprio();
     tilted.imu.projected_gravity = [1.0, 0.0, 0.0];
     for _ in 0..4 {
@@ -2287,20 +2404,30 @@ fn p0_dart_safety_parity_red_estop_r1_l1_settle_soft_trip_and_low_voltage() {
         engine.tick_200hz(now_us);
     }
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Damping);
-    for tick_idx in 0..10 {
+    let mut prev_healthy_kp = 200.0_f64;
+    for tick_idx in 0..26 {
         for _ in 0..4 {
             now_us += 5_000;
+            engine.inject_sim_state(faulted);
             engine.tick_200hz(now_us);
             let cmd = mock_state.lock().unwrap().last_cmd;
-            for j in 0..12 {
-                assert_eq!(
-                    cmd.0[j].kp, 0.0,
-                    "soft-trip damp tick {tick_idx} joint {j} must NEVER spike Kp back above 0.0 (got {})",
-                    cmd.0[j].kp
-                );
-            }
+            assert_eq!(
+                cmd.0[0].kp, 0.0,
+                "faulted joint 0 must stay gated to kp == 0.0 during Damping tick {tick_idx}"
+            );
+            assert!(
+                cmd.0[1].kp <= prev_healthy_kp + 1e-9,
+                "healthy joint 1 kp must ramp down monotonically without rebounding (prev={prev_healthy_kp}, got={})",
+                cmd.0[1].kp
+            );
+            prev_healthy_kp = cmd.0[1].kp;
         }
     }
+    assert_eq!(
+        mock_state.lock().unwrap().last_cmd.0[1].kp,
+        0.0,
+        "after 0.50s (25-tick) progressive ramp, healthy leg kp must reach 0.0"
+    );
     // Red button clears the latched fault without needing gRPC
     mock_state.lock().unwrap().pad.damp_btn = true;
     tick4(&mut engine, &mut now_us);
@@ -2561,9 +2688,25 @@ fn app_enable_coexists_with_yunzhuo_sticks_and_h_transitions() {
         ControlOwner::Grpc
     );
 
-    // 5. Flipping H high -> low still unconditionally disables motors as the hardware safety kill.
+    // 5. Flipping H high -> low while Walking revokes lease and smoothly executes SitDown -> Grounded -> disable.
     mock_state.lock().unwrap().pad.h_enabled = Some(false);
     tick4(&mut engine, &mut now_us);
+    assert_eq!(
+        engine.status_snapshot(now_us).fsm_state,
+        FsmState::Transitioning
+    );
+    assert!(engine.pending_disable_after_sit());
+    assert_eq!(
+        engine.status_snapshot(now_us).source_owner,
+        ControlOwner::None
+    );
+    for _ in 0..320 {
+        tick4(&mut engine, &mut now_us);
+        let cur = engine.status_snapshot(now_us);
+        if cur.fsm_state == FsmState::Grounded && !cur.motor_output_enabled {
+            break;
+        }
+    }
     assert!(!engine.status_snapshot(now_us).motor_output_enabled);
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Grounded);
 }

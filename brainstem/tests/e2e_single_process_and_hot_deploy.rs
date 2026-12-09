@@ -2467,3 +2467,93 @@ fn proprio_snapshot_ring_concurrent_publish_and_read() {
     let final_frame = ring.read_latest().expect("final snapshot present");
     assert_eq!(final_frame.sequence, 10_000);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_disable_smoothly_sits_down_when_upright_and_disables_immediately_when_grounded() {
+    use doso_core::FsmState;
+
+    let mut engine = BrainEngine::new(
+        Box::new(BenchNullHal::new(true)),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    preload_packages(&mut engine, &packages_root()).expect("preload baseline packages");
+    let shared = Arc::new(SharedBrain::new(engine));
+    let mut now_us = shared.now_us();
+    {
+        let mut g = shared.lock_engine();
+        g.tick_200hz(now_us);
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let svc = Arc::new(BrainstemGrpcServer {
+        shared: shared.clone(),
+    });
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(RobotControlServer::from_arc(svc))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut client = RobotControlClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    // 1. Enable & StandUp via gRPC -> Standing
+    client.enable(()).await.unwrap();
+    client.stand_up(()).await.unwrap();
+    {
+        let mut g = shared.lock_engine();
+        for _ in 0..160 {
+            for _ in 0..4 {
+                now_us += 5_000;
+                g.tick_200hz(now_us);
+            }
+        }
+        assert_eq!(g.status_snapshot(now_us).fsm_state, FsmState::Standing);
+        assert!(g.safety.motor_output_enabled());
+    }
+
+    // 2. Calling gRPC Disable while Standing must NOT drop motors immediately — must smoothly SitDown first!
+    client.disable(()).await.unwrap();
+    {
+        let g = shared.lock_engine();
+        let st = g.status_snapshot(now_us);
+        assert_eq!(
+            st.fsm_state,
+            FsmState::Transitioning,
+            "gRPC Disable while Standing must enter smooth SitDown instead of cutting motors"
+        );
+        assert!(st.motor_output_enabled);
+        assert!(g.pending_disable_after_sit());
+    }
+
+    // Drive SitDown ticks to completion -> Grounded & motors automatically disabled!
+    {
+        let mut g = shared.lock_engine();
+        for _ in 0..200 {
+            for _ in 0..4 {
+                now_us += 5_000;
+                g.tick_200hz(now_us);
+            }
+            let st = g.status_snapshot(now_us);
+            if st.fsm_state == FsmState::Grounded && !st.motor_output_enabled {
+                break;
+            }
+        }
+        let st = g.status_snapshot(now_us);
+        assert_eq!(st.fsm_state, FsmState::Grounded);
+        assert!(!st.motor_output_enabled);
+    }
+
+    // 3. Calling gRPC Disable when already Grounded disables motors immediately!
+    client.enable(()).await.unwrap();
+    assert!(shared.lock_engine().safety.motor_output_enabled());
+    client.disable(()).await.unwrap();
+    assert!(!shared.lock_engine().safety.motor_output_enabled());
+}

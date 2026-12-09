@@ -9,6 +9,98 @@ pub const YUNZHUO_DOG_RAMP_UP_US: u64 = 200_000;
 pub const YUNZHUO_WATCHDOG_TIMEOUT_US: u64 = 500_000;
 pub const YUNZHUO_STICK_CENTER_DEADZONE: f64 = 0.10;
 pub const YUNZHUO_DIRECTION_ARM_DEADZONE: f64 = 0.02;
+/// Consecutive healthy serial frames required to confirm `H` falling edge or `RED` E-stop
+/// rising edge on YunZhuo SBUS/SUBS links (~21-42ms at 70-140Hz), preventing 1-2 corrupted
+/// unchecksummed SBUS frames from false-triggering a motor cut.
+pub const YUNZHUO_SAFETY_SWITCH_CONFIRM_FRAMES: u8 = 3;
+
+/// Anti-glitch streak filter for YunZhuo `H` (falling edge) and `RED` (rising edge) switches.
+#[derive(Debug, Clone)]
+pub struct SbusSafetySwitchFilter {
+    confirm_frames: u8,
+    confirmed_h: Option<bool>,
+    h_fall_streak: u8,
+    confirmed_red: bool,
+    red_rise_streak: u8,
+}
+
+impl Default for SbusSafetySwitchFilter {
+    fn default() -> Self {
+        Self::new(YUNZHUO_SAFETY_SWITCH_CONFIRM_FRAMES)
+    }
+}
+
+impl SbusSafetySwitchFilter {
+    pub const fn new(confirm_frames: u8) -> Self {
+        Self {
+            confirm_frames,
+            confirmed_h: None,
+            h_fall_streak: 0,
+            confirmed_red: false,
+            red_rise_streak: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.confirmed_h = None;
+        self.h_fall_streak = 0;
+        self.confirmed_red = false;
+        self.red_rise_streak = 0;
+    }
+
+    /// Filters a decoded `YunZhuoState` in place, suppressing 1..`(confirm_frames-1)`-frame
+    /// transient `H: true -> false` drops and `RED: false -> true` spikes.
+    /// Returns `(h_glitch_suppressed, red_glitch_suppressed)`.
+    pub fn apply(&mut self, yz: &mut YunZhuoState) -> (bool, bool) {
+        let threshold = self.confirm_frames.max(1);
+        if !yz.healthy {
+            self.h_fall_streak = 0;
+            self.red_rise_streak = 0;
+            let red_suppressed = yz.red && !self.confirmed_red;
+            yz.red = self.confirmed_red;
+            return (false, red_suppressed);
+        }
+
+        let mut h_suppressed = false;
+        match self.confirmed_h {
+            None => {
+                self.confirmed_h = Some(yz.h);
+                self.h_fall_streak = 0;
+            }
+            Some(true) if !yz.h => {
+                self.h_fall_streak = self.h_fall_streak.saturating_add(1);
+                if self.h_fall_streak < threshold {
+                    yz.h = true;
+                    h_suppressed = true;
+                } else {
+                    self.confirmed_h = Some(false);
+                    self.h_fall_streak = 0;
+                }
+            }
+            _ => {
+                self.confirmed_h = Some(yz.h);
+                self.h_fall_streak = 0;
+            }
+        }
+
+        let mut red_suppressed = false;
+        if !self.confirmed_red && yz.red {
+            self.red_rise_streak = self.red_rise_streak.saturating_add(1);
+            if self.red_rise_streak < threshold {
+                yz.red = false;
+                red_suppressed = true;
+            } else {
+                self.confirmed_red = true;
+                self.red_rise_streak = 0;
+            }
+        } else if !yz.red {
+            self.confirmed_red = false;
+            self.red_rise_streak = 0;
+        }
+
+        (h_suppressed, red_suppressed)
+    }
+}
 
 /// Maps a signed stick input through a deadzone into a bounded command, matching
 /// `shapeSignedCommand` in Dart `real_control_dog.dart`.
@@ -757,8 +849,8 @@ mod linux_reader {
     };
 
     use super::{
-        GSState, JoystickPadMapper, LinuxJsEvent, YunZhuoModeStateMachine, YunZhuoState,
-        YUNZHUO_WATCHDOG_TIMEOUT_US,
+        GSState, JoystickPadMapper, LinuxJsEvent, SbusSafetySwitchFilter, YunZhuoModeStateMachine,
+        YunZhuoState, YUNZHUO_WATCHDOG_TIMEOUT_US,
     };
 
     const PROBE_SWITCH_TIMEOUT: Duration = Duration::from_millis(450);
@@ -944,6 +1036,7 @@ mod linux_reader {
     struct SharedRemoteSlot {
         boot: Instant,
         yunzhuo_machine: YunZhuoModeStateMachine,
+        safety_switch_filter: SbusSafetySwitchFilter,
         yunzhuo_pad: RemotePadState,
         yunzhuo_last_rx: Option<Instant>,
         externally_enabled: bool,
@@ -973,6 +1066,7 @@ mod linux_reader {
             let shared = Arc::new(Mutex::new(SharedRemoteSlot {
                 boot,
                 yunzhuo_machine: YunZhuoModeStateMachine::new(),
+                safety_switch_filter: SbusSafetySwitchFilter::default(),
                 yunzhuo_pad: RemotePadState::default(),
                 yunzhuo_last_rx: None,
                 externally_enabled: false,
@@ -1074,6 +1168,7 @@ mod linux_reader {
                     "YunZhuo input watchdog expired without healthy frame; resetting input"
                 );
                 guard.yunzhuo_machine.reset_for_input_loss();
+                guard.safety_switch_filter.reset();
                 guard.yunzhuo_pad = RemotePadState::default();
                 guard.yunzhuo_last_rx = None;
                 guard.pending_l1 = false;
@@ -1220,6 +1315,7 @@ mod linux_reader {
             );
             {
                 let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                guard.safety_switch_filter.reset();
                 guard.live_status.serial_open = false;
                 guard.live_status.protocol = None;
                 guard.live_status.last_error = Some(reason.to_string());
@@ -1489,7 +1585,19 @@ mod linux_reader {
             {
                 let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                 let rel_us = now_inst.saturating_duration_since(guard.boot).as_micros() as u64;
-                let yz = YunZhuoState::from_channels(channels, flags);
+                let mut yz = YunZhuoState::from_channels(channels, flags);
+                let (h_suppressed, red_suppressed) = guard.safety_switch_filter.apply(&mut yz);
+                if h_suppressed || red_suppressed {
+                    tracing::warn!(
+                        port = port_label,
+                        protocol = protocol.as_str(),
+                        h_suppressed,
+                        red_suppressed,
+                        ch5_h = channels[5],
+                        ch12_red = channels[12],
+                        "Suppressed transient YunZhuo H/RED glitch (awaiting 3 consecutive frames)"
+                    );
+                }
                 guard.live_status.protocol = Some(protocol);
                 guard.live_status.frames_rx = guard.live_status.frames_rx.saturating_add(1);
                 guard.live_status.healthy = yz.healthy;
@@ -1811,6 +1919,7 @@ mod linux_reader {
             let shared = Arc::new(Mutex::new(SharedRemoteSlot {
                 boot: t0,
                 yunzhuo_machine: YunZhuoModeStateMachine::default(),
+                safety_switch_filter: SbusSafetySwitchFilter::default(),
                 yunzhuo_pad: RemotePadState::default(),
                 yunzhuo_last_rx: None,
                 externally_enabled: false,
@@ -1892,6 +2001,83 @@ mod linux_reader {
                     Some(t0 + Duration::from_millis(20)),
                     "failsafe frame must neither advance nor wipe yunzhuo_last_rx"
                 );
+            }
+        }
+
+        #[test]
+        fn sbus_reader_filters_1_to_2_frame_h_and_red_glitches_and_confirms_on_3rd() {
+            let t0 = Instant::now();
+            let shared = Arc::new(Mutex::new(SharedRemoteSlot {
+                boot: t0,
+                yunzhuo_machine: YunZhuoModeStateMachine::default(),
+                safety_switch_filter: SbusSafetySwitchFilter::default(),
+                yunzhuo_pad: RemotePadState::default(),
+                yunzhuo_last_rx: None,
+                externally_enabled: false,
+                pending_l1: false,
+                pending_l2: false,
+                pending_r1: false,
+                pending_r2: false,
+                receiving_logged: false,
+                unhealthy_warned: false,
+                unarmed_warned: false,
+                prev_aux_high: None,
+                live_status: YunZhuoLiveStatus::default(),
+                js_mapper: JoystickPadMapper::new(),
+            }));
+            let mut ch_on = [1002u16; 16];
+            ch_on[5] = crate::yunzhuo::SBUS_HIGH; // H = true
+            ch_on[12] = crate::yunzhuo::SBUS_LOW; // RED = false
+
+            LinuxRemoteInputReader::apply_yunzhuo_channels(
+                &shared,
+                "/dev/yunzhuo",
+                YunZhuoWireProtocol::Sbus100k8E2,
+                t0 + Duration::from_millis(14),
+                &ch_on,
+                0x00,
+            );
+            assert_eq!(shared.lock().unwrap().yunzhuo_pad.h_enabled, Some(true));
+            assert!(!shared.lock().unwrap().yunzhuo_pad.damp_btn);
+
+            // 2 corrupted frames with H=false and RED=true must be suppressed!
+            let mut ch_glitch = ch_on;
+            ch_glitch[5] = crate::yunzhuo::SBUS_LOW;
+            ch_glitch[12] = crate::yunzhuo::SBUS_HIGH;
+            for step in 1..=2u64 {
+                LinuxRemoteInputReader::apply_yunzhuo_channels(
+                    &shared,
+                    "/dev/yunzhuo",
+                    YunZhuoWireProtocol::Sbus100k8E2,
+                    t0 + Duration::from_millis(14 * (step + 1)),
+                    &ch_glitch,
+                    0x00,
+                );
+                let g = shared.lock().unwrap();
+                assert_eq!(
+                    g.yunzhuo_pad.h_enabled,
+                    Some(true),
+                    "glitch frame {step} must NOT drop H"
+                );
+                assert!(
+                    !g.yunzhuo_pad.damp_btn,
+                    "glitch frame {step} must NOT fire RED E-stop"
+                );
+            }
+
+            // 3rd consecutive genuine frame confirms both H=false and RED=true!
+            LinuxRemoteInputReader::apply_yunzhuo_channels(
+                &shared,
+                "/dev/yunzhuo",
+                YunZhuoWireProtocol::Sbus100k8E2,
+                t0 + Duration::from_millis(56),
+                &ch_glitch,
+                0x00,
+            );
+            {
+                let g = shared.lock().unwrap();
+                assert_eq!(g.yunzhuo_pad.h_enabled, Some(false));
+                assert!(g.yunzhuo_pad.damp_btn);
             }
         }
     }

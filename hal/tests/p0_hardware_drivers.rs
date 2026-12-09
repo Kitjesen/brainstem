@@ -1561,3 +1561,54 @@ fn socketcan_preserves_faults_while_enabled_merges_error_bits_and_retries_stale_
         .iter()
         .any(|f| f.leg == LegId::Fr && f.frame == expected_rpt));
 }
+
+#[test]
+fn sbus_safety_switch_filter_rejects_glitches_and_confirms_after_3_frames() {
+    let mut filter = doso_hal::SbusSafetySwitchFilter::default();
+    let mut s = YunZhuoState {
+        healthy: true,
+        h: true,
+        red: false,
+        ..YunZhuoState::default()
+    };
+    assert_eq!(filter.apply(&mut s), (false, false));
+    assert!(s.h && !s.red);
+
+    // Single and double glitch frames dropping H and asserting RED must be suppressed.
+    for _ in 0..2 {
+        let mut glitch = YunZhuoState {
+            healthy: true,
+            h: false,
+            red: true,
+            ..YunZhuoState::default()
+        };
+        assert_eq!(filter.apply(&mut glitch), (true, true));
+        assert!(glitch.h, "transient H drop must be suppressed");
+        assert!(!glitch.red, "transient RED spike must be suppressed");
+    }
+
+    // A clean frame resets both glitch streaks completely.
+    let mut clean = YunZhuoState {
+        healthy: true,
+        h: true,
+        red: false,
+        ..YunZhuoState::default()
+    };
+    assert_eq!(filter.apply(&mut clean), (false, false));
+
+    // Genuine 3-frame H=false + RED=true confirms cleanly on frame 3.
+    for frame in 1..=3 {
+        let mut req = YunZhuoState {
+            healthy: true,
+            h: false,
+            red: true,
+            ..YunZhuoState::default()
+        };
+        let (h_sup, r_sup) = filter.apply(&mut req);
+        if frame < 3 {
+            assert!(h_sup && r_sup && req.h && !req.red);
+        } else {
+            assert!(!h_sup && !r_sup && !req.h && req.red);
+        }
+    }
+}
