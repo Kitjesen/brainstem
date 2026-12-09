@@ -55,6 +55,7 @@ impl HalBackend for BenchNullHal {
             error_bits: 0,
             fault_bits: 0,
             vbus_v: 50.4,
+            vbus_updated_us: now_us,
             last_seen_us: now_us,
             online: true,
         });
@@ -113,6 +114,10 @@ impl HalBackend for BenchNullHal {
             self.tx_frames += 16;
         }
         Ok(())
+    }
+
+    fn recover_overvoltage_joint(&mut self, flat_idx: usize, _now_us: u64) -> Result<bool> {
+        Ok(self.tx_enabled && self.motors_enabled && flat_idx < NUM_JOINTS)
     }
 
     fn diagnostics(&self) -> HalDiagnostics {

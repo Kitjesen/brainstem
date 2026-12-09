@@ -112,6 +112,7 @@ struct InputChannelState {
     term_widths: Vec<usize>,
     /// Ring of `history.length` frames, each `single_dim` doubles.
     frames: Vec<f64>,
+    staged_frames: Vec<f64>,
     initialized: bool,
     single_scratch: Vec<f64>,
     packed_f64: Vec<f64>,
@@ -126,6 +127,7 @@ impl InputChannelState {
         let term_widths = spec.terms.iter().map(ObsTerm::width).collect();
         Self {
             frames: vec![0.0; single_dim * spec.history.length],
+            staged_frames: vec![0.0; single_dim * spec.history.length],
             initialized: false,
             single_scratch: vec![0.0; single_dim],
             packed_f64: vec![0.0; total_dim],
@@ -139,10 +141,16 @@ impl InputChannelState {
 
     fn reset(&mut self) {
         self.frames.fill(0.0);
+        self.staged_frames.fill(0.0);
         self.single_scratch.fill(0.0);
         self.packed_f64.fill(0.0);
         self.packed_tensor.fill(0.0);
         self.initialized = false;
+    }
+
+    fn commit_staged(&mut self) {
+        std::mem::swap(&mut self.frames, &mut self.staged_frames);
+        self.initialized = true;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -508,22 +516,22 @@ impl InputChannelState {
             match self.spec.history.padding {
                 HistoryPadding::RepeatFirst => {
                     for k in 0..h_len {
-                        self.frames[k * self.single_dim..(k + 1) * self.single_dim]
+                        self.staged_frames[k * self.single_dim..(k + 1) * self.single_dim]
                             .copy_from_slice(&self.single_scratch);
                     }
                 }
                 HistoryPadding::Zero => {
-                    self.frames.fill(0.0);
-                    self.frames[(h_len - 1) * self.single_dim..h_len * self.single_dim]
+                    self.staged_frames.fill(0.0);
+                    self.staged_frames[(h_len - 1) * self.single_dim..h_len * self.single_dim]
                         .copy_from_slice(&self.single_scratch);
                 }
             }
-            self.initialized = true;
         } else if h_len == 1 {
-            self.frames.copy_from_slice(&self.single_scratch);
+            self.staged_frames.copy_from_slice(&self.single_scratch);
         } else {
-            self.frames.copy_within(self.single_dim.., 0);
-            self.frames[(h_len - 1) * self.single_dim..h_len * self.single_dim]
+            self.staged_frames[..(h_len - 1) * self.single_dim]
+                .copy_from_slice(&self.frames[self.single_dim..]);
+            self.staged_frames[(h_len - 1) * self.single_dim..h_len * self.single_dim]
                 .copy_from_slice(&self.single_scratch);
         }
 
@@ -531,14 +539,14 @@ impl InputChannelState {
         match self.spec.history.layout {
             HistoryLayout::FrameMajor => match self.spec.history.order {
                 HistoryOrder::OldestFirst => {
-                    self.packed_f64[..hist_total].copy_from_slice(&self.frames);
+                    self.packed_f64[..hist_total].copy_from_slice(&self.staged_frames);
                 }
                 HistoryOrder::NewestFirst => {
                     for k in 0..h_len {
                         let src_k = h_len - 1 - k;
                         self.packed_f64[k * self.single_dim..(k + 1) * self.single_dim]
                             .copy_from_slice(
-                                &self.frames
+                                &self.staged_frames
                                     [src_k * self.single_dim..(src_k + 1) * self.single_dim],
                             );
                     }
@@ -555,7 +563,8 @@ impl InputChannelState {
                             HistoryOrder::NewestFirst => h_len - 1 - k,
                         };
                         let base = frame_idx * self.single_dim + src_term_offset;
-                        self.packed_f64[dst..dst + w].copy_from_slice(&self.frames[base..base + w]);
+                        self.packed_f64[dst..dst + w]
+                            .copy_from_slice(&self.staged_frames[base..base + w]);
                         dst += w;
                     }
                     src_term_offset += w;
@@ -670,11 +679,10 @@ impl CompiledPolicyGraph {
         let step_dt = self.manifest.model.step_dt_s;
         let motion_jump = self.manifest.capabilities.motion_jump.as_ref();
         let motion_frame = ctx.motion_frame.unwrap_or(self.step_index);
-        let yaw0_inv = if motion_jump.is_some() {
+        let candidate_yaw0_inv = if motion_jump.is_some() {
             Some(
-                *self
-                    .motion_yaw0_inv
-                    .get_or_insert_with(|| yaw_only_inv(ctx.quat_wxyz)),
+                self.motion_yaw0_inv
+                    .unwrap_or_else(|| yaw_only_inv(ctx.quat_wxyz)),
             )
         } else {
             None
@@ -689,7 +697,7 @@ impl CompiledPolicyGraph {
                 step_dt,
                 motion_jump,
                 motion_frame,
-                yaw0_inv,
+                candidate_yaw0_inv,
             );
         }
 
@@ -734,7 +742,14 @@ impl CompiledPolicyGraph {
             raw_hw[hw_idx] = vf;
         }
 
-        // Update raw action history BEFORE target clipping/slew (exact match to Dart!).
+        // Commit staged history buffers, yaw anchor, raw action history, and step counter
+        // ONLY after inference and all output checks succeed.
+        if let Some(y0) = candidate_yaw0_inv {
+            self.motion_yaw0_inv = Some(y0);
+        }
+        for ch in &mut self.channels {
+            ch.commit_staged();
+        }
         let zero_cmd = ctx.velocity_cmd.is_zero();
         let mut next_hist_raw = raw_hw;
         if self.manifest.action_decode.zero_command_wheel_history && zero_cmd {
@@ -1318,5 +1333,128 @@ gains:
         assert!(out_slew.target_action.0[0].is_finite());
         assert!(out_slew.target_action.0[1] >= m_slew.action_decode.lower_limits[1]);
         assert!(out_slew.target_action.0[1] <= m_slew.action_decode.upper_limits[1]);
+    }
+
+    #[test]
+    fn failed_inference_preserves_history_step_index_and_yaw_anchor() {
+        struct ToggleBackend {
+            fail_infer: bool,
+            raw_val: f32,
+        }
+        impl InferenceBackend for ToggleBackend {
+            fn backend_name(&self) -> &'static str {
+                "toggle-mock"
+            }
+            fn infer_into(
+                &mut self,
+                _inputs: &[(&str, &[f32])],
+                outputs: &mut [Vec<f32>],
+            ) -> anyhow::Result<()> {
+                if self.fail_infer {
+                    anyhow::bail!("simulated ORT inference failure");
+                }
+                outputs[0].resize(NUM_JOINTS, 0.0);
+                outputs[0].fill(self.raw_val);
+                Ok(())
+            }
+        }
+
+        let yaml = r#"
+schema_version: 2
+name: atomic_history_unit
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: "mock.onnx"
+inputs:
+  - tensor: obs
+    history:
+      length: 3
+      layout: frame_major
+      order: oldest_first
+      padding: repeat_first
+    obs: [gravity]
+action_decode:
+  scale_per_group: [0.15, 0.5, 0.5, 5.0]
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+"#;
+        let m = PolicyManifest::from_yaml_str(yaml).unwrap();
+        let mut g = CompiledPolicyGraph::new(m);
+        let ctx0 = PolicyEvalContext {
+            projected_gravity: [0.1, 0.2, -0.97],
+            ..Default::default()
+        };
+
+        // 1. Failing on step 0 leaves initialized=false, frames=0, step_index=0, last_raw_action=0.
+        let mut b_fail = ToggleBackend {
+            fail_infer: true,
+            raw_val: 0.5,
+        };
+        assert!(g.step(&ctx0, &mut b_fail).is_err());
+        assert_eq!(g.step_index, 0);
+        assert!(!g.channels[0].initialized);
+        assert!(g.channels[0].frames.iter().all(|&v| v == 0.0));
+        assert_eq!(g.last_raw_action, [0.0; NUM_JOINTS]);
+
+        // 2. Successful step 0 commits history + step_index=1 + last_raw_action.
+        let mut b_ok = ToggleBackend {
+            fail_infer: false,
+            raw_val: 0.75,
+        };
+        let _ = g.step(&ctx0, &mut b_ok).unwrap();
+        assert_eq!(g.step_index, 1);
+        assert!(g.channels[0].initialized);
+        let snap_frames = g.channels[0].frames.clone();
+        assert!(g.last_raw_action.iter().all(|&v| (v - 0.75).abs() < 1e-6));
+
+        // 3. Failing on step 1 (NaN output or backend error) preserves step 0 history verbatim.
+        let mut ctx1 = ctx0;
+        ctx1.projected_gravity = [-0.8, 0.5, -0.1];
+        let mut b_nan = ToggleBackend {
+            fail_infer: false,
+            raw_val: f32::NAN,
+        };
+        assert!(g.step(&ctx1, &mut b_nan).is_err());
+        assert_eq!(g.step_index, 1);
+        assert_eq!(g.channels[0].frames, snap_frames);
+        assert!(g.last_raw_action.iter().all(|&v| (v - 0.75).abs() < 1e-6));
+
+        // 4. motion_yaw0_inv stays None when first MotionJump step fails.
+        let mj_yaml = r#"
+schema_version: 2
+name: atomic_mj_unit
+kind: custom
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: "mock.onnx"
+inputs:
+  - tensor: obs
+    obs: [motion_anchor_ori_b]
+action_decode:
+  scale_per_group: [0.15, 0.5, 0.5, 5.0]
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+capabilities:
+  motion_jump:
+    ref_joint_pos: [[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]]
+    ref_joint_vel: [[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]]
+    ref_root_quat_w: [[1,0,0,0]]
+"#;
+        let mj_m = PolicyManifest::from_yaml_str(mj_yaml).unwrap();
+        let mut mj_g = CompiledPolicyGraph::new(mj_m);
+        let mj_ctx = PolicyEvalContext {
+            quat_wxyz: [
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+            ],
+            ..Default::default()
+        };
+        assert!(mj_g.step(&mj_ctx, &mut b_fail).is_err());
+        assert!(mj_g.motion_yaw0_inv.is_none());
     }
 }

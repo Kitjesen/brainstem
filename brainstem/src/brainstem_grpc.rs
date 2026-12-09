@@ -1,11 +1,13 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use doso_brain::{BrainEngine, BrainStatusSnapshot, HistoryFrameSnapshot, SpeedMode};
+use doso_brain::{
+    BodyHeightState, BrainEngine, BrainStatusSnapshot, HistoryFrameSnapshot, SpeedMode,
+};
 use doso_core::{
-    BodyTransitionKind, FsmState, ImuState, JointFeedback, MitCmd16, MitTarget, ProprioFrame,
-    WalkCommand, NUM_JOINTS,
+    BodyTransitionKind, ControlOwner, FsmState, ImuState, JointFeedback, MitCmd16, MitTarget,
+    ProprioFrame, WalkCommand, NUM_JOINTS,
 };
 use doso_sdk::internal::motion_board::rpc;
 use tokio::sync::mpsc;
@@ -36,11 +38,22 @@ impl ProprioSnapshotRing {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedReadState {
+    pub generation: u64,
+    pub status: BrainStatusSnapshot,
+    pub speed_mode: SpeedMode,
+    pub body_height: BodyHeightState,
+}
+
 pub struct SharedBrain {
     pub engine: Mutex<BrainEngine>,
     pub boot_instant: Instant,
     proprio_ring: ProprioSnapshotRing,
+    read_cache: RwLock<CachedReadState>,
+    read_cache_gen: AtomicU64,
     last_rt_tick_us: AtomicU64,
+    deferred_ov_reported_mask: AtomicU16,
     rt_started: AtomicBool,
     rt_exited: AtomicBool,
     shutting_down: AtomicBool,
@@ -49,15 +62,103 @@ pub struct SharedBrain {
 impl SharedBrain {
     pub fn new(engine: BrainEngine) -> Self {
         let initial = *engine.latest_proprio();
+        let initial_cache = CachedReadState {
+            generation: 0,
+            status: engine.status_snapshot(0),
+            speed_mode: engine.speed_mode(),
+            body_height: engine.body_height_status(),
+        };
         Self {
             engine: Mutex::new(engine),
             boot_instant: Instant::now(),
             proprio_ring: ProprioSnapshotRing::new(initial),
+            read_cache: RwLock::new(initial_cache),
+            read_cache_gen: AtomicU64::new(0),
             last_rt_tick_us: AtomicU64::new(0),
+            deferred_ov_reported_mask: AtomicU16::new(0),
             rt_started: AtomicBool::new(false),
             rt_exited: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
         }
+    }
+
+    pub fn next_read_cache_gen(&self) -> u64 {
+        self.read_cache_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn update_read_cache_if_newer(
+        &self,
+        generation: u64,
+        status: BrainStatusSnapshot,
+        speed_mode: SpeedMode,
+        body_height: BodyHeightState,
+    ) {
+        let mut guard = self.read_cache.write().unwrap_or_else(|p| p.into_inner());
+        if generation >= guard.generation {
+            *guard = CachedReadState {
+                generation,
+                status,
+                speed_mode,
+                body_height,
+            };
+        }
+    }
+
+    pub fn update_read_cache(
+        &self,
+        status: BrainStatusSnapshot,
+        speed_mode: SpeedMode,
+        body_height: BodyHeightState,
+    ) {
+        let generation = self.next_read_cache_gen();
+        self.update_read_cache_if_newer(generation, status, speed_mode, body_height);
+    }
+
+    pub fn publish_read_cache_from_guard(&self, guard: &BrainEngine, now_us: u64) {
+        let generation = self.next_read_cache_gen();
+        self.update_read_cache_if_newer(
+            generation,
+            guard.status_snapshot(now_us),
+            guard.speed_mode(),
+            guard.body_height_status(),
+        );
+    }
+
+    pub fn read_status_lockfree(&self, now_us: u64) -> BrainStatusSnapshot {
+        let mut st = self
+            .read_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .status
+            .clone();
+        if matches!(st.source_owner, ControlOwner::Grpc | ControlOwner::Yunzhuo) {
+            if now_us < st.grpc_lease_expires_us {
+                st.grpc_lease_active = st.source_owner == ControlOwner::Grpc;
+                st.lease_remaining_ms =
+                    ((st.grpc_lease_expires_us - now_us) / 1_000).min(u32::MAX as u64) as u32;
+            } else {
+                st.grpc_lease_active = false;
+                st.lease_remaining_ms = 0;
+                st.source_owner = ControlOwner::None;
+                st.source_owner_id.clear();
+                st.last_accepted_sequence = 0;
+            }
+        }
+        st
+    }
+
+    pub fn read_speed_mode_lockfree(&self) -> SpeedMode {
+        self.read_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .speed_mode
+    }
+
+    pub fn read_body_height_lockfree(&self) -> BodyHeightState {
+        self.read_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .body_height
     }
 
     pub fn now_us(&self) -> u64 {
@@ -70,6 +171,15 @@ impl SharedBrain {
 
     pub fn publish_proprio(&self, frame: ProprioFrame) {
         self.proprio_ring.publish(frame);
+    }
+
+    pub fn publish_deferred_overvoltage_mask(&self, mask: u16) {
+        self.deferred_ov_reported_mask
+            .store(mask, Ordering::Release);
+    }
+
+    pub fn deferred_overvoltage_reported_mask(&self) -> u16 {
+        self.deferred_ov_reported_mask.load(Ordering::Acquire)
     }
 
     pub fn latest_proprio_nonblocking(&self) -> Option<ProprioFrame> {
@@ -136,12 +246,7 @@ fn map_cms_kind(state: FsmState) -> i32 {
     }
 }
 
-fn control_status_from_guard(
-    guard: &BrainEngine,
-    now_us: u64,
-    last_decision: i32,
-) -> rpc::ControlStatus {
-    let st = guard.status_snapshot(now_us);
+fn control_status_from_snapshot(st: BrainStatusSnapshot, last_decision: i32) -> rpc::ControlStatus {
     rpc::ControlStatus {
         fsm: Some(rpc::CmsState {
             kind: map_cms_kind(st.fsm_state),
@@ -165,10 +270,20 @@ fn control_status_from_guard(
     }
 }
 
+fn control_status_from_guard(
+    guard: &BrainEngine,
+    now_us: u64,
+    last_decision: i32,
+) -> rpc::ControlStatus {
+    control_status_from_snapshot(guard.status_snapshot(now_us), last_decision)
+}
+
 fn build_control_status(shared: &SharedBrain) -> rpc::ControlStatus {
     let now = shared.now_us();
-    let guard = shared.lock_engine();
-    control_status_from_guard(&guard, now, rpc::CommandRejectReason::None as i32)
+    control_status_from_snapshot(
+        shared.read_status_lockfree(now),
+        rpc::CommandRejectReason::None as i32,
+    )
 }
 
 fn history_to_rpc(h: &HistoryFrameSnapshot, st: &BrainStatusSnapshot) -> rpc::History {
@@ -248,15 +363,19 @@ fn build_profile_info(guard: &BrainEngine) -> rpc::ProfileInfo {
 
     let mut caps = Vec::new();
     let mut active_mode_id = current.clone();
-    for (slot, target) in guard.policies.slots() {
+    let mut sorted_slots: Vec<(&String, &String)> = guard.policies.slots().iter().collect();
+    sorted_slots.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let mut active_mode_matched = false;
+    for (slot, target) in sorted_slots {
         let Some(pkg) = guard.policies.get(target) else {
             continue;
         };
         if pkg.graph.manifest().kind != doso_policy::PolicyKind::Locomotion {
             continue;
         }
-        if target == &current {
+        if !active_mode_matched && target == &current {
             active_mode_id = slot.clone();
+            active_mode_matched = true;
         }
         let bh = pkg
             .graph
@@ -323,6 +442,9 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         guard
             .enable_motors_at(now)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        self.shared
+            .publish_deferred_overvoltage_mask(guard.deferred_overvoltage_reported_mask());
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(()))
     }
 
@@ -330,14 +452,19 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         if self.shared.is_shutting_down() {
             return Err(Status::unavailable("shutting down"));
         }
+        let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         guard
-            .disable_motors(false)
+            .safe_sit_and_disable("grpc_disable")
             .map_err(|e| Status::internal(e.to_string()))?;
+        self.shared
+            .publish_deferred_overvoltage_mask(guard.deferred_overvoltage_reported_mask());
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(()))
     }
 
     async fn walk(&self, req: Request<rpc::Vector3>) -> std::result::Result<Response<()>, Status> {
+        const LEGACY_WALK_CALLER_ID: &str = "legacy-walk@grpc";
         if self.shared.is_shutting_down() {
             return Err(Status::unavailable("shutting down"));
         }
@@ -346,14 +473,39 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             return Ok(Response::new(()));
         }
         let mut guard = self.shared.lock_engine();
+        let now = self.shared.now_us();
         if guard.arbiter.owner() == doso_core::ControlOwner::Yunzhuo {
             return Ok(Response::new(()));
+        }
+        let is_zero_stop = v.x == 0.0 && v.y == 0.0 && v.z == 0.0;
+        if !is_zero_stop {
+            guard.arbiter.expire_if_needed(now);
+            match guard.arbiter.owner() {
+                doso_core::ControlOwner::None => {
+                    let _ = guard.arbiter.acquire_grpc(LEGACY_WALK_CALLER_ID, now);
+                }
+                doso_core::ControlOwner::Grpc
+                    if guard.arbiter.owner_id() == LEGACY_WALK_CALLER_ID =>
+                {
+                    let _ = guard.arbiter.renew_grpc(LEGACY_WALK_CALLER_ID, now);
+                }
+                doso_core::ControlOwner::Grpc => {
+                    self.shared.publish_read_cache_from_guard(&guard, now);
+                    return Err(Status::failed_precondition(
+                        "control lease held by another gRPC client",
+                    ));
+                }
+                doso_core::ControlOwner::Yunzhuo => {
+                    return Ok(Response::new(()));
+                }
+            }
         }
         let _ = guard.set_walk_velocity(WalkCommand {
             vx: v.x.clamp(-5.0, 5.0),
             vy: v.y.clamp(-5.0, 5.0),
             yaw: v.z.clamp(-12.5, 12.5),
         });
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(()))
     }
 
@@ -393,6 +545,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
                 rpc::CommandRejectReason::LeaseMissing as i32
             };
             let status = control_status_from_guard(&guard, now, reason);
+            self.shared.publish_read_cache_from_guard(&guard, now);
             return Ok(Response::new(rpc::CommandAck {
                 accepted: false,
                 reason,
@@ -412,6 +565,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
                 guard.arbiter.revert_last_accepted_to_rejected();
                 let reason = rpc::CommandRejectReason::FsmNotReady as i32;
                 let status = control_status_from_guard(&guard, now, reason);
+                self.shared.publish_read_cache_from_guard(&guard, now);
                 return Ok(Response::new(rpc::CommandAck {
                     accepted: false,
                     reason,
@@ -422,6 +576,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         }
         let reason = rpc::CommandRejectReason::None as i32;
         let status = control_status_from_guard(&guard, now, reason);
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(rpc::CommandAck {
             accepted: true,
             reason,
@@ -450,6 +605,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         };
         let status = control_status_from_guard(&guard, now, reason);
         let lease_duration_ms = guard.arbiter.grpc_lease_duration_ms();
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(rpc::ControlLease {
             accepted,
             token: if accepted {
@@ -483,6 +639,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         };
         let status = control_status_from_guard(&guard, now, reason);
         let lease_duration_ms = guard.arbiter.grpc_lease_duration_ms();
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(rpc::ControlLease {
             accepted,
             token: if accepted {
@@ -511,11 +668,9 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         if guard.arbiter.release_grpc(caller) {
             let _ = guard.set_walk_velocity(WalkCommand::default());
         }
-        Ok(Response::new(control_status_from_guard(
-            &guard,
-            now,
-            rpc::CommandRejectReason::None as i32,
-        )))
+        let status = control_status_from_guard(&guard, now, rpc::CommandRejectReason::None as i32);
+        self.shared.publish_read_cache_from_guard(&guard, now);
+        Ok(Response::new(status))
     }
 
     async fn stand_up(&self, _: Request<()>) -> std::result::Result<Response<()>, Status> {
@@ -527,6 +682,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         guard
             .stand_up_at(now)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(()))
     }
 
@@ -534,16 +690,20 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         if self.shared.is_shutting_down() {
             return Err(Status::unavailable("shutting down"));
         }
+        let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         guard
             .sit_down()
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(()))
     }
 
     async fn damp(&self, _: Request<()>) -> std::result::Result<Response<()>, Status> {
+        let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         guard.damp().map_err(|e| Status::aborted(e.to_string()))?;
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(()))
     }
 
@@ -557,8 +717,10 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             Ok(rpc::SpeedMode::High) => SpeedMode::High,
             Err(_) => return Err(Status::invalid_argument(format!("Unknown SpeedMode {raw}"))),
         };
+        let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         guard.set_speed_mode(mode);
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(()))
     }
 
@@ -566,8 +728,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         &self,
         _: Request<()>,
     ) -> std::result::Result<Response<rpc::SpeedModeRequest>, Status> {
-        let guard = self.shared.lock_engine();
-        let mode = match guard.speed_mode() {
+        let mode = match self.shared.read_speed_mode_lockfree() {
             SpeedMode::Normal => rpc::SpeedMode::Normal as i32,
             SpeedMode::High => rpc::SpeedMode::High as i32,
         };
@@ -584,6 +745,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         }
         let snap = guard.tick_sim(now);
         let st = guard.status_snapshot(now);
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(history_to_rpc(&snap, &st)))
     }
 
@@ -658,6 +820,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             error_bits: 0,
             fault_bits: 0,
             vbus_v: 50.0,
+            vbus_updated_us: ts_us,
             last_seen_us: ts_us,
             online: true,
         });
@@ -676,6 +839,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             joints,
         });
         let latest = *guard.latest_proprio();
+        self.shared.publish_read_cache_from_guard(&guard, now);
         drop(guard);
         self.shared.publish_proprio(latest);
         Ok(Response::new(()))
@@ -696,8 +860,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         _: Request<()>,
     ) -> std::result::Result<Response<rpc::CmsState>, Status> {
         let now = self.shared.now_us();
-        let guard = self.shared.lock_engine();
-        let st = guard.status_snapshot(now);
+        let st = self.shared.read_status_lockfree(now);
         Ok(Response::new(rpc::CmsState {
             kind: map_cms_kind(st.fsm_state),
             transition: st.transition as i32,
@@ -764,8 +927,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
                 }
                 let msg = {
                     let now = shared.now_us();
-                    let guard = shared.lock_engine();
-                    let st = guard.status_snapshot(now);
+                    let st = shared.read_status_lockfree(now);
                     rpc::CmsState {
                         kind: map_cms_kind(st.fsm_state),
                         transition: st.transition as i32,
@@ -888,10 +1050,12 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             return Err(Status::unavailable("shutting down"));
         }
         let target = req.into_inner().name;
+        let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         guard
             .switch_profile(&target)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(build_profile_info(&guard)))
     }
 
@@ -903,10 +1067,12 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             return Err(Status::unavailable("shutting down"));
         }
         let h = req.into_inner().height_m;
+        let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         let st = guard
             .set_body_height(h)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(rpc::BodyHeightStatus {
             supported: st.supported,
             current_height_m: st.current_height_m,
@@ -921,8 +1087,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         &self,
         _: Request<()>,
     ) -> std::result::Result<Response<rpc::BodyHeightStatus>, Status> {
-        let guard = self.shared.lock_engine();
-        let st = guard.body_height_status();
+        let st = self.shared.read_body_height_lockfree();
         Ok(Response::new(rpc::BodyHeightStatus {
             supported: st.supported,
             current_height_m: st.current_height_m,
@@ -949,10 +1114,12 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             return Err(Status::unavailable("shutting down"));
         }
         let name = req.into_inner().name;
+        let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         guard
             .play_gesture(&name)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(()))
     }
 
@@ -981,10 +1148,14 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         &self,
         _: Request<rpc::ClearFaultRequest>,
     ) -> std::result::Result<Response<()>, Status> {
+        let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         guard
             .clear_motor_fault()
             .map_err(|e| Status::internal(e.to_string()))?;
+        self.shared
+            .publish_deferred_overvoltage_mask(guard.deferred_overvoltage_reported_mask());
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(()))
     }
 
@@ -996,8 +1167,13 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         }
         let shared = self.shared.clone();
         tokio::task::spawn_blocking(move || {
+            let now = shared.now_us();
             let mut guard = shared.lock_engine();
-            guard.calibrate_set_zero()
+            let res = guard.calibrate_set_zero();
+            if res.is_ok() {
+                shared.publish_read_cache_from_guard(&guard, now);
+            }
+            res
         })
         .await
         .map_err(|e| Status::internal(format!("set_zero worker join failed: {e}")))?
@@ -1056,6 +1232,7 @@ impl rpc::robot_external_control_server::RobotExternalControl for BrainstemGrpcS
         guard
             .external_enter(&sid, now)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(ext_status(&guard, true)))
     }
 
@@ -1075,6 +1252,7 @@ impl rpc::robot_external_control_server::RobotExternalControl for BrainstemGrpcS
         guard
             .external_enable_motors_at(now)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(ext_status(&guard, false)))
     }
 
@@ -1083,13 +1261,15 @@ impl rpc::robot_external_control_server::RobotExternalControl for BrainstemGrpcS
         req: Request<rpc::ExternalSession>,
     ) -> std::result::Result<Response<rpc::ExternalStatus>, Status> {
         let tok = req.into_inner().session_token;
+        let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         guard
             .verify_external_token(&tok)
             .map_err(|e| Status::permission_denied(e.to_string()))?;
         guard
-            .disable_motors(false)
+            .safe_sit_and_disable("external_disable")
             .map_err(|e| Status::internal(e.to_string()))?;
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(ext_status(&guard, false)))
     }
 
@@ -1101,7 +1281,7 @@ impl rpc::robot_external_control_server::RobotExternalControl for BrainstemGrpcS
         let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         guard
-            .verify_external_token(&tok)
+            .verify_external_token_at(&tok, now)
             .map_err(|e| Status::permission_denied(e.to_string()))?;
         guard.external.expires_us = now + 500_000;
         Ok(Response::new(ext_status(&guard, false)))
@@ -1112,6 +1292,7 @@ impl rpc::robot_external_control_server::RobotExternalControl for BrainstemGrpcS
         req: Request<rpc::ExternalSession>,
     ) -> std::result::Result<Response<rpc::ExternalStatus>, Status> {
         let tok = req.into_inner().session_token;
+        let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         if guard.external.active {
             guard
@@ -1119,6 +1300,7 @@ impl rpc::robot_external_control_server::RobotExternalControl for BrainstemGrpcS
                 .map_err(|e| Status::permission_denied(e.to_string()))?;
         }
         let _ = guard.external_exit();
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(ext_status(&guard, false)))
     }
 
@@ -1142,7 +1324,7 @@ impl rpc::robot_external_control_server::RobotExternalControl for BrainstemGrpcS
                 let res = {
                     let now = shared.now_us();
                     let mut guard = shared.lock_engine();
-                    if let Err(err) = guard.verify_external_token(&frame.session_token) {
+                    if let Err(err) = guard.verify_external_token_at(&frame.session_token, now) {
                         Err(Status::permission_denied(err.to_string()))
                     } else {
                         if frame.targets.len() == NUM_JOINTS {
@@ -1219,6 +1401,7 @@ impl rpc::robot_recovery_server::RobotRecovery for BrainstemGrpcServer {
         let _ = guard
             .recovery_enter(&inner.operation_id, now)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(to_rpc_rec_status(
             guard.recovery_status(),
             true,
@@ -1238,6 +1421,7 @@ impl rpc::robot_recovery_server::RobotRecovery for BrainstemGrpcServer {
         guard
             .recovery_enable_motors(&tok, now)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(to_rpc_rec_status(
             guard.recovery_status(),
             false,
@@ -1266,10 +1450,12 @@ impl rpc::robot_recovery_server::RobotRecovery for BrainstemGrpcServer {
         req: Request<rpc::RecoverySessionRequest>,
     ) -> std::result::Result<Response<rpc::RecoveryStatus>, Status> {
         let tok = req.into_inner().session_token;
+        let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         guard
             .recovery_exit(&tok)
             .map_err(|e| Status::permission_denied(e.to_string()))?;
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(to_rpc_rec_status(
             guard.recovery_status(),
             false,
@@ -1297,26 +1483,40 @@ impl rpc::robot_recovery_server::RobotRecovery for BrainstemGrpcServer {
         let inner = req.into_inner();
         let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
+        if !guard.safety.motor_output_enabled() {
+            return Ok(Response::new(rpc::RecoveryActionReply {
+                operation_id: inner.operation_id,
+                decision: rpc::RecoveryActionDecision::Rejected as i32,
+                phase: guard.recovery.phase() as i32,
+                reason: "Recovery requires motors to be enabled before Start".into(),
+            }));
+        }
         let Some(rec_name) = guard.recovery.policy_name().map(str::to_owned) else {
             return Err(Status::failed_precondition("Recovery policy not loaded"));
         };
-        let BrainEngine {
-            recovery, policies, ..
-        } = &mut *guard;
-        let Some(pkg) = policies.get_mut(&rec_name) else {
-            return Err(Status::failed_precondition("Recovery package missing"));
+        let start_res = {
+            let BrainEngine {
+                recovery, policies, ..
+            } = &mut *guard;
+            let Some(pkg) = policies.get_mut(&rec_name) else {
+                return Err(Status::failed_precondition("Recovery package missing"));
+            };
+            recovery.start(&inner.session_token, &inner.operation_id, pkg, now)
         };
-        match recovery.start(&inner.session_token, &inner.operation_id, pkg, now) {
-            Ok(()) => Ok(Response::new(rpc::RecoveryActionReply {
-                operation_id: inner.operation_id,
-                decision: rpc::RecoveryActionDecision::Accepted as i32,
-                phase: rpc::RecoveryPhase::Recovering as i32,
-                reason: String::new(),
-            })),
+        match start_res {
+            Ok(()) => {
+                self.shared.publish_read_cache_from_guard(&guard, now);
+                Ok(Response::new(rpc::RecoveryActionReply {
+                    operation_id: inner.operation_id,
+                    decision: rpc::RecoveryActionDecision::Accepted as i32,
+                    phase: rpc::RecoveryPhase::Recovering as i32,
+                    reason: String::new(),
+                }))
+            }
             Err(e) => Ok(Response::new(rpc::RecoveryActionReply {
                 operation_id: inner.operation_id,
                 decision: rpc::RecoveryActionDecision::Rejected as i32,
-                phase: recovery.phase() as i32,
+                phase: guard.recovery.phase() as i32,
                 reason: e.to_string(),
             })),
         }
@@ -1327,10 +1527,12 @@ impl rpc::robot_recovery_server::RobotRecovery for BrainstemGrpcServer {
         req: Request<rpc::RecoveryCancelRequest>,
     ) -> std::result::Result<Response<rpc::RecoveryActionReply>, Status> {
         let inner = req.into_inner();
+        let now = self.shared.now_us();
         let mut guard = self.shared.lock_engine();
         guard
             .recovery_cancel(&inner.session_token)
             .map_err(|e| Status::permission_denied(e.to_string()))?;
+        self.shared.publish_read_cache_from_guard(&guard, now);
         Ok(Response::new(rpc::RecoveryActionReply {
             operation_id: inner.operation_id,
             decision: rpc::RecoveryActionDecision::Accepted as i32,
@@ -1393,13 +1595,17 @@ fn build_voltage(shared: &SharedBrain) -> rpc::Voltage {
 }
 
 fn build_motor_status(shared: &SharedBrain) -> rpc::MotorStatusResponse {
+    let deferred_ov_mask = shared.deferred_overvoltage_reported_mask();
     let motors = shared
         .latest_proprio_lockfree()
         .joints
         .iter()
         .enumerate()
         .map(|(idx, j)| {
-            let err = j.error_bits | doso_hal::robostride::fault_bits_to_error_u8(j.fault_bits);
+            let mut err = j.error_bits | doso_hal::robostride::fault_bits_to_error_u8(j.fault_bits);
+            if (deferred_ov_mask & (1u16 << idx)) != 0 {
+                err |= doso_safety::COMPRESSED_OVERVOLTAGE_BIT;
+            }
             rpc::MotorState {
                 id: idx as u32,
                 online: j.online,
@@ -1494,8 +1700,7 @@ impl rpc::robot_control_server::RobotControl for LocalStatusGrpcServer {
         &self,
         _: Request<()>,
     ) -> std::result::Result<Response<rpc::SpeedModeRequest>, Status> {
-        let guard = self.shared.lock_engine();
-        let mode = match guard.speed_mode() {
+        let mode = match self.shared.read_speed_mode_lockfree() {
             SpeedMode::Normal => rpc::SpeedMode::Normal as i32,
             SpeedMode::High => rpc::SpeedMode::High as i32,
         };
@@ -1525,8 +1730,7 @@ impl rpc::robot_control_server::RobotControl for LocalStatusGrpcServer {
         _: Request<()>,
     ) -> std::result::Result<Response<rpc::CmsState>, Status> {
         let now = self.shared.now_us();
-        let guard = self.shared.lock_engine();
-        let st = guard.status_snapshot(now);
+        let st = self.shared.read_status_lockfree(now);
         Ok(Response::new(rpc::CmsState {
             kind: map_cms_kind(st.fsm_state),
             transition: st.transition as i32,
@@ -1594,8 +1798,7 @@ impl rpc::robot_control_server::RobotControl for LocalStatusGrpcServer {
         &self,
         _: Request<()>,
     ) -> std::result::Result<Response<rpc::BodyHeightStatus>, Status> {
-        let guard = self.shared.lock_engine();
-        let st = guard.body_height_status();
+        let st = self.shared.read_body_height_lockfree();
         Ok(Response::new(rpc::BodyHeightStatus {
             supported: st.supported,
             current_height_m: st.current_height_m,

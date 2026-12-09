@@ -36,7 +36,7 @@ ACTIVE_POLICY_PACKAGES = (
     "thunder_elbow_v0_2_5",
     "thunder_height_v1_0_0",
     "thunder_backflip_v5_0_0",
-    "thunder_recovery_v0_0_2",
+    "thunder_recovery_v0_0_13",
 )
 
 
@@ -193,6 +193,24 @@ def detect_git_commit(repo_root: pathlib.Path) -> str:
         return "unknown"
 
 
+def detect_git_commit_time_utc(repo_root: pathlib.Path) -> str:
+    try:
+        raw = (
+            subprocess.check_output(
+                ["git", "-C", str(repo_root), "show", "-s", "--format=%cI", "HEAD"],
+                stderr=subprocess.DEVNULL,
+            )
+            .decode("utf-8")
+            .strip()
+        )
+        if raw:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        pass
+    return "1970-01-01T00:00:00Z"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Package DOSO Brainstem universal ARM64 release assets")
     parser.add_argument("--tag", required=True, help="Release tag (e.g. v0.0.4)")
@@ -237,7 +255,7 @@ def main() -> int:
     if not tag.startswith("v"):
         raise SystemExit(f"Tag must start with 'v', got: {tag!r}")
     commit = (args.commit or detect_git_commit(repo_root)).strip()
-    built_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    built_at = detect_git_commit_time_utc(repo_root)
 
     bs_bin = bin_dir / "doso-brainstem"
     cli_bin = bin_dir / "doso-cli"
@@ -363,7 +381,7 @@ def main() -> int:
 |---|---|---|
 | `{bs_tar_name}` | `bin/doso-brainstem`, `bin/doso-cli`, `data/gestures/{{index,library}}.json`, `manifest.json`, `release.json`, `SHA256SUMS` | `{bs_tar_sha}` |
 | `{gestures_tar_name}` | 35 onboard gestures (`data/gestures/{{index,library}}.json`, LF) | `{gestures_tar_sha}` |
-| `{models_tar_name}` | 10 active RL policy packages (`thunder_flat_v1_0_0`, `thunder_stairs_v0_0_10` [default], `thunder_platform_v2_7_0`, `thunder_handstand_v3_0_0`, `thunder_broadjump_v0_0_19`, `thunder_runjump_v0_0_19`, `thunder_elbow_v0_2_5`, `thunder_height_v1_0_0`, `thunder_backflip_v5_0_0`, `thunder_recovery_v0_0_2`) | `{models_tar_sha}` |
+| `{models_tar_name}` | 10 active RL policy packages (`thunder_flat_v1_0_0`, `thunder_stairs_v0_0_10` [default], `thunder_platform_v2_7_0`, `thunder_handstand_v3_0_0`, `thunder_broadjump_v0_0_19`, `thunder_runjump_v0_0_19`, `thunder_elbow_v0_2_5`, `thunder_height_v1_0_0`, `thunder_backflip_v5_0_0`, `thunder_recovery_v0_0_13`) | `{models_tar_sha}` |
 {policy_notes_rows}| `SHA256SUMS.txt` | Top-level archive checksums | — |
 
 ### Embedded Binary Checksums

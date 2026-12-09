@@ -24,7 +24,7 @@ fn all_four_real_onnx_models_match_dart_brainstem_goldens_to_1e_5() {
         "thunder_elbow_v0_2_5",
         "thunder_height_v1_0_0",
         "thunder_backflip_v5_0_0",
-        "thunder_recovery_v0_0_2",
+        "thunder_recovery_v0_0_13",
         "stairs_cts_v39",
         "recovery_v89",
     ] {

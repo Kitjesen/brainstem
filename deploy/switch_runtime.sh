@@ -6,7 +6,8 @@
 
 set -euo pipefail
 
-RUST_RELEASE="${RUST_RELEASE:-/opt/doso/components/brainstem/releases/v0.0.19}"
+RUST_RELEASE_EXPLICIT="${RUST_RELEASE:+1}"
+RUST_RELEASE="${RUST_RELEASE:-/opt/doso/components/brainstem/releases/v0.0.21}"
 CURRENT_LINK="${CURRENT_LINK:-/opt/doso/components/brainstem/current}"
 LAST_GOOD_LINK="${LAST_GOOD_LINK:-/opt/doso/components/brainstem/last-known-good}"
 LEGACY_CURRENT_LINK="${LEGACY_CURRENT_LINK:-/opt/doso/current}"
@@ -105,6 +106,15 @@ show_status() {
 TARGET="${1:-}"
 case "${TARGET}" in
   rust)
+    if [ -z "${RUST_RELEASE_EXPLICIT}" ] && [ ! -x "${RUST_RELEASE}/bin/doso-brainstem" ] && [ -d "/opt/doso/components/brainstem/releases" ]; then
+      for cand in $(ls -1dt /opt/doso/components/brainstem/releases/*/ 2>/dev/null || true); do
+        cand="${cand%/}"
+        if [ -x "${cand}/bin/doso-brainstem" ]; then
+          RUST_RELEASE="${cand}"
+          break
+        fi
+      done
+    fi
     if [ ! -x "${RUST_RELEASE}/bin/doso-brainstem" ]; then
       echo "[switch_runtime] ERROR: Missing executable ${RUST_RELEASE}/bin/doso-brainstem" >&2
       exit 2
@@ -136,7 +146,16 @@ case "${TARGET}" in
     ${SUDO} systemctl reset-failed doso-brainstem.service || true
     ${SUDO} systemctl restart doso-brainstem.service
 
-    wait_for_service_health "doso-brainstem.service" 1
+    if ! wait_for_service_health "doso-brainstem.service" 1; then
+      if [ -n "${prev_target}" ] && [ "${prev_target}" != "${RUST_RELEASE}" ] && [ -x "${prev_target}/bin/doso-brainstem" ]; then
+        echo "[switch_runtime] Rolling back ${CURRENT_LINK} -> ${prev_target}" >&2
+        ${SUDO} ln -sfn "${prev_target}" "${CURRENT_LINK}"
+        ${SUDO} ln -sfn "${CURRENT_LINK}" "${LEGACY_CURRENT_LINK}"
+        ${SUDO} systemctl reset-failed doso-brainstem.service || true
+        ${SUDO} systemctl restart doso-brainstem.service || true
+      fi
+      exit 1
+    fi
     ;;
 
   dart)

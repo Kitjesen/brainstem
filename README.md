@@ -48,7 +48,7 @@ brainstem/
 | `elbow` | `thunder_elbow_v0_2_5` | 全肘姿（`>>`）8 地形盲走 |
 | `height` | `thunder_height_v1_0_0` | 站高无级调节（`0.15–0.44057 m`） |
 | `backflip` | `thunder_backflip_v5_0_0` | 原地后空翻 |
-| `recovery` | `thunder_recovery_v0_0_2` | 跌倒自恢复（L2R 轮辅助起身） |
+| `recovery` | `thunder_recovery_v0_0_13` | 全姿态全地形跌倒自恢复（L2R 轮辅助 + 坡道/台阶制动） |
 
 ## 构建与测试
 

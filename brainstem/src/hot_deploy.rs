@@ -173,6 +173,9 @@ struct HealthResponse {
     rt_alive: bool,
     battery_alert: &'static str,
     low_voltage_lockout: bool,
+    deferred_overvoltage_reported_mask: u16,
+    deferred_overvoltage_pending_mask: u16,
+    overvoltage_online_recoveries: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     zenoh_listen: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -470,6 +473,12 @@ fn promote_staged_policy_package(staged: StagedPolicyDir) -> Result<PathBuf> {
             )
         });
     }
+    #[cfg(unix)]
+    if let Some(parent) = target_dir.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
 
     Ok(target_dir)
 }
@@ -519,7 +528,31 @@ fn persist_slot_bindings(
         let _ = std::fs::remove_file(&tmp);
         return Err(err.into());
     }
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(packages_dir) {
+        let _ = dir.sync_all();
+    }
     Ok(())
+}
+
+fn push_touches_active_runtime(
+    guard: &doso_brain::BrainEngine,
+    pkg: &LoadedPolicyPackage,
+    slot: Option<&str>,
+    activate: bool,
+) -> bool {
+    let kind = pkg.graph.manifest().kind;
+    let touches_recovery = kind == doso_policy::PolicyKind::Recovery
+        || slot == Some("recovery")
+        || guard.recovery.policy_name() == Some(pkg.report.name.as_str());
+    let touches_active_jump = guard.is_jump_active()
+        && (pkg.graph.manifest().capabilities.motion_jump.is_some()
+            || matches!(slot, Some("backflip" | "jump"))
+            || guard.jump_policy_name().as_deref() == Some(pkg.report.name.as_str()));
+    activate
+        || guard.policies.active_name() == pkg.report.name
+        || touches_recovery
+        || touches_active_jump
 }
 
 /// Hard physical-motion safety interlock required before hot-activating a new policy over HTTP.
@@ -649,6 +682,7 @@ async fn handle_remote_delegation(
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let snap = guard.set_remote_stick_delegation(req.enabled, req.ttl_ms, now);
+        state.shared.publish_read_cache_from_guard(&guard, now);
         let st = guard.status_snapshot(now);
         let jump = guard.jump_status(now);
         remote_state_json(snap, &st, &jump)
@@ -686,6 +720,7 @@ async fn handle_handstand(
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         guard.set_handstand_cmd(req.enabled).map(|()| {
+            state.shared.publish_read_cache_from_guard(&guard, now);
             let st = guard.status_snapshot(now);
             serde_json::json!({
                 "ok": true,
@@ -762,10 +797,13 @@ async fn handle_broadjump_trigger(
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         match guard.trigger_broadjump(req.dx, req.dy, now) {
-            Ok(bj) => (
-                StatusCode::OK,
-                serde_json::json!({ "ok": true, "broadjump": bj }).to_string(),
-            ),
+            Ok(bj) => {
+                state.shared.publish_read_cache_from_guard(&guard, now);
+                (
+                    StatusCode::OK,
+                    serde_json::json!({ "ok": true, "broadjump": bj }).to_string(),
+                )
+            }
             Err(e) => {
                 let bj = guard.broadjump_status(now);
                 (
@@ -803,6 +841,7 @@ async fn handle_switch_profile(
     };
     let _persist_guard = state.persist_lock.lock().await;
     let (code, payload, persist_info) = {
+        let now = state.shared.now_us();
         let mut guard = state
             .shared
             .engine
@@ -810,6 +849,7 @@ async fn handle_switch_profile(
             .unwrap_or_else(|p| p.into_inner());
         match guard.switch_profile(&req.target) {
             Ok(active_after) => {
+                state.shared.publish_read_cache_from_guard(&guard, now);
                 let slots_snapshot: BTreeMap<String, String> = guard
                     .policies
                     .slots()
@@ -914,14 +954,17 @@ async fn handle_jump_arm(
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         match guard.set_jump_armed(req.armed, now) {
-            Ok(jump) => (
-                StatusCode::OK,
-                serde_json::json!({
-                    "ok": true,
-                    "jump": jump,
-                })
-                .to_string(),
-            ),
+            Ok(jump) => {
+                state.shared.publish_read_cache_from_guard(&guard, now);
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "ok": true,
+                        "jump": jump,
+                    })
+                    .to_string(),
+                )
+            }
             Err(e) => {
                 let jump = guard.jump_status(now);
                 (
@@ -958,6 +1001,7 @@ async fn handle_jump_trigger(
             .unwrap_or_else(|p| p.into_inner());
         match guard.trigger_jump(now, true) {
             Ok(policy) => {
+                state.shared.publish_read_cache_from_guard(&guard, now);
                 let jump = guard.jump_status(now);
                 (
                     StatusCode::OK,
@@ -1014,6 +1058,7 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
                 let vbus_min_v = doso_brain::BrainEngine::pack_vbus_v(proprio).unwrap_or(0.0);
                 let battery_alert = guard.battery_alert().as_str();
                 let low_voltage_lockout = guard.low_voltage_lockout();
+                let ov_snap = guard.deferred_overvoltage_snapshot(now);
                 locked_result = Some((
                     HealthCorePayload {
                         ok: brainstem_ready,
@@ -1033,6 +1078,7 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
                     },
                     battery_alert,
                     low_voltage_lockout,
+                    ov_snap,
                 ));
             }
         }
@@ -1043,7 +1089,7 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
-    let (core, battery_alert, low_voltage_lockout) = if let Some(res) = locked_result {
+    let (core, battery_alert, low_voltage_lockout, ov_snap) = if let Some(res) = locked_result {
         res
     } else {
         let proprio = state
@@ -1074,6 +1120,10 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
             },
             "unknown",
             false,
+            doso_brain::DeferredOvervoltageSnapshot {
+                reported_joint_mask: state.shared.deferred_overvoltage_reported_mask(),
+                ..Default::default()
+            },
         )
     };
     let ok = core.ok;
@@ -1095,6 +1145,9 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
         rt_alive,
         battery_alert,
         low_voltage_lockout,
+        deferred_overvoltage_reported_mask: ov_snap.reported_joint_mask,
+        deferred_overvoltage_pending_mask: ov_snap.pending_joint_mask,
+        overvoltage_online_recoveries: ov_snap.recovered_count,
         zenoh_listen: state.cfg.zenoh_listen.clone(),
         zenoh_prefix: state.cfg.zenoh_prefix.clone(),
         algorithm,
@@ -1313,7 +1366,7 @@ async fn handle_push_policy(
     };
 
     // 2.5 Hard motion safety pre-check before touching disk when activating OR overwriting
-    // an active locomotion or recovery policy.
+    // an active locomotion, recovery, or active MotionJump policy.
     {
         let safety_err = {
             let now = state.shared.now_us();
@@ -1322,9 +1375,8 @@ async fn handle_push_policy(
                 .engine
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let touches_active = req.activate
-                || guard.policies.active_name() == pkg.report.name
-                || guard.recovery.policy_name() == Some(pkg.report.name.as_str());
+            let touches_active =
+                push_touches_active_runtime(&guard, &pkg, req.slot.as_deref(), req.activate);
             if touches_active {
                 check_policy_activation_safety(&guard, now).err()
             } else {
@@ -1393,14 +1445,23 @@ async fn handle_push_policy(
     };
 
     // 4. Briefly acquire lock for safety re-check + in-memory registration + optional activation,
-    //    rolling back on activation failure and dropping displaced policies OFF-LOCK.
+    //    rolling back on activation or disk-promote failure and dropping displaced policies OFF-LOCK.
+    struct PushRollbackContext {
+        prev_active_name: String,
+        prev_slots: std::collections::HashMap<String, String>,
+        prev_previous_slots: std::collections::HashMap<String, String>,
+        prev_recovery_policy: Option<String>,
+        displaced_pkg: Option<LoadedPolicyPackage>,
+    }
+    struct PushAppliedState {
+        report: doso_policy::PolicyLoadReport,
+        active_after: String,
+        slots_snapshot: BTreeMap<String, String>,
+        previous_slots_snapshot: BTreeMap<String, String>,
+        rollback: PushRollbackContext,
+    }
     enum PushInMemoryOutcome {
-        Applied {
-            report: doso_policy::PolicyLoadReport,
-            active_after: String,
-            slots_snapshot: BTreeMap<String, String>,
-            previous_slots_snapshot: BTreeMap<String, String>,
-        },
+        Applied(Box<PushAppliedState>),
         Rejected(StatusCode, String),
     }
     let in_memory_res = {
@@ -1410,9 +1471,8 @@ async fn handle_push_policy(
             .engine
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let touches_active = req.activate
-            || guard.policies.active_name() == pkg.report.name
-            || guard.recovery.policy_name() == Some(pkg.report.name.as_str());
+        let touches_active =
+            push_touches_active_runtime(&guard, &pkg, req.slot.as_deref(), req.activate);
         let outcome = if touches_active {
             check_policy_activation_safety(&guard, now).err()
         } else {
@@ -1429,21 +1489,32 @@ async fn handle_push_policy(
                 .to_string(),
             )
         } else {
+            let pkg_kind = pkg.graph.manifest().kind;
+            let prev_active_name = guard.policies.active_name().to_string();
+            let prev_slots = guard.policies.slots().clone();
+            let prev_previous_slots = guard.policies.previous_slots().clone();
+            let prev_recovery_policy = guard.recovery.policy_name().map(str::to_string);
             match guard.register_policy_returning_prev(pkg, req.slot.as_deref()) {
-                Ok((report, displaced_pkg)) => {
-                    let dropped_extra;
+                Ok((report, mut displaced_pkg)) => {
                     let mut rejected_body = None;
-                    if req.activate {
+                    let mut dropped_extra = None;
+                    if req.activate && pkg_kind == doso_policy::PolicyKind::Locomotion {
                         let target = req.slot.as_deref().unwrap_or(&report.name);
                         if let Err(e) = guard.switch_profile(target) {
-                            if let Some(s) = req.slot.as_deref() {
-                                let _ = guard.policies.rollback_slot(s);
-                            }
-                            dropped_extra = if let Some(prev) = displaced_pkg {
+                            dropped_extra = if let Some(prev) = displaced_pkg.take() {
                                 guard.policies.restore_package(prev)
                             } else {
                                 guard.policies.remove_package(&report.name)
                             };
+                            guard.policies.restore_slots_state(
+                                prev_slots.clone(),
+                                prev_previous_slots.clone(),
+                            );
+                            match prev_recovery_policy.clone() {
+                                Some(prev_rec) => guard.recovery.set_policy(prev_rec, true),
+                                None => guard.recovery.clear_policy(),
+                            }
+                            guard.sync_height_spec();
                             rejected_body = Some(
                                 serde_json::json!({
                                     "ok": false,
@@ -1452,11 +1523,7 @@ async fn handle_push_policy(
                                 })
                                 .to_string(),
                             );
-                        } else {
-                            dropped_extra = displaced_pkg;
                         }
-                    } else {
-                        dropped_extra = displaced_pkg;
                     }
                     if let Some(body) = rejected_body {
                         drop(guard);
@@ -1476,14 +1543,21 @@ async fn handle_push_policy(
                             .iter()
                             .map(|(k, v)| (k.clone(), v.clone()))
                             .collect();
+                        state.shared.publish_read_cache_from_guard(&guard, now);
                         drop(guard);
-                        drop(dropped_extra);
-                        PushInMemoryOutcome::Applied {
+                        PushInMemoryOutcome::Applied(Box::new(PushAppliedState {
                             report,
                             active_after,
                             slots_snapshot,
                             previous_slots_snapshot,
-                        }
+                            rollback: PushRollbackContext {
+                                prev_active_name,
+                                prev_slots,
+                                prev_previous_slots,
+                                prev_recovery_policy,
+                                displaced_pkg,
+                            },
+                        }))
                     }
                 }
                 Err(e) => {
@@ -1501,18 +1575,14 @@ async fn handle_push_policy(
             }
         }
     };
-    let (report, active_after, slots_snapshot, previous_slots_snapshot) = match in_memory_res {
-        PushInMemoryOutcome::Applied {
-            report,
-            active_after,
-            slots_snapshot,
-            previous_slots_snapshot,
-        } => (
-            report,
-            active_after,
-            slots_snapshot,
-            previous_slots_snapshot,
-        ),
+    let PushAppliedState {
+        report,
+        active_after,
+        slots_snapshot,
+        previous_slots_snapshot,
+        rollback: rollback_ctx,
+    } = match in_memory_res {
+        PushInMemoryOutcome::Applied(applied) => *applied,
         PushInMemoryOutcome::Rejected(code, body) => {
             if let Some(s) = staged {
                 let _ = tokio::task::spawn_blocking(move || {
@@ -1524,11 +1594,52 @@ async fn handle_push_policy(
         }
     };
 
+    let rollback_in_memory =
+        |shared: &SharedBrain, pushed_name: &str, rollback: PushRollbackContext| {
+            let dropped_after = {
+                let now = shared.now_us();
+                let mut guard = shared.engine.lock().unwrap_or_else(|p| p.into_inner());
+                let can_revert = check_policy_activation_safety(&guard, now).is_ok()
+                    || (guard.policies.active_name() != pushed_name
+                        && !guard.recovery.selected()
+                        && !guard.is_jump_active());
+                if !can_revert {
+                    rollback.displaced_pkg
+                } else {
+                    let extra = if let Some(prev) = rollback.displaced_pkg {
+                        guard.policies.restore_package(prev)
+                    } else {
+                        guard.policies.remove_package(pushed_name)
+                    };
+                    guard
+                        .policies
+                        .restore_slots_state(rollback.prev_slots, rollback.prev_previous_slots);
+                    if !rollback.prev_active_name.is_empty()
+                        && guard.policies.active_name() != rollback.prev_active_name
+                    {
+                        let _ = guard.policies.switch_active(&rollback.prev_active_name);
+                    }
+                    match rollback.prev_recovery_policy {
+                        Some(prev_rec) => guard.recovery.set_policy(prev_rec, true),
+                        None => guard.recovery.clear_policy(),
+                    }
+                    guard.sync_height_spec();
+                    shared.publish_read_cache_from_guard(&guard, now);
+                    extra
+                }
+            };
+            drop(dropped_after);
+        };
+
     let persisted_path: Option<String> = match staged {
         Some(s) => {
             match tokio::task::spawn_blocking(move || promote_staged_policy_package(s)).await {
-                Ok(Ok(path)) => Some(path.display().to_string()),
+                Ok(Ok(path)) => {
+                    drop(rollback_ctx);
+                    Some(path.display().to_string())
+                }
                 Ok(Err(e)) => {
+                    rollback_in_memory(&state.shared, &report.name, rollback_ctx);
                     return json_resp(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         serde_json::json!({
@@ -1541,6 +1652,7 @@ async fn handle_push_policy(
                     .into_response();
                 }
                 Err(e) => {
+                    rollback_in_memory(&state.shared, &report.name, rollback_ctx);
                     return json_resp(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         serde_json::json!({
@@ -1554,7 +1666,10 @@ async fn handle_push_policy(
                 }
             }
         }
-        None => None,
+        None => {
+            drop(rollback_ctx);
+            None
+        }
     };
 
     if let Some(pkg_root) = state.cfg.packages_dir.clone() {
@@ -1624,6 +1739,7 @@ async fn handle_rollback_policy(
     };
     let _persist_guard = state.persist_lock.lock().await;
     let (restored, active_after, slots_snapshot, previous_slots_snapshot) = {
+        let now = state.shared.now_us();
         let mut guard = state
             .shared
             .engine
@@ -1631,6 +1747,7 @@ async fn handle_rollback_policy(
             .unwrap_or_else(|p| p.into_inner());
         match guard.rollback_slot(&req.slot) {
             Ok(restored) => {
+                state.shared.publish_read_cache_from_guard(&guard, now);
                 let active_after = guard.policies.active_name().to_string();
                 let slots_snapshot: BTreeMap<String, String> = guard
                     .policies

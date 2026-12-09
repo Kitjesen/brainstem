@@ -4,7 +4,7 @@ use doso_core::ImuState;
 use crate::hipnuc::{decode_hi91_payload, ProtoframeStreamDecoder};
 
 pub const DEFAULT_IMU_BAUD: u32 = 921_600;
-pub const IMU_STALE_TIMEOUT_US: u64 = 1_000_000;
+pub const IMU_STALE_TIMEOUT_US: u64 = 300_000;
 
 /// Parses and validates Hipnuc Hi91 UART baud rate (`115200`, `460800`, `921600`).
 pub fn parse_imu_baud(raw: Option<&str>) -> Result<u32> {
@@ -79,7 +79,7 @@ impl ImuSerialState {
     }
 
     /// Samples the latest `ImuState` at `now_us`, marking `online = false` only if no valid frame
-    /// has arrived or the last valid frame is older than `IMU_STALE_TIMEOUT_US` (`1_000_000 us`).
+    /// has arrived or the last valid frame is older than `IMU_STALE_TIMEOUT_US` (`300_000 us`).
     pub fn sample(&mut self, now_us: u64) -> ImuState {
         if !self.latest.online
             || (now_us < self.latest.timestamp_us)
@@ -94,6 +94,7 @@ impl ImuSerialState {
 #[cfg(target_os = "linux")]
 mod linux_reader {
     use std::ffi::CString;
+    use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
@@ -102,11 +103,36 @@ mod linux_reader {
     use anyhow::{bail, Result};
     use doso_core::ImuState;
 
+    use crate::hipnuc::{decode_hi91_payload, ProtoframeStreamDecoder};
+
     use super::{parse_imu_baud, ImuSerialState, IMU_STALE_TIMEOUT_US};
+
+    const IMU_SILENCE_REOPEN_TIMEOUT: Duration = Duration::from_millis(400);
+    const IMU_INITIAL_OPEN_RETRIES: usize = 15;
+    const IMU_INITIAL_OPEN_RETRY_MS: u64 = 200;
+
+    fn fd_dev_ino(fd: i32) -> Option<(u64, u64)> {
+        if fd < 0 {
+            return None;
+        }
+        unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut st) == 0 {
+                #[allow(clippy::unnecessary_cast)]
+                return Some((st.st_dev as u64, st.st_ino as u64));
+            }
+        }
+        None
+    }
+
+    fn path_dev_ino(path: &str) -> Option<(u64, u64)> {
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
 
     struct SharedImuSlot {
         state: ImuSerialState,
         last_rx_instant: Option<Instant>,
+        last_rx_sample_ts_us: Option<(Instant, u64)>,
     }
 
     /// Non-blocking Linux `termios` background reader for Hipnuc Hi91 IMU (`/dev/imu` / `/dev/ttyUSB*`).
@@ -127,16 +153,36 @@ mod linux_reader {
             require_initial_open: bool,
         ) -> Result<Self> {
             let _ = parse_imu_baud(Some(&baud.to_string()))?;
-            let (initial_fd, initially_connected) =
-                match Self::open_and_configure_tty(port_path, baud) {
-                    Ok(fd) => (fd, true),
-                    Err(err) => {
-                        if require_initial_open {
-                            return Err(err);
-                        }
-                        (-1, false)
-                    }
+            let (initial_fd, initially_connected) = {
+                let attempts = if require_initial_open {
+                    IMU_INITIAL_OPEN_RETRIES
+                } else {
+                    1
                 };
+                let mut opened = (-1, false);
+                let mut last_err = None;
+                for attempt in 0..attempts {
+                    match Self::open_and_configure_tty(port_path, baud) {
+                        Ok(fd) => {
+                            opened = (fd, true);
+                            last_err = None;
+                            break;
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                            if attempt + 1 < attempts {
+                                thread::sleep(Duration::from_millis(IMU_INITIAL_OPEN_RETRY_MS));
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = last_err {
+                    if require_initial_open {
+                        return Err(err);
+                    }
+                }
+                opened
+            };
             let boot = Instant::now();
             let shared = Arc::new(Mutex::new(SharedImuSlot {
                 state: {
@@ -147,6 +193,7 @@ mod linux_reader {
                     st
                 },
                 last_rx_instant: None,
+                last_rx_sample_ts_us: None,
             }));
             let stop_flag = Arc::new(AtomicBool::new(false));
             let worker_shared = Arc::clone(&shared);
@@ -175,8 +222,11 @@ mod linux_reader {
 
         /// Reads latest `ImuState` translated into the caller's `now_us` clock domain so there is
         /// zero clock skew regardless of when the caller's monotonic epoch started.
+        ///
+        /// Caches the translated `timestamp_us` per received frame (`rx_at`) so repeated calls
+        /// without a new IMU packet return a bit-identical timestamp without scheduling jitter.
         pub fn sample(&self, now_us: u64) -> ImuState {
-            let guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
             let Some(rx_at) = guard.last_rx_instant else {
                 return ImuState {
                     online: false,
@@ -184,8 +234,18 @@ mod linux_reader {
                 };
             };
             let age_us = Instant::now().saturating_duration_since(rx_at).as_micros() as u64;
+            let sample_ts = match guard.last_rx_sample_ts_us {
+                Some((cached_rx, cached_ts)) if cached_rx == rx_at && cached_ts <= now_us => {
+                    cached_ts
+                }
+                _ => {
+                    let ts = now_us.saturating_sub(age_us);
+                    guard.last_rx_sample_ts_us = Some((rx_at, ts));
+                    ts
+                }
+            };
             let mut out = guard.state.latest;
-            out.timestamp_us = now_us.saturating_sub(age_us);
+            out.timestamp_us = sample_ts;
             if age_us > IMU_STALE_TIMEOUT_US {
                 out.online = false;
             }
@@ -251,7 +311,10 @@ mod linux_reader {
             stop: Arc<AtomicBool>,
         ) {
             let mut buf = [0u8; 1024];
+            let mut decoder = ProtoframeStreamDecoder::default();
             let mut reopen_warned = false;
+            let mut last_valid_or_open = Instant::now();
+            let mut last_inode_check = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 if fd < 0 {
                     thread::sleep(Duration::from_millis(200));
@@ -261,7 +324,10 @@ mod linux_reader {
                     match Self::open_and_configure_tty(port_path, baud) {
                         Ok(new_fd) => {
                             fd = new_fd;
+                            decoder.clear();
                             reopen_warned = false;
+                            last_valid_or_open = Instant::now();
+                            last_inode_check = Instant::now();
                             let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                             guard.state.mark_connected();
                         }
@@ -279,6 +345,31 @@ mod linux_reader {
                     continue;
                 }
 
+                if last_inode_check.elapsed() >= Duration::from_millis(500) {
+                    last_inode_check = Instant::now();
+                    if let Some(cur_id) = fd_dev_ino(fd) {
+                        if path_dev_ino(port_path) != Some(cur_id) {
+                            tracing::warn!(
+                                port = port_path,
+                                "Serial IMU TTY device node changed or disappeared; reopening"
+                            );
+                            decoder.clear();
+                            Self::disconnect_fd(&mut fd, &shared);
+                            continue;
+                        }
+                    }
+                }
+                if last_valid_or_open.elapsed() >= IMU_SILENCE_REOPEN_TIMEOUT {
+                    tracing::warn!(
+                        port = port_path,
+                        timeout_ms = IMU_SILENCE_REOPEN_TIMEOUT.as_millis() as u64,
+                        "Serial IMU stream silent past watchdog; reopening TTY"
+                    );
+                    decoder.clear();
+                    Self::disconnect_fd(&mut fd, &shared);
+                    continue;
+                }
+
                 let mut pfd = libc::pollfd {
                     fd,
                     events: libc::POLLIN,
@@ -290,6 +381,7 @@ mod linux_reader {
                     if err.raw_os_error() == Some(libc::EINTR) {
                         continue;
                     }
+                    decoder.clear();
                     Self::disconnect_fd(&mut fd, &shared);
                     continue;
                 }
@@ -297,6 +389,7 @@ mod linux_reader {
                     continue;
                 }
                 if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    decoder.clear();
                     Self::disconnect_fd(&mut fd, &shared);
                     continue;
                 }
@@ -309,12 +402,25 @@ mod linux_reader {
                     if n > 0 {
                         let now_inst = Instant::now();
                         let rel_us = now_inst.saturating_duration_since(boot).as_micros() as u64;
-                        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-                        let decoded = guard.state.push_chunk(&buf[..n as usize], rel_us);
-                        if decoded > 0 {
+                        let mut decoded_count = 0usize;
+                        let mut newest_imu: Option<ImuState> = None;
+                        decoder.push_and_decode(&buf[..n as usize], |payload| {
+                            if let Ok(imu) = decode_hi91_payload(payload, rel_us) {
+                                newest_imu = Some(imu);
+                                decoded_count += 1;
+                            }
+                        });
+                        if let Some(imu) = newest_imu {
+                            last_valid_or_open = now_inst;
+                            let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.state.latest = imu;
+                            guard.state.connected = true;
+                            guard.state.frames_decoded += decoded_count as u64;
                             guard.last_rx_instant = Some(now_inst);
+                            guard.last_rx_sample_ts_us = None;
                         }
                     } else if n == 0 {
+                        decoder.clear();
                         Self::disconnect_fd(&mut fd, &shared);
                         break;
                     } else {
@@ -325,6 +431,7 @@ mod linux_reader {
                         {
                             break;
                         }
+                        decoder.clear();
                         Self::disconnect_fd(&mut fd, &shared);
                         break;
                     }
@@ -433,9 +540,16 @@ mod linux_reader {
                     "SerialImuReader must stay connected and online after draining PTY frame"
                 );
                 thread::sleep(Duration::from_millis(30));
+                let s1 = reader.sample(t0.elapsed().as_micros().max(1) as u64);
                 assert!(
-                    reader.sample(t0.elapsed().as_micros().max(1) as u64).online,
+                    s1.online,
                     "SerialImuReader must remain online while idle (<200ms) instead of EOF disconnecting"
+                );
+                thread::sleep(Duration::from_millis(10));
+                let s2 = reader.sample(t0.elapsed().as_micros().max(1) as u64);
+                assert_eq!(
+                    s1.timestamp_us, s2.timestamp_us,
+                    "Repeated sample() without a new IMU frame must return a jitter-free identical timestamp_us"
                 );
             }
 

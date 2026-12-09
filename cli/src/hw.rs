@@ -885,15 +885,31 @@ fn format_motor_faults(error_bits: u8, full_fault_bits: u32, warning_bits: u32) 
     }
 }
 
+#[cfg(test)]
 pub fn run_param(bus: &mut dyn RawCanBus, can_id: u8, op: &ParamAction) -> Result<()> {
+    run_param_with_mode(bus, can_id, op, false)
+}
+
+pub fn run_param_with_mode(
+    bus: &mut dyn RawCanBus,
+    can_id: u8,
+    op: &ParamAction,
+    skip_version: bool,
+) -> Result<()> {
     match op {
         ParamAction::Get { key } => {
             if key.eq_ignore_ascii_case("all") {
-                let vers = query_versions_on_bus(bus, &[can_id], Duration::from_millis(150))?;
-                if let Some(v) = vers.get(&can_id) {
-                    println!("firmware_version = {}", v.display_string());
+                if skip_version {
+                    println!(
+                        "firmware_version = SKIPPED (doso-brainstem active; mode=0x04 suppressed)"
+                    );
                 } else {
-                    println!("firmware_version = TIMEOUT");
+                    let vers = query_versions_on_bus(bus, &[can_id], Duration::from_millis(150))?;
+                    if let Some(v) = vers.get(&can_id) {
+                        println!("firmware_version = {}", v.display_string());
+                    } else {
+                        println!("firmware_version = TIMEOUT");
+                    }
                 }
                 for k in [
                     RsKey::RunMode,
@@ -926,6 +942,11 @@ pub fn run_param(bus: &mut dyn RawCanBus, can_id: u8, op: &ParamAction) -> Resul
                 return Ok(());
             }
             if key.eq_ignore_ascii_case("version") || key.eq_ignore_ascii_case("fw") {
+                if skip_version {
+                    bail!(
+                        "Firmware version query (mode=0x04) refused while doso-brainstem is active"
+                    );
+                }
                 let vers = query_versions_on_bus(bus, &[can_id], Duration::from_millis(200))?;
                 if let Some(v) = vers.get(&can_id) {
                     println!(
@@ -1629,6 +1650,7 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
             delay_ms,
             no_version,
         } => {
+            ensure_brainstem_inactive(args.backend)?;
             let targets: Vec<(String, u8)> = if let Some(b) = bus {
                 vec![(b, 0)]
             } else {
@@ -1723,11 +1745,20 @@ pub fn run_hw(args: HwArgs) -> Result<()> {
             )?;
         }
         HwCommand::Param { bus, id, op } => {
-            if matches!(op, ParamAction::Set { .. }) {
-                ensure_brainstem_inactive(args.backend)?;
+            let active = is_brainstem_active(args.backend);
+            match &op {
+                ParamAction::Set { .. } => ensure_brainstem_inactive(args.backend)?,
+                ParamAction::Get { key }
+                    if key.eq_ignore_ascii_case("version") || key.eq_ignore_ascii_case("fw") =>
+                {
+                    ensure_brainstem_inactive(args.backend)?;
+                }
+                ParamAction::Get { .. } => {}
             }
+            let skip_version = active
+                && matches!(&op, ParamAction::Get { key } if key.eq_ignore_ascii_case("all"));
             let mut raw_bus = open_raw_bus(args.backend, &bus, 0)?;
-            run_param(raw_bus.as_mut(), id, &op)?;
+            run_param_with_mode(raw_bus.as_mut(), id, &op, skip_version)?;
         }
         HwCommand::ClearFault { bus, id } => {
             ensure_brainstem_inactive(args.backend)?;
@@ -2464,5 +2495,65 @@ mod tests {
         };
         let s = format_motor_faults(jf.error_bits, jf.fault_bits, 0);
         assert!(s.contains("fault=0x8["), "expected fault decode, got {s}");
+    }
+
+    #[test]
+    fn param_get_all_with_skip_version_sends_zero_mode_0x04_frames() {
+        use doso_hal::robostride::{RawCanFrame, RsDataFrame};
+        use std::sync::{Arc, Mutex};
+
+        struct CaptureBus {
+            inner: BenchCanBus,
+            tx_modes: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl RawCanBus for CaptureBus {
+            fn iface_name(&self) -> &str {
+                self.inner.iface_name()
+            }
+
+            fn send(&mut self, frame: RawCanFrame) -> Result<()> {
+                let df = RsDataFrame::from_can_frame(frame);
+                self.tx_modes.lock().unwrap().push(df.mode);
+                self.inner.send(frame)
+            }
+
+            fn recv_nonblocking(&mut self) -> Result<Option<RawCanFrame>> {
+                self.inner.recv_nonblocking()
+            }
+        }
+
+        let tx_modes = Arc::new(Mutex::new(Vec::new()));
+        let mut bus = CaptureBus {
+            inner: BenchCanBus::thunder_leg("can0", 0),
+            tx_modes: Arc::clone(&tx_modes),
+        };
+        run_param_with_mode(
+            &mut bus,
+            1,
+            &ParamAction::Get {
+                key: "all".to_string(),
+            },
+            true,
+        )
+        .unwrap();
+        let modes = tx_modes.lock().unwrap().clone();
+        assert!(!modes.is_empty(), "expected Type-17 param reads");
+        assert!(
+            !modes.contains(&0x04),
+            "skip_version=true must emit ZERO mode=0x04 frames, saw {modes:?}"
+        );
+
+        tx_modes.lock().unwrap().clear();
+        assert!(run_param_with_mode(
+            &mut bus,
+            1,
+            &ParamAction::Get {
+                key: "version".to_string(),
+            },
+            true,
+        )
+        .is_err());
+        assert!(tx_modes.lock().unwrap().is_empty());
     }
 }

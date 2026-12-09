@@ -4,6 +4,7 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
+EnvironmentFile=-/etc/doso/brainstem.env
 Environment=DOSO_BRAINSTEM_WATCHDOG_ON_FAILURE=1
 ExecStart=/opt/doso/bin/doso-brainstem-watchdog.sh
 StandardOutput=journal

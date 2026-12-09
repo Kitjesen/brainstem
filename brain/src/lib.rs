@@ -6,8 +6,8 @@ pub mod stance_transition;
 
 pub use engine::{
     BatteryAlertLevel, BodyHeightState, BrainEngine, BrainStatusSnapshot, BroadjumpStatusSnapshot,
-    ExternalSessionState, HistoryFrameSnapshot, JumpStatusSnapshot, LowVoltageConfig,
-    RemoteStickSnapshot, SpeedMode,
+    DeferredOvervoltageSnapshot, ExternalSessionState, HistoryFrameSnapshot, JumpStatusSnapshot,
+    LowVoltageConfig, RemoteStickSnapshot, SpeedMode,
 };
 pub use gestures::{
     GestureCatalog, GestureClip, GestureKeyframe, GesturePose, DEFAULT_GESTURES_DIR,

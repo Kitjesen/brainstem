@@ -88,6 +88,7 @@ pub struct RecoveryRuntime {
     recovering_ticks: usize,
     phase_ticks: usize,
     motor_disable_confirmed: bool,
+    failed_since_us: Option<u64>,
 }
 
 impl Default for RecoveryRuntime {
@@ -99,11 +100,15 @@ impl Default for RecoveryRuntime {
 impl RecoveryRuntime {
     pub const LEASE_TIMEOUT_US: u64 = 1_500_000;
     pub const UPRIGHT_REQUIRED_TICKS: usize = 15;
+    /// Maximum per-leg-joint deviation from `standing_pose` allowed before declaring upright convergence.
+    /// Prevents false-positive upright handover when starting flat prone (`-g_z ≈ 1.0`, `q ≈ 0`).
+    pub const UPRIGHT_MAX_LEG_ERR_RAD: f64 = 0.65;
+    pub const UPRIGHT_MAX_WHEEL_DQ_RAD_S: f64 = 1.5;
+    pub const HANDOVER_MIN_UPRIGHT_COS: f64 = 0.70;
     pub const RECOVERING_TIMEOUT_TICKS: usize = 500;
     pub const BALANCED_HOLD_TICKS: usize = 15;
-    pub const LOWERING_TICKS: usize = 50;
-    pub const PRONE_HOLD_TICKS: usize = 15;
-    pub const STAND_UP_TICKS: usize = 75;
+    /// Smooth direct handover from recovered standing pose/gains to canonical `standing_pose` + `stand_kp/kd` (0.8s @ 50Hz).
+    pub const STAND_UP_TICKS: usize = 40;
     pub const SIT_DOWN_TICKS: usize = 50;
 
     pub fn new(policy_name: Option<String>, verified: bool) -> Self {
@@ -121,12 +126,18 @@ impl RecoveryRuntime {
             recovering_ticks: 0,
             phase_ticks: 0,
             motor_disable_confirmed: true,
+            failed_since_us: None,
         }
     }
 
     pub fn set_policy(&mut self, policy_name: String, verified: bool) {
         self.policy_name = Some(policy_name);
         self.verified = verified;
+    }
+
+    pub fn clear_policy(&mut self) {
+        self.policy_name = None;
+        self.verified = false;
     }
 
     pub fn policy_name(&self) -> Option<&str> {
@@ -186,6 +197,9 @@ impl RecoveryRuntime {
         {
             return Ok(self.session_token.clone());
         }
+        if self.selected && self.phase == RecoveryPhase::Failed && self.motor_disable_confirmed {
+            self.force_abort();
+        }
         if self.selected {
             bail!("Recovery session already selected");
         }
@@ -203,6 +217,7 @@ impl RecoveryRuntime {
         self.recovering_ticks = 0;
         self.phase_ticks = 0;
         self.motor_disable_confirmed = false;
+        self.failed_since_us = None;
         Ok(self.session_token.clone())
     }
 
@@ -285,6 +300,22 @@ impl RecoveryRuntime {
         self.motor_disable_confirmed = confirmed;
     }
 
+    pub fn note_failed_at(&mut self, now_us: u64) {
+        if self.phase == RecoveryPhase::Failed && self.failed_since_us.is_none() {
+            self.failed_since_us = Some(now_us);
+        }
+    }
+
+    pub fn can_auto_clear_failed(&self, now_us: u64) -> bool {
+        self.selected
+            && self.phase == RecoveryPhase::Failed
+            && self.motor_disable_confirmed
+            && (now_us >= self.expires_us
+                || self
+                    .failed_since_us
+                    .is_some_and(|t| now_us.saturating_sub(t) >= Self::LEASE_TIMEOUT_US))
+    }
+
     pub fn hold_pose(&self) -> JointVec16 {
         self.hold_pose
     }
@@ -312,6 +343,7 @@ impl RecoveryRuntime {
         self.recovering_ticks = 0;
         self.phase_ticks = 0;
         self.motor_disable_confirmed = true;
+        self.failed_since_us = None;
     }
 
     /// 50Hz tick while selected; returns `Some(MitCmd16)` when motors should be driven, or `Err` on expiry/timeout/fault.
@@ -382,7 +414,21 @@ impl RecoveryRuntime {
                 self.recovering_ticks += 1;
 
                 let gyro_norm_sq: f64 = proprio.imu.gyro_rad_s.iter().map(|w| w * w).sum();
-                let upright = (-proprio.imu.projected_gravity[2]) >= 0.88 && gyro_norm_sq <= 0.25;
+                let max_leg_err = proprio
+                    .joints
+                    .iter()
+                    .take(12)
+                    .zip(standing_pose.0.iter())
+                    .fold(0.0_f64, |acc, (j, &s)| acc.max((j.q - s).abs()));
+                let max_wheel_dq = proprio.joints[12..16]
+                    .iter()
+                    .filter(|j| j.online && j.dq.is_finite())
+                    .map(|j| j.dq.abs())
+                    .fold(0.0_f64, f64::max);
+                let upright = (-proprio.imu.projected_gravity[2]) >= 0.88
+                    && gyro_norm_sq <= 0.25
+                    && max_leg_err <= Self::UPRIGHT_MAX_LEG_ERR_RAD
+                    && max_wheel_dq <= Self::UPRIGHT_MAX_WHEEL_DQ_RAD_S;
                 if upright {
                     self.upright_ticks += 1;
                     if self.upright_ticks >= Self::UPRIGHT_REQUIRED_TICKS {
@@ -398,38 +444,19 @@ impl RecoveryRuntime {
             }
 
             RecoveryPhase::Balanced => {
+                if proprio.imu.online
+                    && (!proprio.imu.projected_gravity[2].is_finite()
+                        || (-proprio.imu.projected_gravity[2]) < Self::HANDOVER_MIN_UPRIGHT_COS)
+                {
+                    self.phase = RecoveryPhase::Failed;
+                    bail!(
+                        "Lost upright stability during Recovery Balanced hold (cos={:.2})",
+                        -proprio.imu.projected_gravity[2]
+                    );
+                }
                 let pose = self.hold_pose.discard_wheels();
                 self.phase_ticks += 1;
                 if self.phase_ticks >= Self::BALANCED_HOLD_TICKS {
-                    self.lerp_start_pose = pose;
-                    self.phase = RecoveryPhase::Lowering;
-                    self.phase_ticks = 0;
-                }
-                Ok(Some(MitCmd16::from_action_and_gains(
-                    &pose, &rec_kp, &rec_kd,
-                )))
-            }
-
-            RecoveryPhase::Lowering => {
-                self.phase_ticks += 1;
-                let s = smoothstep(self.phase_ticks, Self::LOWERING_TICKS);
-                let pose =
-                    JointVec16::lerp(&self.lerp_start_pose, &sitting_pose, s).discard_wheels();
-                self.hold_pose = pose;
-                if self.phase_ticks >= Self::LOWERING_TICKS {
-                    self.phase = RecoveryPhase::ProneHold;
-                    self.phase_ticks = 0;
-                }
-                Ok(Some(MitCmd16::from_action_and_gains(
-                    &pose, &rec_kp, &rec_kd,
-                )))
-            }
-
-            RecoveryPhase::ProneHold => {
-                let pose = sitting_pose;
-                self.hold_pose = pose;
-                self.phase_ticks += 1;
-                if self.phase_ticks >= Self::PRONE_HOLD_TICKS {
                     self.lerp_start_pose = pose;
                     self.phase = RecoveryPhase::StandUp;
                     self.phase_ticks = 0;
@@ -439,7 +466,28 @@ impl RecoveryRuntime {
                 )))
             }
 
+            // Legacy enum variants preserved for proto wire compatibility; direct handover skips them.
+            RecoveryPhase::Lowering | RecoveryPhase::ProneHold => {
+                let pose = self.hold_pose.discard_wheels();
+                self.lerp_start_pose = pose;
+                self.phase = RecoveryPhase::StandUp;
+                self.phase_ticks = 0;
+                Ok(Some(MitCmd16::from_action_and_gains(
+                    &pose, &rec_kp, &rec_kd,
+                )))
+            }
+
             RecoveryPhase::StandUp => {
+                if proprio.imu.online
+                    && (!proprio.imu.projected_gravity[2].is_finite()
+                        || (-proprio.imu.projected_gravity[2]) < Self::HANDOVER_MIN_UPRIGHT_COS)
+                {
+                    self.phase = RecoveryPhase::Failed;
+                    bail!(
+                        "Lost upright stability during Recovery StandUp handover (cos={:.2})",
+                        -proprio.imu.projected_gravity[2]
+                    );
+                }
                 self.phase_ticks += 1;
                 let s = smoothstep(self.phase_ticks, Self::STAND_UP_TICKS);
                 let pose =

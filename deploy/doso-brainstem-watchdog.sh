@@ -15,6 +15,7 @@ set -euo pipefail
 
 BRAINSTEM_ROOT="${DOSO_BRAINSTEM_ROOT:-/opt/doso/components/brainstem}"
 CURRENT_LINK="${DOSO_BRAINSTEM_CURRENT_LINK:-$BRAINSTEM_ROOT/current}"
+LEGACY_CURRENT_LINK="${DOSO_BRAINSTEM_LEGACY_CURRENT_LINK:-/opt/doso/current}"
 LKG_LINK="${DOSO_BRAINSTEM_LKG_LINK:-$BRAINSTEM_ROOT/last-known-good}"
 PREV_LINK="${DOSO_BRAINSTEM_PREV_LINK:-$BRAINSTEM_ROOT/previous-good}"
 RELEASES_DIR="${DOSO_BRAINSTEM_RELEASES_DIR:-$BRAINSTEM_ROOT/releases}"
@@ -29,6 +30,8 @@ COOLDOWN_SEC="${DOSO_BRAINSTEM_WATCHDOG_COOLDOWN_SEC:-300}"
 ON_FAILURE="${DOSO_BRAINSTEM_WATCHDOG_ON_FAILURE:-0}"
 SKIP_SYSTEMCTL="${DOSO_BRAINSTEM_WATCHDOG_SKIP_SYSTEMCTL:-0}"
 REQUIRE_SAFE="${DOSO_BRAINSTEM_WATCHDOG_REQUIRE_SAFE:-1}"
+CAN_UP_SCRIPT="${DOSO_CAN_UP_SCRIPT:-/opt/doso/libexec/can-up.py}"
+SKIP_CAN_CHECK="${DOSO_BRAINSTEM_WATCHDOG_SKIP_CAN_CHECK:-0}"
 
 log_msg() {
     local msg="$1"
@@ -139,6 +142,15 @@ fi
 if [ "$SKIP_SYSTEMCTL" != "1" ] && command -v systemctl >/dev/null 2>&1; then
     if systemctl is-active --quiet "$UNIT_NAME" 2>/dev/null; then
         log_msg "Service $UNIT_NAME is still active; refusing watchdog rollback"
+        exit 0
+    fi
+fi
+
+# 0.5 Do not blame/rollback firmware when underlying USB-CAN hardware is absent or DOWN.
+HAL_BACKEND="${DOSO_HAL_BACKEND:-socketcan}"
+if [ "$SKIP_CAN_CHECK" != "1" ] && [ "$HAL_BACKEND" = "socketcan" ] && [ -f "$CAN_UP_SCRIPT" ] && command -v python3 >/dev/null 2>&1; then
+    if ! python3 "$CAN_UP_SCRIPT" --check >/dev/null 2>&1; then
+        log_msg "Hardware CAN check failed ($CAN_UP_SCRIPT --check); skipping firmware rollback"
         exit 0
     fi
 fi
@@ -257,6 +269,12 @@ fi
 
 log_msg "Release $cur_target failed $count checks (on_failure=$ON_FAILURE); auto-rolling back to $rollback_target"
 ln -sfn "$rollback_target" "$CURRENT_LINK"
+if { [ "$SKIP_SYSTEMCTL" != "1" ] || [ -n "${DOSO_BRAINSTEM_LEGACY_CURRENT_LINK:-}" ]; } && [ -L "$LEGACY_CURRENT_LINK" ]; then
+    legacy_raw="$(readlink "$LEGACY_CURRENT_LINK" 2>/dev/null || true)"
+    if [ "$legacy_raw" != "$CURRENT_LINK" ]; then
+        ln -sfn "$CURRENT_LINK" "$LEGACY_CURRENT_LINK"
+    fi
+fi
 write_state_atomic "$rollback_target" "$now" 0 "$now"
 
 if [ "$SKIP_SYSTEMCTL" != "1" ]; then

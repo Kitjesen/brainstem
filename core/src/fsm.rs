@@ -48,6 +48,7 @@ pub struct ControlArbiter {
     owner_id: String,
     lease_expires_us: u64,
     last_sequence: u64,
+    prev_sequence: u64,
     accepted_count: u64,
     rejected_count: u64,
     lease_timeout_us: u64,
@@ -65,6 +66,7 @@ impl ControlArbiter {
             owner_id: String::new(),
             lease_expires_us: 0,
             last_sequence: 0,
+            prev_sequence: 0,
             accepted_count: 0,
             rejected_count: 0,
             lease_timeout_us: grpc_timeout_ms.saturating_mul(1000),
@@ -86,6 +88,10 @@ impl ControlArbiter {
 
     pub fn grpc_lease_active(&self, now_us: u64) -> bool {
         self.owner == ControlOwner::Grpc && now_us < self.lease_expires_us
+    }
+
+    pub fn lease_expires_us(&self) -> u64 {
+        self.lease_expires_us
     }
 
     pub fn lease_remaining_ms(&self, now_us: u64) -> u32 {
@@ -111,6 +117,8 @@ impl ControlArbiter {
             self.owner_id.push_str("yunzhuo@hw");
         }
         self.lease_expires_us = now_us.saturating_add(self.yunzhuo_timeout_us);
+        self.last_sequence = 0;
+        self.prev_sequence = 0;
     }
 
     pub fn release_yunzhuo(&mut self) {
@@ -135,6 +143,7 @@ impl ControlArbiter {
         self.owner_id = caller_id.to_string();
         self.lease_expires_us = now_us.saturating_add(self.lease_timeout_us);
         self.last_sequence = 0;
+        self.prev_sequence = 0;
         self.accepted_count += 1;
         Ok(())
     }
@@ -165,6 +174,7 @@ impl ControlArbiter {
             self.rejected_count += 1;
             return Err("sequence_violation");
         }
+        self.prev_sequence = self.last_sequence;
         self.last_sequence = seq;
         self.lease_expires_us = now_us.saturating_add(self.lease_timeout_us);
         self.accepted_count += 1;
@@ -172,6 +182,7 @@ impl ControlArbiter {
     }
 
     pub fn revert_last_accepted_to_rejected(&mut self) {
+        self.last_sequence = self.prev_sequence;
         self.accepted_count = self.accepted_count.saturating_sub(1);
         self.rejected_count += 1;
     }
@@ -185,6 +196,7 @@ impl ControlArbiter {
             self.owner_id.clear();
             self.lease_expires_us = 0;
             self.last_sequence = 0;
+            self.prev_sequence = 0;
             return true;
         }
         false
@@ -196,6 +208,7 @@ impl ControlArbiter {
             self.owner_id.clear();
             self.lease_expires_us = 0;
             self.last_sequence = 0;
+            self.prev_sequence = 0;
         }
     }
 
@@ -205,6 +218,7 @@ impl ControlArbiter {
             self.owner_id.clear();
             self.lease_expires_us = 0;
             self.last_sequence = 0;
+            self.prev_sequence = 0;
             return true;
         }
         false
@@ -269,12 +283,16 @@ mod tests {
         assert!(!arbiter.grpc_lease_active(1_010_000));
 
         arbiter.acquire_grpc("op-1", 1_020_000).unwrap();
-        arbiter.renew_grpc_seq("op-1", 1, 1_030_000).unwrap();
+        arbiter.renew_grpc_seq("op-1", 5, 1_030_000).unwrap();
         let before_accepted = arbiter.accepted_count;
         assert_eq!(arbiter.rejected_count, 0);
         arbiter.revert_last_accepted_to_rejected();
         assert_eq!(arbiter.accepted_count, before_accepted - 1);
         assert_eq!(arbiter.rejected_count, 1);
+        assert_eq!(arbiter.last_sequence(), 0);
+        // Retrying the same sequence after a transient FsmNotReady revert must succeed.
+        arbiter.renew_grpc_seq("op-1", 5, 1_040_000).unwrap();
+        assert_eq!(arbiter.last_sequence(), 5);
 
         arbiter.preempt_yunzhuo(2_000_000);
         assert_eq!(arbiter.owner(), ControlOwner::Yunzhuo);

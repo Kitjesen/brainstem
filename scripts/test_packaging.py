@@ -131,11 +131,35 @@ class TestBrainstemPackagers(unittest.TestCase):
                 "doso-policy-thunder_elbow_v0_2_5-v0.0.99.tar.gz",
                 "doso-policy-thunder_height_v1_0_0-v0.0.99.tar.gz",
                 "doso-policy-thunder_backflip_v5_0_0-v0.0.99.tar.gz",
-                "doso-policy-thunder_recovery_v0_0_2-v0.0.99.tar.gz",
+                "doso-policy-thunder_recovery_v0_0_13-v0.0.99.tar.gz",
             ):
                 self.assertTrue((dist_dir / fname).is_file(), f"missing {fname}")
             sums = (dist_dir / "SHA256SUMS.txt").read_text(encoding="utf-8")
             self.assertIn("doso-policy-thunder_flat_v1_0_0-v0.0.99.tar.gz", sums)
+
+            dist_dir2 = td_path / "dist_ok2"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--tag",
+                    "v0.0.99",
+                    "--bin-dir",
+                    str(arm_dir),
+                    "--out-dir",
+                    str(dist_dir2),
+                    "--repo-root",
+                    str(REPO_ROOT),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                (dist_dir / "doso-brainstem-v0.0.99-linux-arm64.tar.gz").read_bytes(),
+                (dist_dir2 / "doso-brainstem-v0.0.99-linux-arm64.tar.gz").read_bytes(),
+                "doso-brainstem tarball must be byte-deterministic across repeated runs",
+            )
 
     def test_standalone_policy_entries_support_map_and_string_model_forms(self) -> None:
         import importlib.util
