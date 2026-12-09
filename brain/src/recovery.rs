@@ -99,11 +99,13 @@ impl Default for RecoveryRuntime {
 impl RecoveryRuntime {
     pub const LEASE_TIMEOUT_US: u64 = 1_500_000;
     pub const UPRIGHT_REQUIRED_TICKS: usize = 15;
+    /// Maximum per-leg-joint deviation from `standing_pose` allowed before declaring upright convergence.
+    /// Prevents false-positive upright handover when starting flat prone (`-g_z ≈ 1.0`, `q ≈ 0`).
+    pub const UPRIGHT_MAX_LEG_ERR_RAD: f64 = 0.65;
     pub const RECOVERING_TIMEOUT_TICKS: usize = 500;
     pub const BALANCED_HOLD_TICKS: usize = 15;
-    pub const LOWERING_TICKS: usize = 50;
-    pub const PRONE_HOLD_TICKS: usize = 15;
-    pub const STAND_UP_TICKS: usize = 75;
+    /// Smooth direct handover from recovered standing pose/gains to canonical `standing_pose` + `stand_kp/kd` (0.8s @ 50Hz).
+    pub const STAND_UP_TICKS: usize = 40;
     pub const SIT_DOWN_TICKS: usize = 50;
 
     pub fn new(policy_name: Option<String>, verified: bool) -> Self {
@@ -387,7 +389,15 @@ impl RecoveryRuntime {
                 self.recovering_ticks += 1;
 
                 let gyro_norm_sq: f64 = proprio.imu.gyro_rad_s.iter().map(|w| w * w).sum();
-                let upright = (-proprio.imu.projected_gravity[2]) >= 0.88 && gyro_norm_sq <= 0.25;
+                let max_leg_err = proprio
+                    .joints
+                    .iter()
+                    .take(12)
+                    .zip(standing_pose.0.iter())
+                    .fold(0.0_f64, |acc, (j, &s)| acc.max((j.q - s).abs()));
+                let upright = (-proprio.imu.projected_gravity[2]) >= 0.88
+                    && gyro_norm_sq <= 0.25
+                    && max_leg_err <= Self::UPRIGHT_MAX_LEG_ERR_RAD;
                 if upright {
                     self.upright_ticks += 1;
                     if self.upright_ticks >= Self::UPRIGHT_REQUIRED_TICKS {
@@ -407,38 +417,20 @@ impl RecoveryRuntime {
                 self.phase_ticks += 1;
                 if self.phase_ticks >= Self::BALANCED_HOLD_TICKS {
                     self.lerp_start_pose = pose;
-                    self.phase = RecoveryPhase::Lowering;
-                    self.phase_ticks = 0;
-                }
-                Ok(Some(MitCmd16::from_action_and_gains(
-                    &pose, &rec_kp, &rec_kd,
-                )))
-            }
-
-            RecoveryPhase::Lowering => {
-                self.phase_ticks += 1;
-                let s = smoothstep(self.phase_ticks, Self::LOWERING_TICKS);
-                let pose =
-                    JointVec16::lerp(&self.lerp_start_pose, &sitting_pose, s).discard_wheels();
-                self.hold_pose = pose;
-                if self.phase_ticks >= Self::LOWERING_TICKS {
-                    self.phase = RecoveryPhase::ProneHold;
-                    self.phase_ticks = 0;
-                }
-                Ok(Some(MitCmd16::from_action_and_gains(
-                    &pose, &rec_kp, &rec_kd,
-                )))
-            }
-
-            RecoveryPhase::ProneHold => {
-                let pose = sitting_pose;
-                self.hold_pose = pose;
-                self.phase_ticks += 1;
-                if self.phase_ticks >= Self::PRONE_HOLD_TICKS {
-                    self.lerp_start_pose = pose;
                     self.phase = RecoveryPhase::StandUp;
                     self.phase_ticks = 0;
                 }
+                Ok(Some(MitCmd16::from_action_and_gains(
+                    &pose, &rec_kp, &rec_kd,
+                )))
+            }
+
+            // Legacy enum variants preserved for proto wire compatibility; direct handover skips them.
+            RecoveryPhase::Lowering | RecoveryPhase::ProneHold => {
+                let pose = self.hold_pose.discard_wheels();
+                self.lerp_start_pose = pose;
+                self.phase = RecoveryPhase::StandUp;
+                self.phase_ticks = 0;
                 Ok(Some(MitCmd16::from_action_and_gains(
                     &pose, &rec_kp, &rec_kd,
                 )))

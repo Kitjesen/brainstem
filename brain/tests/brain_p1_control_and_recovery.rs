@@ -38,6 +38,7 @@ fn load_baseline_packages(engine: &mut BrainEngine) {
 struct SharedMockState {
     pad: RemotePadState,
     imu_override: Option<ImuState>,
+    q_override: Option<[f64; 16]>,
     last_cmd: MitCmd16,
     motors_enabled: bool,
     disable_confirmed: bool,
@@ -49,6 +50,7 @@ impl Default for SharedMockState {
         Self {
             pad: RemotePadState::default(),
             imu_override: None,
+            q_override: None,
             last_cmd: MitCmd16::default(),
             motors_enabled: false,
             disable_confirmed: true,
@@ -78,10 +80,16 @@ impl HalBackend for ControllableHal {
 
     fn sample_proprio(&mut self, now_us: u64) -> ProprioFrame {
         let mut p = self.inner.sample_proprio(now_us);
-        if let Some(mut imu) = self.state.lock().unwrap().imu_override {
+        let st = self.state.lock().unwrap();
+        if let Some(mut imu) = st.imu_override {
             imu.timestamp_us = now_us;
             imu.online = true;
             p.imu = imu;
+        }
+        if let Some(q_ov) = st.q_override {
+            for (j, &qv) in p.joints.iter_mut().zip(q_ov.iter()) {
+                j.q = qv;
+            }
         }
         p
     }
@@ -275,15 +283,46 @@ fn full_11_phase_recovery_progression_with_real_onnx() {
         assert_eq!(engine.recovery.phase(), RecoveryPhase::Recovering);
     }
 
-    // 4. Upright & stable (-grav.z = 0.98 >= 0.88, gyro_norm_sq = 0.0075 <= 0.25) for UPRIGHT_REQUIRED_TICKS (15) -> Balanced (5)
-    mock_state.lock().unwrap().imu_override = Some(ImuState {
-        gyro_rad_s: [0.05, -0.05, 0.05],
-        accel_m_s2: [0.0, 0.0, 9.80665],
-        quat_wxyz: [1.0, 0.0, 0.0, 0.0],
-        projected_gravity: [0.0, 0.0, -0.98],
-        timestamp_us: now_us,
-        online: true,
-    });
+    // Prone flat belly (-grav.z = 1.0, gyro = 0) with legs still flat at zero must NOT prematurely declare Balanced!
+    // Only once legs actually converge near standing_pose does upright_ticks advance.
+    {
+        let mut st = mock_state.lock().unwrap();
+        st.imu_override = Some(ImuState {
+            gyro_rad_s: [0.0, 0.0, 0.0],
+            accel_m_s2: [0.0, 0.0, 9.80665],
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            projected_gravity: [0.0, 0.0, -1.0],
+            timestamp_us: now_us,
+            online: true,
+        });
+        st.q_override = Some([0.0; 16]);
+    }
+    for _ in 0..(RecoveryRuntime::UPRIGHT_REQUIRED_TICKS + 5) {
+        step_50hz(&mut engine, &mut now_us, &tok);
+        assert_eq!(
+            engine.recovery.phase(),
+            RecoveryPhase::Recovering,
+            "flat prone pose (q=0) must not prematurely leave Recovering"
+        );
+    }
+    mock_state.lock().unwrap().q_override = None;
+
+    // 4. Upright & stable (-grav.z = 0.98 >= 0.88, gyro_norm_sq = 0.0075 <= 0.25) with legs standing
+    //    for UPRIGHT_REQUIRED_TICKS (15) -> Balanced (5)
+    {
+        let mut st = mock_state.lock().unwrap();
+        st.imu_override = Some(ImuState {
+            gyro_rad_s: [0.05, -0.05, 0.05],
+            accel_m_s2: [0.0, 0.0, 9.80665],
+            quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+            projected_gravity: [0.0, 0.0, -0.98],
+            timestamp_us: now_us,
+            online: true,
+        });
+        st.q_override = Some([
+            -0.1, -0.8, 1.8, 0.1, 0.8, -1.8, 0.1, 0.8, -1.8, -0.1, -0.8, 1.8, 0.0, 0.0, 0.0, 0.0,
+        ]);
+    }
     for i in 1..=RecoveryRuntime::UPRIGHT_REQUIRED_TICKS {
         step_50hz(&mut engine, &mut now_us, &tok);
         if i < RecoveryRuntime::UPRIGHT_REQUIRED_TICKS {
@@ -292,51 +331,28 @@ fn full_11_phase_recovery_progression_with_real_onnx() {
             assert_eq!(engine.recovery.phase(), RecoveryPhase::Balanced);
         }
     }
+    mock_state.lock().unwrap().q_override = None;
 
-    // 5. Hold Balanced for 15 ticks -> Lowering (6)
-    for i in 1..=15 {
+    // 5. Hold Balanced for BALANCED_HOLD_TICKS (15) -> directly into StandUp (8), skipping Lowering/ProneHold
+    for i in 1..=RecoveryRuntime::BALANCED_HOLD_TICKS {
         step_50hz(&mut engine, &mut now_us, &tok);
-        if i < 15 {
+        if i < RecoveryRuntime::BALANCED_HOLD_TICKS {
             assert_eq!(engine.recovery.phase(), RecoveryPhase::Balanced);
-        } else {
-            assert_eq!(engine.recovery.phase(), RecoveryPhase::Lowering);
-        }
-    }
-
-    // 6. Lowering for 50 ticks -> ProneHold (7) at sitting_pose ([0.0; 16])
-    for i in 1..=50 {
-        step_50hz(&mut engine, &mut now_us, &tok);
-        if i < 50 {
-            assert_eq!(engine.recovery.phase(), RecoveryPhase::Lowering);
-        } else {
-            assert_eq!(engine.recovery.phase(), RecoveryPhase::ProneHold);
-        }
-    }
-    {
-        let last = mock_state.lock().unwrap().last_cmd;
-        for j in 0..12 {
-            assert!(
-                last.0[j].q.abs() < 1e-9,
-                "end of Lowering must reach sitting_pose[0..12]=0, got {}",
-                last.0[j].q
-            );
-        }
-    }
-
-    // 7. ProneHold for 15 ticks -> StandUp (8)
-    for i in 1..=15 {
-        step_50hz(&mut engine, &mut now_us, &tok);
-        if i < 15 {
-            assert_eq!(engine.recovery.phase(), RecoveryPhase::ProneHold);
         } else {
             assert_eq!(engine.recovery.phase(), RecoveryPhase::StandUp);
         }
     }
 
-    // 8. StandUp for 75 ticks -> Standing (9)
-    for i in 1..=75 {
+    // 6. Direct StandUp blend for STAND_UP_TICKS (40) -> Standing (9), never dipping toward sitting_pose=[0; 12]
+    for i in 1..=RecoveryRuntime::STAND_UP_TICKS {
         step_50hz(&mut engine, &mut now_us, &tok);
-        if i < 75 {
+        let last = mock_state.lock().unwrap().last_cmd;
+        assert!(
+            last.0[2].q.abs() > 1.0,
+            "direct StandUp handover must never drop calf toward sitting_pose=0 (got {})",
+            last.0[2].q
+        );
+        if i < RecoveryRuntime::STAND_UP_TICKS {
             assert_eq!(engine.recovery.phase(), RecoveryPhase::StandUp);
         } else {
             assert_eq!(engine.recovery.phase(), RecoveryPhase::Standing);
@@ -802,6 +818,9 @@ fn sim_inject_tick_history_and_calibrate_set_zero() {
         joints: std::array::from_fn(|i| JointFeedback {
             q: stand_pose[i],
             dq: 0.05 * (i as f64),
+            status_code: 2,
+            vbus_v: 50.4,
+            vbus_updated_us: 100_000,
             ..JointFeedback::default()
         }),
     };
@@ -1316,8 +1335,11 @@ fn walk_zero_lease_expiry_stand_up_exit_and_damp_wheel_kd_parity() {
         engine.status_snapshot(now_us).fsm_state,
         FsmState::Transitioning
     );
-    for _ in 0..=155 {
+    for _ in 0..=240 {
         step_50hz(&mut engine, &mut now_us);
+        if engine.status_snapshot(now_us).fsm_state == FsmState::Standing {
+            break;
+        }
     }
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
 
@@ -1485,6 +1507,12 @@ fn dart_parity_grounded_hold_enable_guards_and_joint_limit_trip() {
         fn sample_proprio(&mut self, now_us: u64) -> ProprioFrame {
             let mut p = self.inner.sample_proprio(now_us);
             p.joints = *self.override_joints.lock().unwrap();
+            for j in &mut p.joints {
+                j.last_seen_us = now_us;
+                if j.vbus_updated_us == 0 {
+                    j.vbus_updated_us = now_us;
+                }
+            }
             p
         }
 
@@ -1501,10 +1529,16 @@ fn dart_parity_grounded_hold_enable_guards_and_joint_limit_trip() {
         }
 
         fn enable_motors(&mut self) -> Result<()> {
+            for j in self.override_joints.lock().unwrap().iter_mut() {
+                j.status_code = 2;
+            }
             self.inner.enable_motors()
         }
 
         fn disable_motors(&mut self, clear_errors: bool) -> Result<()> {
+            for j in self.override_joints.lock().unwrap().iter_mut() {
+                j.status_code = 0;
+            }
             self.inner.disable_motors(clear_errors)
         }
 
@@ -2380,8 +2414,11 @@ fn p0_dart_safety_parity_red_estop_r1_l1_settle_soft_trip_and_low_voltage() {
         FsmState::Transitioning,
         "R1 in Walking while rolling must immediately transition into fixed StandUp"
     );
-    for _ in 0..=155 {
+    for _ in 0..=240 {
         tick4(&mut engine, &mut now_us);
+        if engine.status_snapshot(now_us).fsm_state == FsmState::Standing {
+            break;
+        }
     }
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
 
