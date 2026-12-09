@@ -183,7 +183,7 @@ async fn single_process_rust_brainstem_e2e_and_sub_second_hot_deploy() {
     let rec0 = client.motion().recovery_status().await.unwrap();
     assert_eq!(
         rec0.availability, 2,
-        "thunder_recovery_v0_0_2 must be AVAILABLE when Grounded"
+        "thunder_recovery_v0_0_13 must be AVAILABLE when Grounded"
     );
     let rec_entered = client
         .motion()

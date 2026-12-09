@@ -55,7 +55,7 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
         ("thunder_elbow_v0_2_5", Some("elbow")),
         ("thunder_height_v1_0_0", Some("height")),
         ("thunder_backflip_v5_0_0", Some("backflip")),
-        ("thunder_recovery_v0_0_2", Some("recovery")),
+        ("thunder_recovery_v0_0_13", Some("recovery")),
     ];
     let legacy_compat_dirs = [("stairs_cts_v39", "stairs"), ("recovery_v89", "recovery")];
     let mut baseline_loaded = 0usize;
@@ -307,7 +307,7 @@ mod tests {
             ("elbow", "thunder_elbow_v0_2_5"),
             ("height", "thunder_height_v1_0_0"),
             ("backflip", "thunder_backflip_v5_0_0"),
-            ("recovery", "thunder_recovery_v0_0_2"),
+            ("recovery", "thunder_recovery_v0_0_13"),
         ];
         for (slot, expected_name) in expected_slots {
             assert_eq!(
@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(engine.policies.active_name(), "thunder_stairs_v0_0_10");
         assert_eq!(
             engine.recovery.policy_name(),
-            Some("thunder_recovery_v0_0_2")
+            Some("thunder_recovery_v0_0_13")
         );
         assert!(
             !engine

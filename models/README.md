@@ -24,7 +24,7 @@
 | **肘姿 (`elbow`)** | `packages/thunder_elbow_v0_2_5/` | 全肘姿（`>>`）8 地形盲走 | `thunder_elbow_v0_2_5` |
 | **站高调节 (`height`)** | `packages/thunder_height_v1_0_0/` | `observation [1, 58]` → `action [1, 16]` | `0.15–0.44057 m` (`0.12 m/s`, TH3F11 保守下限；底层训练至 `0.10 m`) + `40 帧 (0.8 s)` 平滑交接 |
 | **后空翻 (`backflip`)** | `packages/thunder_backflip_v5_0_0/` | 590D `gyro_gravity` 直通 | 原地后空翻 |
-| **摔倒恢复 (`recovery`)** | `packages/thunder_recovery_v0_0_2/` | 50D×10 + L2R 轮辅助起身 | `thunder_recovery_v0_0_2`（兼容回退：`packages/recovery_v89/`） |
+| **摔倒恢复 (`recovery`)** | `packages/thunder_recovery_v0_0_13/` | 50D×10 + L2R 轮辅助 + 坡道制动 | `thunder_recovery_v0_0_13`（兼容回退：`packages/recovery_v89/`） |
 
 ## 2. 15 行极简 `policy.yaml` 示例
 

@@ -9505,10 +9505,10 @@ capabilities:
     }
 
     #[test]
-    fn recovery_v0_0_2_seeds_rate_limit_from_fallen_pose_and_enables_wheel_assist() {
+    fn recovery_v0_0_13_seeds_rate_limit_from_fallen_pose_and_enables_wheel_assist() {
         let pkg_dir = repo_root().join("models").join("packages");
         let rec_pkg =
-            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_recovery_v0_0_2")).unwrap();
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_recovery_v0_0_13")).unwrap();
         let flat_pkg =
             LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_flat_v1_0_0")).unwrap();
 
@@ -9560,8 +9560,8 @@ capabilities:
                 .unwrap();
         }
 
-        // Tick 0 @ 50Hz: leg targets must slew from fallen_q (max delta <= 11.0 * 0.02 = 0.22 rad)
-        // and wheel targets must enable L2R assist in +-6.0 rad/s (not forced to zero).
+        // Tick 0 @ 50Hz: leg targets must slew from fallen_q (max delta <= 7.4 * 0.02 = 0.148 rad)
+        // and wheel targets must enable L2R assist in +-8.0 rad/s (not forced to zero).
         now_us += 20_000;
         engine.step_with_inputs(
             make_fallen_proprio(now_us),
@@ -9570,7 +9570,7 @@ capabilities:
             true,
         );
         let cmd_pose = engine.last_commanded_pose;
-        let max_leg_step = 11.0 * 0.02 + 1e-6;
+        let max_leg_step = 7.4 * 0.02 + 1e-6;
         for (i, (&cmd_q, &fq)) in cmd_pose
             .0
             .iter()
@@ -9588,8 +9588,8 @@ capabilities:
             .iter()
             .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
         assert!(
-            max_wheel > 1e-3 && max_wheel <= 6.0 + 1e-6,
-            "expected non-zero L2R wheel assist within +-6.0 rad/s, got {:?}",
+            max_wheel > 1e-3 && max_wheel <= 8.0 + 1e-6,
+            "expected non-zero L2R wheel assist within +-8.0 rad/s, got {:?}",
             &cmd_pose.0[WHEEL_START_INDEX..]
         );
     }
@@ -10617,7 +10617,7 @@ gains:
 
         // 3. Recovery exit/cancel verify token BEFORE disabling motors; asymmetric rear knee blocks stand_up.
         let rec_pkg = LoadedPolicyPackage::load_from_dir(
-            repo_root().join("models/packages/thunder_recovery_v0_0_2"),
+            repo_root().join("models/packages/thunder_recovery_v0_0_13"),
         )
         .unwrap();
         engine.register_policy(rec_pkg, Some("recovery")).unwrap();
@@ -10828,7 +10828,7 @@ capabilities:
         let flat_pkg =
             LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_flat_v1_0_0")).unwrap();
         let rec_pkg =
-            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_recovery_v0_0_2")).unwrap();
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_recovery_v0_0_13")).unwrap();
 
         let mut engine = BrainEngine::new(
             Box::new(BenchNullHal::new(true)),
@@ -11071,7 +11071,7 @@ capabilities:
         let elbow_pkg =
             LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_elbow_v0_2_5")).unwrap();
         let rec_pkg =
-            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_recovery_v0_0_2")).unwrap();
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_recovery_v0_0_13")).unwrap();
 
         let mut engine = BrainEngine::new(
             Box::new(BenchNullHal::new(true)),
@@ -11363,7 +11363,7 @@ capabilities:
         let flat_pkg =
             LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_flat_v1_0_0")).unwrap();
         let rec_pkg =
-            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_recovery_v0_0_2")).unwrap();
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_recovery_v0_0_13")).unwrap();
 
         let mut engine = BrainEngine::new(
             Box::new(BenchNullHal::new(true)),
