@@ -11682,8 +11682,9 @@ capabilities:
         now_us = drive_to_completion(&mut engine, now_us, 200);
         assert_eq!(engine.fsm, FsmState::Standing);
 
-        // 1. 1-2 frame transient non-OV motor fault (stallOverload) is debounced without tripping!
-        for _ in 0..2 {
+        // 1. 1-9 frame transient non-OV motor fault (stallOverload) is debounced without tripping!
+        let streak_limit = doso_safety::DEFAULT_MOTOR_FAULT_STREAK_THRESHOLD;
+        for _ in 1..streak_limit {
             now_us += 20_000;
             let mut p = standing_proprio(now_us, 52.0, 30.0);
             p.joints[10].error_bits = 0x10; // stallOverload
@@ -11700,14 +11701,14 @@ capabilities:
             true,
         );
 
-        // 2. Sustained 3-frame motor fault while upright enters Controlled Fault SitDown
+        // 2. Sustained 10-frame motor fault while upright enters Controlled Fault SitDown
         //    (NEVER dropping healthy legs to kp=0!) and survives secondary faults mid-descent.
-        for frame in 1..=3 {
+        for frame in 1..=streak_limit {
             now_us += 20_000;
             let mut p = standing_proprio(now_us, 52.0, 30.0);
             p.joints[10].error_bits = 0x10;
             engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, true);
-            if frame < 3 {
+            if frame < streak_limit {
                 assert_eq!(engine.fsm, FsmState::Standing);
             } else {
                 assert_eq!(engine.fsm, FsmState::Transitioning);

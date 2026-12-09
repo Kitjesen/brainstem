@@ -1652,7 +1652,7 @@ fn dart_parity_grounded_hold_enable_guards_and_joint_limit_trip() {
     assert_eq!(no_angle_trip.fsm_state, FsmState::Grounded);
 
     joints_state.lock().unwrap()[1].error_bits = 0x04;
-    for _ in 0..4 {
+    for _ in 0..10 {
         tick(&mut engine, &mut now_us);
     }
     let snap = engine.status_snapshot(now_us);
@@ -2398,7 +2398,7 @@ fn p0_dart_safety_parity_red_estop_r1_l1_settle_soft_trip_and_low_voltage() {
 
     let mut faulted = *engine.latest_proprio();
     faulted.joints[0].error_bits = 0x04;
-    for _ in 0..4 {
+    for _ in 0..10 {
         now_us += 5_000;
         engine.inject_sim_state(faulted);
         engine.tick_200hz(now_us);

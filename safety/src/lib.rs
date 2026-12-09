@@ -53,8 +53,8 @@ pub const DEFAULT_MAX_PROPRIO_AGE_US: u64 = 1_000_000;
 /// Debounce window (us) for transient shared-bus underVoltage/overVoltage bits during dynamic jumps/braking.
 pub const DEFAULT_BUS_VOLTAGE_FAULT_DEBOUNCE_US: u64 = 150_000;
 /// Consecutive unhealthy frames required before non-voltage motor faults/overtemp trip
-/// (matching legacy Dart `_criticalStreakThreshold = 3`, filtering single-frame CAN glitches).
-pub const DEFAULT_MOTOR_FAULT_STREAK_THRESHOLD: u8 = 3;
+/// (10 frames = 50ms at 200Hz, filtering transient 1-9 frame CAN glitches and landing spikes).
+pub const DEFAULT_MOTOR_FAULT_STREAK_THRESHOLD: u8 = 10;
 
 /// Compressed `error_bits` synthetic bit for RobStride Type-21 `overVoltage`.
 pub const COMPRESSED_OVERVOLTAGE_BIT: u8 = 1 << 6;
@@ -836,32 +836,42 @@ mod tests {
         let sent = hal.last_cmd();
         assert!((sent.0[0].q - 0.4).abs() < 1e-9);
 
-        // 1-2 frame transient non-voltage fault is debounced (no false trip on CAN glitch).
+        // 1-9 frame transient non-voltage fault is debounced (no false trip on CAN glitch).
         proprio.joints[0].error_bits = 0x04;
-        assert!(gate
-            .filter_and_dispatch(&mut hal, &proprio, 6_000, None, &cmd)
-            .is_ok());
-        assert!(gate
-            .filter_and_dispatch(&mut hal, &proprio, 11_000, None, &cmd)
-            .is_ok());
+        for step in 1..DEFAULT_MOTOR_FAULT_STREAK_THRESHOLD {
+            assert!(gate
+                .filter_and_dispatch(
+                    &mut hal,
+                    &proprio,
+                    1_000 + u64::from(step) * 5_000,
+                    None,
+                    &cmd
+                )
+                .is_ok());
+        }
         assert!(gate.latched_fault().is_none());
 
-        // Clearing on tick 3 resets the streak cleanly.
+        // Clearing on the next tick resets the streak cleanly.
         proprio.joints[0].error_bits = 0;
         assert!(gate
-            .filter_and_dispatch(&mut hal, &proprio, 16_000, None, &cmd)
+            .filter_and_dispatch(&mut hal, &proprio, 60_000, None, &cmd)
             .is_ok());
 
-        // 3 consecutive frames with fault trips into protective hold (healthy legs KEEP kp, faulted joint gets kp=0).
+        // 10 consecutive frames with fault trips into protective hold (healthy legs KEEP kp, faulted joint gets kp=0).
         proprio.joints[0].error_bits = 0x04;
-        assert!(gate
-            .filter_and_dispatch(&mut hal, &proprio, 21_000, None, &cmd)
-            .is_ok());
-        assert!(gate
-            .filter_and_dispatch(&mut hal, &proprio, 26_000, None, &cmd)
-            .is_ok());
+        for step in 1..DEFAULT_MOTOR_FAULT_STREAK_THRESHOLD {
+            assert!(gate
+                .filter_and_dispatch(
+                    &mut hal,
+                    &proprio,
+                    60_000 + u64::from(step) * 5_000,
+                    None,
+                    &cmd
+                )
+                .is_ok());
+        }
         let err = gate
-            .filter_and_dispatch(&mut hal, &proprio, 31_000, None, &cmd)
+            .filter_and_dispatch(&mut hal, &proprio, 110_000, None, &cmd)
             .unwrap_err();
         assert_eq!(err, SafetyTripReason::MotorFaultOrOvertemp);
         assert!(gate.motor_output_enabled());
@@ -929,19 +939,24 @@ mod tests {
         );
         assert!(!gate.motor_output_enabled());
 
-        // 2. Sustained motor fault soft-trips after 3 frames; secondary fault on another motor stays cushioned (no mid-fall slam).
+        // 2. Sustained motor fault soft-trips after 10 frames; secondary fault on another motor stays cushioned (no mid-fall slam).
         gate.clear_fault(&mut hal).unwrap();
         gate.enable_motors(&mut hal).unwrap();
         let mut single_fault = hal.sample_proprio(2_000);
         single_fault.joints[0].error_bits = 0x08;
-        assert!(gate
-            .filter_and_dispatch(&mut hal, &single_fault, 2_000, None, &cmd)
-            .is_ok());
-        assert!(gate
-            .filter_and_dispatch(&mut hal, &single_fault, 7_000, None, &cmd)
-            .is_ok());
+        for step in 1..DEFAULT_MOTOR_FAULT_STREAK_THRESHOLD {
+            assert!(gate
+                .filter_and_dispatch(
+                    &mut hal,
+                    &single_fault,
+                    2_000 + u64::from(step - 1) * 5_000,
+                    None,
+                    &cmd
+                )
+                .is_ok());
+        }
         assert_eq!(
-            gate.filter_and_dispatch(&mut hal, &single_fault, 12_000, None, &cmd)
+            gate.filter_and_dispatch(&mut hal, &single_fault, 52_000, None, &cmd)
                 .unwrap_err(),
             SafetyTripReason::MotorFaultOrOvertemp
         );
@@ -1035,19 +1050,24 @@ mod tests {
         assert!(gate.motor_output_enabled());
 
         // 2. Compressed Type-2 magneticEncoderFault (0x08 with fault_bits=0) is NOT bus overVoltage;
-        //    it uses 3-frame streak debounce (not 150ms bus-voltage window).
+        //    it uses 10-frame streak debounce (not 150ms bus-voltage window).
         gate.clear_fault(&mut hal).unwrap();
         gate.enable_motors(&mut hal).unwrap();
         let mut p2 = hal.sample_proprio(320_000);
         p2.joints[4].error_bits = 0x08;
-        assert!(gate
-            .filter_and_dispatch(&mut hal, &p2, 320_000, None, &cmd)
-            .is_ok());
-        assert!(gate
-            .filter_and_dispatch(&mut hal, &p2, 325_000, None, &cmd)
-            .is_ok());
+        for step in 1..DEFAULT_MOTOR_FAULT_STREAK_THRESHOLD {
+            assert!(gate
+                .filter_and_dispatch(
+                    &mut hal,
+                    &p2,
+                    320_000 + u64::from(step - 1) * 5_000,
+                    None,
+                    &cmd
+                )
+                .is_ok());
+        }
         assert_eq!(
-            gate.filter_and_dispatch(&mut hal, &p2, 330_000, None, &cmd)
+            gate.filter_and_dispatch(&mut hal, &p2, 370_000, None, &cmd)
                 .unwrap_err(),
             SafetyTripReason::MotorFaultOrOvertemp
         );
@@ -1076,37 +1096,46 @@ mod tests {
         assert_eq!(sanitized.0[1].q, 0.0);
         assert!(SafetyGate::validate_mit_frame(&sanitized, None).is_ok());
 
-        // 2. NaN temperature combined with bus overVoltage uses 3-frame streak (not 150ms bus debounce).
+        // 2. NaN temperature combined with bus overVoltage uses 10-frame streak (not 150ms bus debounce).
         let mut p_nan = hal.sample_proprio(2_000);
         p_nan.joints[0].fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE;
         p_nan.joints[0].error_bits = 0x40;
         p_nan.joints[0].temp_c = f32::NAN;
-        assert!(gate
-            .filter_and_dispatch(&mut hal, &p_nan, 2_000, None, &cmd)
-            .is_ok());
-        assert!(gate
-            .filter_and_dispatch(&mut hal, &p_nan, 7_000, None, &cmd)
-            .is_ok());
+        for step in 1..DEFAULT_MOTOR_FAULT_STREAK_THRESHOLD {
+            assert!(gate
+                .filter_and_dispatch(
+                    &mut hal,
+                    &p_nan,
+                    2_000 + u64::from(step - 1) * 5_000,
+                    None,
+                    &cmd
+                )
+                .is_ok());
+        }
         assert_eq!(
-            gate.filter_and_dispatch(&mut hal, &p_nan, 12_000, None, &cmd)
+            gate.filter_and_dispatch(&mut hal, &p_nan, 52_000, None, &cmd)
                 .unwrap_err(),
             SafetyTripReason::MotorFaultOrOvertemp
         );
         assert!(gate.motor_output_enabled());
 
-        // 3. dispatch_gesture_frame soft-trips after 3 consecutive fault frames while keeping motors enabled.
+        // 3. dispatch_gesture_frame soft-trips after 10 consecutive fault frames while keeping motors enabled.
         gate.clear_fault(&mut hal).unwrap();
         gate.enable_motors(&mut hal).unwrap();
         let mut p_gest = hal.sample_proprio(20_000);
         p_gest.joints[4].error_bits = 0x08;
-        assert!(gate
-            .dispatch_gesture_frame(&mut hal, &p_gest, 20_000, &cmd)
-            .is_ok());
-        assert!(gate
-            .dispatch_gesture_frame(&mut hal, &p_gest, 25_000, &cmd)
-            .is_ok());
+        for step in 1..DEFAULT_MOTOR_FAULT_STREAK_THRESHOLD {
+            assert!(gate
+                .dispatch_gesture_frame(
+                    &mut hal,
+                    &p_gest,
+                    20_000 + u64::from(step - 1) * 5_000,
+                    &cmd
+                )
+                .is_ok());
+        }
         assert_eq!(
-            gate.dispatch_gesture_frame(&mut hal, &p_gest, 30_000, &cmd)
+            gate.dispatch_gesture_frame(&mut hal, &p_gest, 70_000, &cmd)
                 .unwrap_err(),
             SafetyTripReason::MotorFaultOrOvertemp
         );
