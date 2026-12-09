@@ -164,7 +164,8 @@ gains:
     assert_eq!(th3f11_m.gains.stand_kd[12], 5.0);
     assert!(!th3f11_m.action_decode.force_zero_wheel_on_stop);
     assert_eq!(th3f11_m.action_decode.raw_clip, Some([-100.0, 100.0]));
-    assert_eq!(th3f11_m.command_limits.vx_max, 1.5);
+    assert_eq!(th3f11_m.command_limits.vx_max, 1.0);
+    assert_eq!(th3f11_m.command_limits.high_vx_max, Some(1.5));
     assert_eq!(th3f11_m.command_limits.vy_max, 0.6);
     assert_eq!(th3f11_m.command_limits.yaw_max, 1.0);
     let bh = th3f11_m

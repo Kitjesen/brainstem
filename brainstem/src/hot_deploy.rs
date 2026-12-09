@@ -127,6 +127,14 @@ pub struct SwitchProfileRequest {
     pub target: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct SpeedLimitRequest {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub scale: Option<f64>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RemoteDelegationRequest {
     pub enabled: bool,
@@ -176,6 +184,9 @@ struct HealthResponse {
     deferred_overvoltage_reported_mask: u16,
     deferred_overvoltage_pending_mask: u16,
     overvoltage_online_recoveries: u32,
+    speed_mode: &'static str,
+    speed_scale: f64,
+    effective_vx_max: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     zenoh_listen: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -278,6 +289,10 @@ pub fn build_hot_deploy_router_with_config(
         .route("/health", get(handle_health))
         .route("/v1/remote/state", get(handle_remote_state))
         .route("/v1/remote/delegation", post(handle_remote_delegation))
+        .route(
+            "/v1/speed-limit",
+            get(handle_get_speed_limit).post(handle_set_speed_limit),
+        )
         .route("/v1/handstand", post(handle_handstand))
         .route(
             "/v1/broadjump",
@@ -641,6 +656,108 @@ async fn handle_remote_state(State(state): State<HotDeployState>) -> impl IntoRe
         remote_state_json(snap, &st, &jump)
     };
     json_resp(StatusCode::OK, body)
+}
+
+fn speed_mode_label(mode: doso_brain::SpeedMode) -> &'static str {
+    match mode {
+        doso_brain::SpeedMode::Normal => "normal",
+        doso_brain::SpeedMode::High => "high",
+    }
+}
+
+async fn handle_get_speed_limit(State(state): State<HotDeployState>) -> impl IntoResponse {
+    let snap = state.shared.read_speed_limit_lockfree();
+    let body = serde_json::json!({
+        "ok": true,
+        "mode": speed_mode_label(snap.mode),
+        "scale": snap.scale,
+        "normal_vx_max": snap.normal_vx_max,
+        "high_vx_max": snap.high_vx_max,
+        "effective_vx_max": snap.effective_vx_max,
+        "effective_vy_max": snap.effective_vy_max,
+        "effective_yaw_max": snap.effective_yaw_max,
+    })
+    .to_string();
+    json_resp(StatusCode::OK, body)
+}
+
+async fn handle_set_speed_limit(
+    State(state): State<HotDeployState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if let Some(unauth) = check_admin_auth(&headers, &state.cfg) {
+        return unauth.into_response();
+    }
+    if let Some(down) = check_not_shutting_down(&state.shared) {
+        return down.into_response();
+    }
+    let req: SpeedLimitRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "ok": false, "error": format!("invalid request: {e}") })
+                    .to_string(),
+            )
+            .into_response();
+        }
+    };
+    let parsed_mode = match req.mode.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(m) if m.eq_ignore_ascii_case("normal") => Some(doso_brain::SpeedMode::Normal),
+        Some(m) if m.eq_ignore_ascii_case("high") => Some(doso_brain::SpeedMode::High),
+        Some(other) => {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "ok": false, "error": format!("unknown speed mode '{other}'") })
+                    .to_string(),
+            )
+            .into_response();
+        }
+    };
+    if let Some(scale) = req.scale {
+        if !scale.is_finite()
+            || scale < doso_brain::MIN_SPEED_SCALE - 1e-4
+            || scale > doso_brain::MAX_SPEED_SCALE + 1e-4
+        {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "ok": false, "error": format!("scale {scale} out of range [0.1, 1.0]") })
+                    .to_string(),
+            )
+            .into_response();
+        }
+    }
+    let snap = {
+        let now = state.shared.now_us();
+        let mut guard = state
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(mode) = parsed_mode {
+            guard.set_speed_mode(mode);
+        }
+        if let Some(scale) = req.scale {
+            guard.set_speed_scale(scale);
+        }
+        let snap = guard.speed_limit_snapshot();
+        state.shared.publish_read_cache_from_guard(&guard, now);
+        snap
+    };
+    let payload = serde_json::json!({
+        "ok": true,
+        "mode": speed_mode_label(snap.mode),
+        "scale": snap.scale,
+        "normal_vx_max": snap.normal_vx_max,
+        "high_vx_max": snap.high_vx_max,
+        "effective_vx_max": snap.effective_vx_max,
+        "effective_vy_max": snap.effective_vy_max,
+        "effective_yaw_max": snap.effective_yaw_max,
+    })
+    .to_string();
+    json_resp(StatusCode::OK, payload).into_response()
 }
 
 async fn handle_remote_delegation(
@@ -1140,6 +1257,7 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
         (None, None)
     };
 
+    let speed_snap = state.shared.read_speed_limit_lockfree();
     let resp = HealthResponse {
         core,
         rt_alive,
@@ -1148,6 +1266,9 @@ async fn handle_health(State(state): State<HotDeployState>) -> impl IntoResponse
         deferred_overvoltage_reported_mask: ov_snap.reported_joint_mask,
         deferred_overvoltage_pending_mask: ov_snap.pending_joint_mask,
         overvoltage_online_recoveries: ov_snap.recovered_count,
+        speed_mode: speed_mode_label(speed_snap.mode),
+        speed_scale: speed_snap.scale,
+        effective_vx_max: speed_snap.effective_vx_max,
         zenoh_listen: state.cfg.zenoh_listen.clone(),
         zenoh_prefix: state.cfg.zenoh_prefix.clone(),
         algorithm,

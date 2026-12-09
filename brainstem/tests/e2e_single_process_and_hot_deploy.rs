@@ -2764,3 +2764,122 @@ async fn legacy_walk_rpc_acquires_expiring_lease_and_respects_active_grpc_owner(
     .await
     .expect("zero-velocity stop must always be permitted");
 }
+
+#[tokio::test]
+async fn grpc_and_http_speed_limit_scale_sync_and_clamp_end_to_end() {
+    let mut engine = BrainEngine::new(
+        Box::new(BenchNullHal::new(true)),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    let pkg_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("models")
+        .join("packages");
+    let stairs_pkg =
+        doso_policy::LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_stairs_v0_0_13"))
+            .unwrap();
+    engine.register_policy(stairs_pkg, Some("stairs")).unwrap();
+    engine.switch_profile("stairs").unwrap();
+    let shared = Arc::new(SharedBrain::new(engine));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let svc = Arc::new(BrainstemGrpcServer {
+        shared: shared.clone(),
+    });
+    let _srv = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(RobotControlServer::from_arc(svc))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await;
+    });
+    let mut ctrl = RobotControlClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    // 1. GetSpeedMode returns speed limit headers for stairs Normal (1.0 / high 3.8 / scale 1.0).
+    let resp0 = ctrl.get_speed_mode(()).await.unwrap();
+    assert_eq!(resp0.get_ref().mode, rpc::SpeedMode::Normal as i32);
+    assert_eq!(
+        resp0
+            .metadata()
+            .get(doso_brainstem::brainstem_grpc::SPEED_SCALE_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1.0000")
+    );
+    assert_eq!(
+        resp0
+            .metadata()
+            .get(doso_brainstem::brainstem_grpc::NORMAL_VX_MAX_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1.0000")
+    );
+    assert_eq!(
+        resp0
+            .metadata()
+            .get(doso_brainstem::brainstem_grpc::HIGH_VX_MAX_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("3.8000")
+    );
+
+    // 2. SetSpeedMode(High) with x-doso-speed-scale=0.50 sets both mode and scale and returns headers.
+    let mut req = tonic::Request::new(rpc::SpeedModeRequest {
+        mode: rpc::SpeedMode::High as i32,
+    });
+    req.metadata_mut().insert(
+        doso_brainstem::brainstem_grpc::SPEED_SCALE_HEADER,
+        "0.50".parse().unwrap(),
+    );
+    let set_resp = ctrl.set_speed_mode(req).await.unwrap();
+    assert_eq!(
+        set_resp
+            .metadata()
+            .get(doso_brainstem::brainstem_grpc::SPEED_SCALE_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("0.5000")
+    );
+    assert_eq!(
+        set_resp
+            .metadata()
+            .get(doso_brainstem::brainstem_grpc::EFFECTIVE_VX_MAX_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1.9000")
+    );
+
+    // 3. Legacy SetSpeedMode(Normal) without scale header preserves existing 0.50 scale.
+    let set_normal = ctrl
+        .set_speed_mode(rpc::SpeedModeRequest {
+            mode: rpc::SpeedMode::Normal as i32,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        set_normal
+            .metadata()
+            .get(doso_brainstem::brainstem_grpc::SPEED_SCALE_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("0.5000")
+    );
+    assert_eq!(
+        set_normal
+            .metadata()
+            .get(doso_brainstem::brainstem_grpc::EFFECTIVE_VX_MAX_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("0.5000")
+    );
+
+    // 4. Out-of-range x-doso-speed-scale header is rejected with InvalidArgument.
+    let mut bad_req = tonic::Request::new(rpc::SpeedModeRequest {
+        mode: rpc::SpeedMode::Normal as i32,
+    });
+    bad_req.metadata_mut().insert(
+        doso_brainstem::brainstem_grpc::SPEED_SCALE_HEADER,
+        "0.05".parse().unwrap(),
+    );
+    let err = ctrl.set_speed_mode(bad_req).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+}

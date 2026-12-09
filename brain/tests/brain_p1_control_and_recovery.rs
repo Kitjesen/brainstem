@@ -570,7 +570,8 @@ fn speed_mode_clamps_walk_velocity_and_reclamps_on_downgrade() {
         }
     );
 
-    // Per-policy command_limits on height_th3f11 clamp Normal mode to (1.5, 0.6, 1.0)
+    // Per-policy command_limits on height_th3f11 clamp Normal mode to (1.0, 0.6, 1.0)
+    // and High mode to (1.5, 0.6, 1.0), and global speed_scale scales both uniformly.
     engine.disable_motors(false).unwrap();
     let height_pkg =
         LoadedPolicyPackage::load_from_dir(packages_root().join("thunder_height_v1_0_0"))
@@ -594,9 +595,44 @@ fn speed_mode_clamps_walk_velocity_and_reclamps_on_downgrade() {
     assert_eq!(
         engine.walk_command(),
         WalkCommand {
+            vx: 1.0,
+            vy: -0.6,
+            yaw: 1.0,
+        }
+    );
+    engine.set_speed_mode(SpeedMode::High);
+    engine
+        .set_walk_velocity(WalkCommand {
+            vx: 2.0,
+            vy: -1.0,
+            yaw: 1.5,
+        })
+        .unwrap();
+    assert_eq!(
+        engine.walk_command(),
+        WalkCommand {
             vx: 1.5,
             vy: -0.6,
             yaw: 1.0,
+        }
+    );
+    engine.set_speed_scale(0.5);
+    assert_eq!(
+        engine.walk_command(),
+        WalkCommand {
+            vx: 0.75,
+            vy: -0.3,
+            yaw: 0.5,
+        }
+    );
+    engine.set_speed_scale(1.0);
+    engine.set_speed_mode(SpeedMode::Normal);
+    assert_eq!(
+        engine.walk_command(),
+        WalkCommand {
+            vx: 0.75,
+            vy: -0.3,
+            yaw: 0.5,
         }
     );
 }

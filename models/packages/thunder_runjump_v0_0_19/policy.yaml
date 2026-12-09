@@ -134,9 +134,10 @@ gains:
     calf: 8.0
     wheel: 5.0
 command_limits:
-  vx_max: 2.2
+  vx_max: 1.0
   vy_max: 0.4
   yaw_max: 1.0
+  high_vx_max: 2.2
   forward_min: 0.0
   lateral_min: 0.0
   yaw_min: 0.0

@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use doso_brain::{
-    BodyHeightState, BrainEngine, BrainStatusSnapshot, HistoryFrameSnapshot, SpeedMode,
+    BodyHeightState, BrainEngine, BrainStatusSnapshot, HistoryFrameSnapshot, SpeedLimitSnapshot,
+    SpeedMode, MAX_SPEED_SCALE, MIN_SPEED_SCALE,
 };
 use doso_core::{
     BodyTransitionKind, ControlOwner, FsmState, ImuState, JointFeedback, MitCmd16, MitTarget,
@@ -38,11 +39,63 @@ impl ProprioSnapshotRing {
     }
 }
 
+pub const SPEED_SCALE_HEADER: &str = "x-doso-speed-scale";
+pub const NORMAL_VX_MAX_HEADER: &str = "x-doso-normal-vx-max";
+pub const HIGH_VX_MAX_HEADER: &str = "x-doso-high-vx-max";
+pub const EFFECTIVE_VX_MAX_HEADER: &str = "x-doso-effective-vx-max";
+pub const EFFECTIVE_VY_MAX_HEADER: &str = "x-doso-effective-vy-max";
+pub const EFFECTIVE_YAW_MAX_HEADER: &str = "x-doso-effective-yaw-max";
+
+fn attach_speed_limit_headers(
+    meta: &mut tonic::metadata::MetadataMap,
+    snap: SpeedLimitSnapshot,
+) {
+    let entries = [
+        (SPEED_SCALE_HEADER, snap.scale),
+        (NORMAL_VX_MAX_HEADER, snap.normal_vx_max),
+        (HIGH_VX_MAX_HEADER, snap.high_vx_max),
+        (EFFECTIVE_VX_MAX_HEADER, snap.effective_vx_max),
+        (EFFECTIVE_VY_MAX_HEADER, snap.effective_vy_max),
+        (EFFECTIVE_YAW_MAX_HEADER, snap.effective_yaw_max),
+    ];
+    for (key, value) in entries {
+        if value.is_finite() {
+            if let Ok(val) = format!("{value:.4}").parse::<tonic::metadata::MetadataValue<_>>() {
+                meta.insert(key, val);
+            }
+        }
+    }
+}
+
+fn parse_speed_scale_header(
+    meta: &tonic::metadata::MetadataMap,
+) -> std::result::Result<Option<f64>, Status> {
+    let Some(raw) = meta.get(SPEED_SCALE_HEADER) else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .map_err(|_| Status::invalid_argument("Invalid x-doso-speed-scale header encoding"))?
+        .trim();
+    let parsed: f64 = text
+        .parse()
+        .map_err(|_| Status::invalid_argument(format!("Invalid x-doso-speed-scale '{text}'")))?;
+    if !parsed.is_finite()
+        || parsed < MIN_SPEED_SCALE - 1e-4
+        || parsed > MAX_SPEED_SCALE + 1e-4
+    {
+        return Err(Status::invalid_argument(format!(
+            "x-doso-speed-scale {parsed} out of range [{MIN_SPEED_SCALE}, {MAX_SPEED_SCALE}]"
+        )));
+    }
+    Ok(Some(parsed.clamp(MIN_SPEED_SCALE, MAX_SPEED_SCALE)))
+}
+
 #[derive(Debug, Clone)]
 pub struct CachedReadState {
     pub generation: u64,
     pub status: BrainStatusSnapshot,
-    pub speed_mode: SpeedMode,
+    pub speed_limit: SpeedLimitSnapshot,
     pub body_height: BodyHeightState,
 }
 
@@ -65,7 +118,7 @@ impl SharedBrain {
         let initial_cache = CachedReadState {
             generation: 0,
             status: engine.status_snapshot(0),
-            speed_mode: engine.speed_mode(),
+            speed_limit: engine.speed_limit_snapshot(),
             body_height: engine.body_height_status(),
         };
         Self {
@@ -90,7 +143,7 @@ impl SharedBrain {
         &self,
         generation: u64,
         status: BrainStatusSnapshot,
-        speed_mode: SpeedMode,
+        speed_limit: SpeedLimitSnapshot,
         body_height: BodyHeightState,
     ) {
         let mut guard = self.read_cache.write().unwrap_or_else(|p| p.into_inner());
@@ -98,7 +151,7 @@ impl SharedBrain {
             *guard = CachedReadState {
                 generation,
                 status,
-                speed_mode,
+                speed_limit,
                 body_height,
             };
         }
@@ -107,11 +160,11 @@ impl SharedBrain {
     pub fn update_read_cache(
         &self,
         status: BrainStatusSnapshot,
-        speed_mode: SpeedMode,
+        speed_limit: SpeedLimitSnapshot,
         body_height: BodyHeightState,
     ) {
         let generation = self.next_read_cache_gen();
-        self.update_read_cache_if_newer(generation, status, speed_mode, body_height);
+        self.update_read_cache_if_newer(generation, status, speed_limit, body_height);
     }
 
     pub fn publish_read_cache_from_guard(&self, guard: &BrainEngine, now_us: u64) {
@@ -119,7 +172,7 @@ impl SharedBrain {
         self.update_read_cache_if_newer(
             generation,
             guard.status_snapshot(now_us),
-            guard.speed_mode(),
+            guard.speed_limit_snapshot(),
             guard.body_height_status(),
         );
     }
@@ -147,11 +200,15 @@ impl SharedBrain {
         st
     }
 
-    pub fn read_speed_mode_lockfree(&self) -> SpeedMode {
+    pub fn read_speed_limit_lockfree(&self) -> SpeedLimitSnapshot {
         self.read_cache
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .speed_mode
+            .speed_limit
+    }
+
+    pub fn read_speed_mode_lockfree(&self) -> SpeedMode {
+        self.read_speed_limit_lockfree().mode
     }
 
     pub fn read_body_height_lockfree(&self) -> BodyHeightState {
@@ -711,6 +768,7 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
         &self,
         req: Request<rpc::SpeedModeRequest>,
     ) -> std::result::Result<Response<()>, Status> {
+        let scale_opt = parse_speed_scale_header(req.metadata())?;
         let raw = req.into_inner().mode;
         let mode = match rpc::SpeedMode::try_from(raw) {
             Ok(rpc::SpeedMode::Normal) => SpeedMode::Normal,
@@ -718,21 +776,33 @@ impl rpc::robot_control_server::RobotControl for BrainstemGrpcServer {
             Err(_) => return Err(Status::invalid_argument(format!("Unknown SpeedMode {raw}"))),
         };
         let now = self.shared.now_us();
-        let mut guard = self.shared.lock_engine();
-        guard.set_speed_mode(mode);
-        self.shared.publish_read_cache_from_guard(&guard, now);
-        Ok(Response::new(()))
+        let snap = {
+            let mut guard = self.shared.lock_engine();
+            guard.set_speed_mode(mode);
+            if let Some(scale) = scale_opt {
+                guard.set_speed_scale(scale);
+            }
+            let snap = guard.speed_limit_snapshot();
+            self.shared.publish_read_cache_from_guard(&guard, now);
+            snap
+        };
+        let mut resp = Response::new(());
+        attach_speed_limit_headers(resp.metadata_mut(), snap);
+        Ok(resp)
     }
 
     async fn get_speed_mode(
         &self,
         _: Request<()>,
     ) -> std::result::Result<Response<rpc::SpeedModeRequest>, Status> {
-        let mode = match self.shared.read_speed_mode_lockfree() {
+        let snap = self.shared.read_speed_limit_lockfree();
+        let mode = match snap.mode {
             SpeedMode::Normal => rpc::SpeedMode::Normal as i32,
             SpeedMode::High => rpc::SpeedMode::High as i32,
         };
-        Ok(Response::new(rpc::SpeedModeRequest { mode }))
+        let mut resp = Response::new(rpc::SpeedModeRequest { mode });
+        attach_speed_limit_headers(resp.metadata_mut(), snap);
+        Ok(resp)
     }
 
     async fn tick(&self, _: Request<()>) -> std::result::Result<Response<rpc::History>, Status> {
@@ -1700,11 +1770,14 @@ impl rpc::robot_control_server::RobotControl for LocalStatusGrpcServer {
         &self,
         _: Request<()>,
     ) -> std::result::Result<Response<rpc::SpeedModeRequest>, Status> {
-        let mode = match self.shared.read_speed_mode_lockfree() {
+        let snap = self.shared.read_speed_limit_lockfree();
+        let mode = match snap.mode {
             SpeedMode::Normal => rpc::SpeedMode::Normal as i32,
             SpeedMode::High => rpc::SpeedMode::High as i32,
         };
-        Ok(Response::new(rpc::SpeedModeRequest { mode }))
+        let mut resp = Response::new(rpc::SpeedModeRequest { mode });
+        attach_speed_limit_headers(resp.metadata_mut(), snap);
+        Ok(resp)
     }
 
     async fn tick(&self, _: Request<()>) -> std::result::Result<Response<rpc::History>, Status> {

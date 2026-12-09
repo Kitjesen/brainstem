@@ -1018,7 +1018,7 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
                     Some((
                         rt_shared.next_read_cache_gen(),
                         guard.status_snapshot(now_us),
-                        guard.speed_mode(),
+                        guard.speed_limit_snapshot(),
                         guard.body_height_status(),
                     ))
                 } else {

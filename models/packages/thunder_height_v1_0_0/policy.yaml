@@ -21,9 +21,10 @@ gains:
   kd: { hip: 5.0, thigh: 5.0, calf: 5.0, wheel: 1.0 }
   stand_kd: { hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 5.0 }
 command_limits:
-  vx_max: 1.5
+  vx_max: 1.0
   vy_max: 0.6
   yaw_max: 1.0
+  high_vx_max: 1.5
   forward_min: 0.0
   lateral_min: 0.0
   yaw_min: 0.0
