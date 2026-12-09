@@ -16,14 +16,14 @@
 | 槽位 / 策略包 | 目录 | 输入/输出规格 | 特性 |
 | :--- | :--- | :--- | :--- |
 | **平地 (`flat`)** | `packages/thunder_flat_v1_0_0/` | `obs [1, 53]` → `@0 [1, 16]` | 单帧 clipped 53D（origin: `flat_w5`） |
-| **楼梯 (`stairs`, 默认)** | `packages/thunder_stairs_v0_0_10/` | 15 地形盲走低回馈 + 对称原地转向 | `thunder_stairs_v0_0_10`（兼容回退：`packages/stairs_cts_v39/`） |
-| **高台 (`platform`)** | `packages/thunder_platform_v2_7_0/` | 高台攀爬与下台 | `thunder_platform_v2_7_0` |
+| **楼梯 (`stairs`, 默认)** | `packages/thunder_stairs_v0_0_13/` | 盲走全地形 + 梯中 180° / 边走边转 + 急停零踏步 | `thunder_stairs_v0_0_13`（`v0.0.13l m1501`；兼容回退：`packages/stairs_cts_v39/`） |
+| **高台 (`platform`)** | `packages/thunder_platform_v2_8_0/` | `0.2–1.2 m` 高台攀爬与下台（`clip=35`） | `thunder_platform_v2_8_0`（`v0.4.6 m2001`） |
 | **倒立 (`handstand`)** | `packages/thunder_handstand_v3_0_0/` | 4 动作统一倒立 + 旋转 | `thunder_handstand_v3_0_0` |
 | **原地跳 (`broadjump`)** | `packages/thunder_broadjump_v0_0_19/` | `obs [1, 255]` → `actions [1, 16]` | 360° 摇杆定向跳，30 A / 900 W 双向硬锁 + 动态落地变软 |
 | **边跑边跳 (`runjump`)** | `packages/thunder_runjump_v0_0_19/` | `obs [1, 255]` → `actions [1, 16]` | `0–2.2 m/s` 巡航 + R2 零延迟起跳，30 A / 900 W 双向硬锁 |
-| **肘姿 (`elbow`)** | `packages/thunder_elbow_v0_2_5/` | 全肘姿（`>>`）8 地形盲走 | `thunder_elbow_v0_2_5` |
+| **肘姿 (`elbow`)** | `packages/thunder_elbow_v0_6_5/` | 全肘姿（`>>`）0.43 m 全地形盲走（≤2.2 m/s） | `thunder_elbow_v0_6_5`（`v0.6.5 m1501`） |
 | **站高调节 (`height`)** | `packages/thunder_height_v1_0_0/` | `observation [1, 58]` → `action [1, 16]` | `0.15–0.44057 m` (`0.12 m/s`, TH3F11 保守下限；底层训练至 `0.10 m`) + `40 帧 (0.8 s)` 平滑交接 |
-| **后空翻 (`backflip`)** | `packages/thunder_backflip_v5_0_0/` | 590D `gyro_gravity` 直通 | 原地后空翻 |
+| **后空翻 (`backflip`)** | `packages/thunder_backflip_v5_1_0/` | 590D `gyro_gravity` 直通 + 宽落地修复 | `thunder_backflip_v5_1_0`（前后轮净距 350 mm） |
 | **摔倒恢复 (`recovery`)** | `packages/thunder_recovery_v0_0_13/` | 50D×10 + L2R 轮辅助 + 坡道制动 | `thunder_recovery_v0_0_13`（兼容回退：`packages/recovery_v89/`） |
 
 ## 2. 15 行极简 `policy.yaml` 示例

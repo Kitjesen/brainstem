@@ -1,15 +1,15 @@
 schema_version: 2
-name: thunder_elbow_v0_2_5
-description: "Thunder V5 (49.15 kg) All-Elbow (>>) 0.43m 8-Terrain Blind Locomotion v0.2.5 m3501 (kd=1.0, T_sym=1.61%/S_sym=3.77%, 0-fall L7/L9 up+down+40deg slope+flat, IR v8 bmm MatMul ONNX)"
+name: thunder_platform_v2_8_0
+description: "Thunder V5 (49.15 kg) High-Platform Climb v0.4.6 m2001 (e8c5ff5; 74,026 cumulative updates; Core-300 79.24/100 271/300, 60/60 0.20-1.20m single-step, 24/24 0-self-collision, 0% core rollover, 1.01cm standstill drift, Ext-200 81% pass / 93.5% survival, clip_actions=35, IR v8 ONNX)"
 kind: locomotion
 robot: thunder_v4
 joint_order: thunder_leg_major
 model:
   file: "model.onnx"
-  sha256: "56a01ba7b7412479b0e9863218eb809ff63332cbfdf62ce26c3a90732f94cec9"
+  sha256: "5d7c7319231a2f7999a7699604eedb198a1d68e55a09a4ccc9ee97f12968f4fa"
   step_dt_s: 0.02
 kinematics:
-  standing_pose: [-0.12, -0.89, 1.76, 0.12, 0.89, -1.76, 0.12, 1.92, -4.44, -0.12, -1.92, 4.44, 0.0, 0.0, 0.0, 0.0]
+  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
 inputs:
   - tensor: obs
     history:
@@ -29,8 +29,8 @@ outputs:
   action_tensor: actions
 action_decode:
   scale_per_group: [0.125, 0.25, 0.25, 5.0]
-  raw_clip: [-100.0, 100.0]
-  max_abs_raw_guard: 25.0
+  raw_clip: [-35.0, 35.0]
+  max_abs_raw_guard: 50.0
   lower_limits: [-0.41, -3.14, 0.0, -0.41, -3.14, -3.14, -0.41, -3.14, -6.28, -0.41, -3.14, 0.0, -37.699112, -37.699112, -37.699112, -37.699112]
   upper_limits: [0.41, 3.14, 3.14, 0.41, 3.14, 0.0, 0.41, 3.14, 0.0, 0.41, 3.14, 6.28, 37.699112, 37.699112, 37.699112, 37.699112]
   force_zero_wheel_on_stop: false
@@ -40,9 +40,13 @@ gains:
   kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
   stand_kd: { hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 5.0 }
 command_limits:
-  vx_max: 1.0
-  vy_max: 0.8
-  yaw_max: 1.5
+  vx_max: 1.8
+  vy_max: 0.5
+  yaw_max: 0.9
   forward_min: 0.0
   lateral_min: 0.0
   yaw_min: 0.0
+capabilities:
+  climb:
+    max_abs_gravity_y: 0.55
+    max_gravity_z: 0.35

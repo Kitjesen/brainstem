@@ -1,15 +1,15 @@
 schema_version: 2
-name: thunder_stairs_v0_0_10
-description: "Thunder V5 (49.15 kg) 15-Terrain Blind Locomotion v0.0.10b m1500 (bdb6a3a; 47,517 updates, 3.4x DC-bus regen power barrier on descents/e-stops, anti-nosedive braking, high-lift 50:50 symmetric pure-yaw trot rhythm & straight-stair corridor course-hold, bmm MatMul ONNX)"
+name: thunder_elbow_v0_6_5
+description: "Thunder V5 (49.15 kg) All-Elbow (>>) 0.43m Blind Locomotion v0.6.5 m1501 (31343de; 130-test 97 PASS / 0 FELL, 20/20 Sim2Real gate with record-low 11 frames >=110Nm, 18/18 long-tread stairs-up, 28+14deg crossfall -0.04m/+1.7deg, 0.0W flat wheel fight, zero speed overshoot up to 2.2 m/s, IR v8 ONNX)"
 kind: locomotion
 robot: thunder_v4
 joint_order: thunder_leg_major
 model:
   file: "model.onnx"
-  sha256: "33e73791bf36d08277b066247433c242b723c474240dc38c06ae0efe68b5d504"
+  sha256: "a76aefa959cd3245af58557548ff15015acbadac0e872c84f7b9dd148ee3acae"
   step_dt_s: 0.02
 kinematics:
-  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
+  standing_pose: [-0.12, -0.89, 1.76, 0.12, 0.89, -1.76, 0.12, 1.92, -4.44, -0.12, -1.92, 4.44, 0.0, 0.0, 0.0, 0.0]
 inputs:
   - tensor: obs
     history:
@@ -40,7 +40,7 @@ gains:
   kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
   stand_kd: { hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 5.0 }
 command_limits:
-  vx_max: 3.8
+  vx_max: 2.2
   vy_max: 1.0
   yaw_max: 1.7
   forward_min: 0.0

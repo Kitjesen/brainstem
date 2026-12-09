@@ -47,14 +47,14 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
 
     let slot_defaults = [
         ("thunder_flat_v1_0_0", Some("flat")),
-        ("thunder_stairs_v0_0_10", Some("stairs")),
-        ("thunder_platform_v2_7_0", Some("platform")),
+        ("thunder_stairs_v0_0_13", Some("stairs")),
+        ("thunder_platform_v2_8_0", Some("platform")),
         ("thunder_handstand_v3_0_0", Some("handstand")),
         ("thunder_broadjump_v0_0_19", Some("broadjump")),
         ("thunder_runjump_v0_0_19", Some("runjump")),
-        ("thunder_elbow_v0_2_5", Some("elbow")),
+        ("thunder_elbow_v0_6_5", Some("elbow")),
         ("thunder_height_v1_0_0", Some("height")),
-        ("thunder_backflip_v5_0_0", Some("backflip")),
+        ("thunder_backflip_v5_1_0", Some("backflip")),
         ("thunder_recovery_v0_0_13", Some("recovery")),
     ];
     let legacy_compat_dirs = [("stairs_cts_v39", "stairs"), ("recovery_v89", "recovery")];
@@ -299,14 +299,14 @@ mod tests {
 
         let expected_slots = [
             ("flat", "thunder_flat_v1_0_0"),
-            ("stairs", "thunder_stairs_v0_0_10"),
-            ("platform", "thunder_platform_v2_7_0"),
+            ("stairs", "thunder_stairs_v0_0_13"),
+            ("platform", "thunder_platform_v2_8_0"),
             ("handstand", "thunder_handstand_v3_0_0"),
             ("broadjump", "thunder_broadjump_v0_0_19"),
             ("runjump", "thunder_runjump_v0_0_19"),
-            ("elbow", "thunder_elbow_v0_2_5"),
+            ("elbow", "thunder_elbow_v0_6_5"),
             ("height", "thunder_height_v1_0_0"),
-            ("backflip", "thunder_backflip_v5_0_0"),
+            ("backflip", "thunder_backflip_v5_1_0"),
             ("recovery", "thunder_recovery_v0_0_13"),
         ];
         for (slot, expected_name) in expected_slots {
@@ -316,7 +316,7 @@ mod tests {
                 "slot '{slot}' mismatch"
             );
         }
-        assert_eq!(engine.policies.active_name(), "thunder_stairs_v0_0_10");
+        assert_eq!(engine.policies.active_name(), "thunder_stairs_v0_0_13");
         assert_eq!(
             engine.recovery.policy_name(),
             Some("thunder_recovery_v0_0_13")

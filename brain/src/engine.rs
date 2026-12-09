@@ -11093,7 +11093,7 @@ capabilities:
     fn height_mode_speed_limits_are_independent_of_global_speed_mode() {
         let pkg_dir = repo_root().join("models").join("packages");
         let pkg_v8b =
-            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_stairs_v0_0_10")).unwrap();
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_stairs_v0_0_13")).unwrap();
         let pkg_height =
             LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_height_v1_0_0")).unwrap();
         let pkg_bj =
@@ -11231,8 +11231,8 @@ capabilities:
         // Verify platform, elbow, handstand, and flat also stay strictly bound to policy.yaml under SpeedMode::High
         for (pkg_name, slot, exp_vx, exp_vy, exp_yaw) in [
             ("thunder_flat_v1_0_0", "flat", 2.5_f64, 1.0_f64, 1.0_f64),
-            ("thunder_platform_v2_7_0", "platform", 2.5, 0.8, 1.2),
-            ("thunder_elbow_v0_2_5", "elbow", 1.0, 0.8, 1.5),
+            ("thunder_platform_v2_8_0", "platform", 1.8, 0.5, 0.9),
+            ("thunder_elbow_v0_6_5", "elbow", 2.2, 1.0, 1.7),
             ("thunder_handstand_v3_0_0", "handstand", 1.2, 0.5, 9.5),
         ] {
             let pkg = LoadedPolicyPackage::load_from_dir(pkg_dir.join(pkg_name)).unwrap();
@@ -12637,7 +12637,7 @@ gains:
         // 2. Active StanceFlip is also preserved past 3s until it finishes flipping and sitting.
         let mut flip_engine = standing_engine("thunder_flat_v1_0_0");
         let elbow_pkg = LoadedPolicyPackage::load_from_dir(
-            repo_root().join("models/packages/thunder_elbow_v0_2_5"),
+            repo_root().join("models/packages/thunder_elbow_v0_6_5"),
         )
         .unwrap();
         flip_engine
@@ -12861,7 +12861,7 @@ capabilities:
         let flat_yaml = std::fs::read_to_string(flat_dir.join("policy.yaml")).unwrap();
         let flat_m = doso_policy::PolicyManifest::from_yaml_str(&flat_yaml).unwrap();
         let flat_onnx = std::fs::read(flat_dir.join(&flat_m.model.file)).unwrap();
-        let stairs_dir = pkg_dir.join("thunder_stairs_v0_0_10");
+        let stairs_dir = pkg_dir.join("thunder_stairs_v0_0_13");
         let stairs_yaml = std::fs::read_to_string(stairs_dir.join("policy.yaml")).unwrap();
         let stairs_m = doso_policy::PolicyManifest::from_yaml_str(&stairs_yaml).unwrap();
         let stairs_onnx = std::fs::read(stairs_dir.join(&stairs_m.model.file)).unwrap();
@@ -12943,7 +12943,7 @@ capabilities:
     fn switch_profile_rejects_asymmetric_rear_knee() {
         let mut engine = standing_engine("thunder_flat_v1_0_0");
         let elbow_pkg = LoadedPolicyPackage::load_from_dir(
-            repo_root().join("models/packages/thunder_elbow_v0_2_5"),
+            repo_root().join("models/packages/thunder_elbow_v0_6_5"),
         )
         .unwrap();
         engine.register_policy(elbow_pkg, Some("elbow")).unwrap();
@@ -13032,7 +13032,7 @@ capabilities:
     fn recovery_blocks_all_elbow_enable_and_chains_x_to_elbow_on_exit() {
         let pkg_dir = repo_root().join("models").join("packages");
         let elbow_pkg =
-            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_elbow_v0_2_5")).unwrap();
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_elbow_v0_6_5")).unwrap();
         let rec_pkg =
             LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_recovery_v0_0_13")).unwrap();
 
@@ -14683,7 +14683,7 @@ command_limits:
 
         let mut engine = standing_engine("thunder_flat_v1_0_0");
         let stairs_pkg = LoadedPolicyPackage::load_from_dir(
-            repo_root().join("models/packages/thunder_stairs_v0_0_10"),
+            repo_root().join("models/packages/thunder_stairs_v0_0_13"),
         )
         .unwrap();
         engine.register_policy(stairs_pkg, Some("stairs")).unwrap();

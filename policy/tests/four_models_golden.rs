@@ -16,14 +16,14 @@ fn all_four_real_onnx_models_match_dart_brainstem_goldens_to_1e_5() {
     let root = packages_root();
     for pkg_name in [
         "thunder_flat_v1_0_0",
-        "thunder_stairs_v0_0_10",
-        "thunder_platform_v2_7_0",
+        "thunder_stairs_v0_0_13",
+        "thunder_platform_v2_8_0",
         "thunder_handstand_v3_0_0",
         "thunder_broadjump_v0_0_19",
         "thunder_runjump_v0_0_19",
-        "thunder_elbow_v0_2_5",
+        "thunder_elbow_v0_6_5",
         "thunder_height_v1_0_0",
-        "thunder_backflip_v5_0_0",
+        "thunder_backflip_v5_1_0",
         "thunder_recovery_v0_0_13",
         "stairs_cts_v39",
         "recovery_v89",

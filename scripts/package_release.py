@@ -28,14 +28,14 @@ FIXED_MTIME = 1700000000  # deterministic tar mtime for reproducible checksums
 
 ACTIVE_POLICY_PACKAGES = (
     "thunder_flat_v1_0_0",
-    "thunder_stairs_v0_0_10",
-    "thunder_platform_v2_7_0",
+    "thunder_stairs_v0_0_13",
+    "thunder_platform_v2_8_0",
     "thunder_handstand_v3_0_0",
     "thunder_broadjump_v0_0_19",
     "thunder_runjump_v0_0_19",
-    "thunder_elbow_v0_2_5",
+    "thunder_elbow_v0_6_5",
     "thunder_height_v1_0_0",
-    "thunder_backflip_v5_0_0",
+    "thunder_backflip_v5_1_0",
     "thunder_recovery_v0_0_13",
 )
 
@@ -381,7 +381,7 @@ def main() -> int:
 |---|---|---|
 | `{bs_tar_name}` | `bin/doso-brainstem`, `bin/doso-cli`, `data/gestures/{{index,library}}.json`, `manifest.json`, `release.json`, `SHA256SUMS` | `{bs_tar_sha}` |
 | `{gestures_tar_name}` | 35 onboard gestures (`data/gestures/{{index,library}}.json`, LF) | `{gestures_tar_sha}` |
-| `{models_tar_name}` | 10 active RL policy packages (`thunder_flat_v1_0_0`, `thunder_stairs_v0_0_10` [default], `thunder_platform_v2_7_0`, `thunder_handstand_v3_0_0`, `thunder_broadjump_v0_0_19`, `thunder_runjump_v0_0_19`, `thunder_elbow_v0_2_5`, `thunder_height_v1_0_0`, `thunder_backflip_v5_0_0`, `thunder_recovery_v0_0_13`) | `{models_tar_sha}` |
+| `{models_tar_name}` | 10 active RL policy packages (`thunder_flat_v1_0_0`, `thunder_stairs_v0_0_13` [default], `thunder_platform_v2_8_0`, `thunder_handstand_v3_0_0`, `thunder_broadjump_v0_0_19`, `thunder_runjump_v0_0_19`, `thunder_elbow_v0_6_5`, `thunder_height_v1_0_0`, `thunder_backflip_v5_1_0`, `thunder_recovery_v0_0_13`) | `{models_tar_sha}` |
 {policy_notes_rows}| `SHA256SUMS.txt` | Top-level archive checksums | — |
 
 ### Embedded Binary Checksums

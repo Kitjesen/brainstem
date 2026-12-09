@@ -40,14 +40,14 @@ brainstem/
 | 槽位 (`slot`) | 当前策略包 | 用途 |
 | :--- | :--- | :--- |
 | `flat` | `thunder_flat_v1_0_0` | 平地行走 |
-| `stairs` *(默认)* | `thunder_stairs_v0_0_10` | 15 地形盲走 / 楼梯 / 对称原地转向 |
-| `platform` | `thunder_platform_v2_7_0` | 高台攀爬与下台 |
+| `stairs` *(默认)* | `thunder_stairs_v0_0_13` | 盲走全地形 / 梯中 180° 与边走边转 / 急停零踏步（`v0.0.13l m1501`） |
+| `platform` | `thunder_platform_v2_8_0` | `0.2–1.2 m` 高台攀爬与下台（`v0.4.6 m2001`） |
 | `handstand` | `thunder_handstand_v3_0_0` | 倒立与旋转 |
 | `broadjump` | `thunder_broadjump_v0_0_19` | 原地 360° 摇杆定向跳（30 A / 900 W） |
 | `runjump` | `thunder_runjump_v0_0_19` | `0–2.2 m/s` 边跑边跳（30 A / 900 W） |
-| `elbow` | `thunder_elbow_v0_2_5` | 全肘姿（`>>`）8 地形盲走 |
+| `elbow` | `thunder_elbow_v0_6_5` | 全肘姿（`>>`）0.43 m 全地形盲走（`v0.6.5 m1501`） |
 | `height` | `thunder_height_v1_0_0` | 站高无级调节（`0.15–0.44057 m`） |
-| `backflip` | `thunder_backflip_v5_0_0` | 原地后空翻 |
+| `backflip` | `thunder_backflip_v5_1_0` | 原地后空翻（宽落地修复版） |
 | `recovery` | `thunder_recovery_v0_0_13` | 全姿态全地形跌倒自恢复（L2R 轮辅助 + 坡道/台阶制动） |
 
 ## 构建与测试

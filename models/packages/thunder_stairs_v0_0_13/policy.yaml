@@ -1,12 +1,12 @@
 schema_version: 2
-name: thunder_platform_v2_7_0
-description: "Thunder V5 (49.15 kg) High-Platform Climb v2.7c m1751 (50,769 cumulative updates; unified per-env floor friction DR 0.70-2.0 + warmstart LR cap; MuJoCo 4.1.0 7/7 mu1.0/1.5/2.0 & 20/40ms delay, 6/7 mu0.7 & mu0.7_harsh, 2277N max base force, 3002W peak power, bmm MatMul ONNX IR v8)"
+name: thunder_stairs_v0_0_13
+description: "Thunder V5 (49.15 kg) Blind Locomotion v0.0.13l m1501 (612c398; 17cm spot 180-deg +175/-187 deg & down +170 deg, moving stair turns 59-61% & S-curve 69%, 25/25 zero-fall anti-misstep & zero oblique belly slam, flat e-stop zero-stomp 0.22-0.62cm, mid-stair standstill hold +0.01/+0.03m, low flat heat 1012/819(hip=31)/1552)"
 kind: locomotion
 robot: thunder_v4
 joint_order: thunder_leg_major
 model:
   file: "model.onnx"
-  sha256: "420a7f5340a8dfa30cb35fadba98b93a0981572f9bb7efc181ffec26294e62e9"
+  sha256: "2f0560398fb26e7e814ad84d37bb9a4dae9aadc280fb5d0cc38b3cb8004b4564"
   step_dt_s: 0.02
 kinematics:
   standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
@@ -30,7 +30,7 @@ outputs:
 action_decode:
   scale_per_group: [0.125, 0.25, 0.25, 5.0]
   raw_clip: [-100.0, 100.0]
-  max_abs_raw_guard: 50.0
+  max_abs_raw_guard: 25.0
   lower_limits: [-0.41, -3.14, 0.0, -0.41, -3.14, -3.14, -0.41, -3.14, -6.28, -0.41, -3.14, 0.0, -37.699112, -37.699112, -37.699112, -37.699112]
   upper_limits: [0.41, 3.14, 3.14, 0.41, 3.14, 0.0, 0.41, 3.14, 0.0, 0.41, 3.14, 6.28, 37.699112, 37.699112, 37.699112, 37.699112]
   force_zero_wheel_on_stop: false
@@ -40,13 +40,9 @@ gains:
   kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
   stand_kd: { hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 5.0 }
 command_limits:
-  vx_max: 2.5
-  vy_max: 0.8
-  yaw_max: 1.2
+  vx_max: 3.8
+  vy_max: 1.0
+  yaw_max: 1.7
   forward_min: 0.0
   lateral_min: 0.0
   yaw_min: 0.0
-capabilities:
-  climb:
-    max_abs_gravity_y: 0.55
-    max_gravity_z: 0.35
