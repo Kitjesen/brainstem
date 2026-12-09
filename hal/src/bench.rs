@@ -55,6 +55,7 @@ impl HalBackend for BenchNullHal {
             error_bits: 0,
             fault_bits: 0,
             vbus_v: 50.4,
+            vbus_updated_us: now_us,
             last_seen_us: now_us,
             online: true,
         });

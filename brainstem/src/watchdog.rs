@@ -269,6 +269,24 @@ impl SystemdWatchdog {
         self.cfg.ping_interval
     }
 
+    /// Sends best-effort `STOPPING=1` early during graceful shutdown so long SitDown waits do not
+    /// trigger `WatchdogSec` aborts, while keeping [`Self::stop`] idempotent at final teardown.
+    pub async fn notify_stopping(&self) {
+        let c = self.cfg.clone();
+        let n = self.notifier.clone();
+        let res = tokio::time::timeout(
+            Duration::from_millis(500),
+            tokio::task::spawn_blocking(move || (n)(&c, STOPPING_PAYLOAD)),
+        )
+        .await;
+        match res {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) => warn!(error = %err, "Systemd early STOPPING=1 notification failed"),
+            Ok(Err(err)) => warn!(error = %err, "Systemd early STOPPING=1 worker join failed"),
+            Err(_) => warn!("Systemd early STOPPING=1 notification timed out"),
+        }
+    }
+
     /// Cancels the periodic `WATCHDOG=1` task and sends `STOPPING=1`. Idempotent.
     pub async fn stop(&mut self) {
         if self.stopped.swap(true, Ordering::AcqRel) {

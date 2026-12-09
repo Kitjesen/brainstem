@@ -53,10 +53,26 @@ pub trait HalBackend: Send {
 
     /// Initiates a non-blocking, single-joint online `overVoltage` clear + re-enable sequence
     /// (`Type-4 clear_errors=1` immediately, followed by `set_run_mode(Control)` + `Type-3 enable`
-    /// on the next 200Hz tick) without disturbing the other 15 joints.
+    /// after fresh Vbus drops below 59.5V) without disturbing the other 15 joints.
     /// Returns `Ok(true)` if the backend supports and queued online recovery for `flat_idx`.
     fn recover_overvoltage_joint(&mut self, _flat_idx: usize, _now_us: u64) -> Result<bool> {
         Ok(false)
+    }
+
+    /// Initiates bounded online recovery for a joint that silently dropped to `status_code == 0`
+    /// with zero fault/error bits (possible dropped `Type-21` overVoltage or transient `canTimeout`).
+    fn recover_silent_disable_joint(&mut self, flat_idx: usize, now_us: u64) -> Result<bool> {
+        self.recover_overvoltage_joint(flat_idx, now_us)
+    }
+
+    /// Bitmask of joints currently mid online `overVoltage` recovery (waiting for Vbus drop or `status_code == 2` confirm).
+    fn ov_recovery_active_mask(&self) -> u16 {
+        0
+    }
+
+    /// Bitmask of joints whose online `overVoltage` recovery failed or timed out without confirming `status_code == 2` (clears on read).
+    fn take_ov_recovery_failed_mask(&mut self) -> u16 {
+        0
     }
 
     fn diagnostics(&self) -> HalDiagnostics;

@@ -55,6 +55,15 @@ pub const DEFAULT_BUS_VOLTAGE_FAULT_DEBOUNCE_US: u64 = 150_000;
 /// Consecutive unhealthy frames required before non-voltage motor faults/overtemp trip
 /// (10 frames = 50ms at 200Hz, filtering transient 1-9 frame CAN glitches and landing spikes).
 pub const DEFAULT_MOTOR_FAULT_STREAK_THRESHOLD: u8 = 10;
+/// Grace window (us) after `enable_motors()` for firmware `status_code: 0 -> 2` transition.
+pub const DEFAULT_ENABLE_STATUS_GRACE_US: u64 = 150_000;
+/// Consecutive `status_code != 2` frames while enabled (outside OV recovery) before tripping.
+pub const DEFAULT_UNEXPECTED_DISABLED_STREAK_THRESHOLD: u8 = 6;
+
+const _: () = assert!(
+    doso_hal::TYPE21_FAULT_HOLD_US > (DEFAULT_MOTOR_FAULT_STREAK_THRESHOLD as u64) * 5_000,
+    "TYPE21_FAULT_HOLD_US must strictly exceed 200Hz motor_fault_streak window"
+);
 
 /// Compressed `error_bits` synthetic bit for RobStride Type-21 `overVoltage`.
 pub const COMPRESSED_OVERVOLTAGE_BIT: u8 = 1 << 6;
@@ -114,8 +123,12 @@ pub struct SafetyGate {
     soft_damp_error_bits: [u8; NUM_JOINTS],
     soft_damp_overtemp_mask: u16,
     soft_damp_allow_proprio_fault: bool,
+    latched_pure_ov_only: bool,
     bus_voltage_fault_since_us: [Option<u64>; NUM_JOINTS],
     motor_fault_streak: [u8; NUM_JOINTS],
+    enabled_since_us: Option<u64>,
+    unexpected_disabled_streak: [u8; NUM_JOINTS],
+    ov_recovering_mask: u16,
 }
 
 impl SafetyGate {
@@ -129,8 +142,12 @@ impl SafetyGate {
             soft_damp_error_bits: [0; NUM_JOINTS],
             soft_damp_overtemp_mask: 0,
             soft_damp_allow_proprio_fault: false,
+            latched_pure_ov_only: false,
             bus_voltage_fault_since_us: [None; NUM_JOINTS],
             motor_fault_streak: [0; NUM_JOINTS],
+            enabled_since_us: None,
+            unexpected_disabled_streak: [0; NUM_JOINTS],
+            ov_recovering_mask: 0,
         }
     }
 
@@ -144,6 +161,13 @@ impl SafetyGate {
 
     pub fn motor_output_enabled(&self) -> bool {
         self.motor_output_enabled
+    }
+
+    pub fn past_enable_status_grace(&self, now_us: u64) -> bool {
+        self.motor_output_enabled
+            && self
+                .enabled_since_us
+                .is_some_and(|since| now_us.saturating_sub(since) >= DEFAULT_ENABLE_STATUS_GRACE_US)
     }
 
     pub fn latched_fault(&self) -> Option<SafetyTripReason> {
@@ -161,6 +185,77 @@ impl SafetyGate {
         self.soft_damp_allow_proprio_fault = false;
         self.bus_voltage_fault_since_us = [None; NUM_JOINTS];
         self.motor_fault_streak = [0; NUM_JOINTS];
+        self.unexpected_disabled_streak = [0; NUM_JOINTS];
+        self.ov_recovering_mask = 0;
+    }
+
+    pub fn set_ov_recovering_mask(&mut self, mask: u16) {
+        self.ov_recovering_mask = mask;
+        for (idx, streak) in self.unexpected_disabled_streak.iter_mut().enumerate() {
+            if (mask & (1u16 << idx)) != 0 {
+                *streak = 0;
+            }
+        }
+    }
+
+    fn snapshot_is_pure_overvoltage(&self) -> bool {
+        if self.soft_damp_overtemp_mask != 0 {
+            return false;
+        }
+        let mut saw_ov = false;
+        for idx in 0..NUM_JOINTS {
+            let f = self.soft_damp_fault_bits[idx];
+            let e = self.soft_damp_error_bits[idx];
+            if (f & !doso_core::ROBSTRIDE_FAULT_OVERVOLTAGE) != 0
+                || (e & !COMPRESSED_OVERVOLTAGE_BIT) != 0
+            {
+                return false;
+            }
+            if (f & doso_core::ROBSTRIDE_FAULT_OVERVOLTAGE) != 0
+                || (e & COMPRESSED_OVERVOLTAGE_BIT) != 0
+            {
+                saw_ov = true;
+            }
+        }
+        saw_ov
+    }
+
+    pub fn latched_trip_is_pure_overvoltage(&self) -> bool {
+        self.latched_fault == Some(SafetyTripReason::MotorFaultOrOvertemp)
+            && self.latched_pure_ov_only
+    }
+
+    pub fn clear_pure_ov_only_flag(&mut self) {
+        self.latched_pure_ov_only = false;
+    }
+
+    pub fn release_pure_ov_latch_when_grounded(&mut self) -> bool {
+        if !self.motor_output_enabled && self.latched_trip_is_pure_overvoltage() {
+            self.latched_fault = None;
+            self.latched_pure_ov_only = false;
+            self.clear_soft_damp_fault_snapshot();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn latch_soft_fault(&mut self, proprio: &ProprioFrame, reason: SafetyTripReason) {
+        self.rejected_frames += 1;
+        self.latched_fault = Some(reason);
+        if matches!(reason, SafetyTripReason::MotorFaultOrOvertemp) {
+            self.record_soft_damp_fault_snapshot(proprio);
+            self.latched_pure_ov_only = self.snapshot_is_pure_overvoltage();
+        } else {
+            self.soft_damp_fault_bits = [0; NUM_JOINTS];
+            self.soft_damp_error_bits = [0; NUM_JOINTS];
+            self.soft_damp_overtemp_mask = 0;
+            self.latched_pure_ov_only = false;
+        }
+        self.soft_damp_allow_proprio_fault = matches!(
+            reason,
+            SafetyTripReason::StaleProprioception | SafetyTripReason::MotorFaultOrOvertemp
+        );
     }
 
     fn record_soft_damp_fault_snapshot(&mut self, proprio: &ProprioFrame) {
@@ -178,7 +273,9 @@ impl SafetyGate {
 
     pub fn clear_fault(&mut self, hal: &mut dyn HalBackend) -> Result<()> {
         self.latched_fault = None;
+        self.latched_pure_ov_only = false;
         self.motor_output_enabled = false;
+        self.enabled_since_us = None;
         self.clear_soft_damp_fault_snapshot();
         hal.disable_motors(true)
     }
@@ -193,12 +290,18 @@ impl SafetyGate {
         }
         hal.enable_motors()?;
         self.motor_output_enabled = true;
+        self.latched_pure_ov_only = false;
+        self.enabled_since_us = None;
         self.clear_soft_damp_fault_snapshot();
         Ok(())
     }
 
     pub fn disable_motors(&mut self, hal: &mut dyn HalBackend, clear_errors: bool) -> Result<()> {
         self.motor_output_enabled = false;
+        self.enabled_since_us = None;
+        if clear_errors {
+            self.latched_pure_ov_only = false;
+        }
         self.clear_soft_damp_fault_snapshot();
         hal.disable_motors(clear_errors)
     }
@@ -281,6 +384,9 @@ impl SafetyGate {
             );
             return Err(SafetyTripReason::StaleProprioception);
         }
+        if self.motor_output_enabled {
+            self.enabled_since_us.get_or_insert(now_us);
+        }
         for (idx, j) in proprio.joints.iter().enumerate() {
             let (leg_label, can_id) = flat_index_to_leg_can(idx)
                 .map(|(l, id)| (l.label(), id))
@@ -305,12 +411,44 @@ impl SafetyGate {
             {
                 self.bus_voltage_fault_since_us[idx] = None;
                 self.motor_fault_streak[idx] = 0;
+                if self.motor_output_enabled {
+                    let enabled_since = *self.enabled_since_us.get_or_insert(now_us);
+                    if (self.ov_recovering_mask & (1u16 << idx)) != 0 || j.status_code == 2 {
+                        self.unexpected_disabled_streak[idx] = 0;
+                    } else if j.status_code == 1
+                        || j.status_code == 3
+                        || now_us.saturating_sub(enabled_since) >= DEFAULT_ENABLE_STATUS_GRACE_US
+                    {
+                        let streak = self.unexpected_disabled_streak[idx].saturating_add(1);
+                        self.unexpected_disabled_streak[idx] = streak;
+                        if streak >= DEFAULT_UNEXPECTED_DISABLED_STREAK_THRESHOLD {
+                            tracing::warn!(
+                                joint_idx = idx,
+                                leg = leg_label,
+                                can_id,
+                                status_code = j.status_code,
+                                streak,
+                                "Enabled motor unexpectedly left Motor mode (status_code != 2)"
+                            );
+                            return Err(SafetyTripReason::MotorFaultOrOvertemp);
+                        }
+                    }
+                } else {
+                    self.unexpected_disabled_streak[idx] = 0;
+                }
                 continue;
             }
+            self.unexpected_disabled_streak[idx] = 0;
             if Self::is_bus_voltage_only_fault(j, self.cfg.max_temp_c) {
                 self.motor_fault_streak[idx] = 0;
                 let since = *self.bus_voltage_fault_since_us[idx].get_or_insert(now_us);
-                if now_us.saturating_sub(since) < self.cfg.bus_voltage_fault_debounce_us {
+                let motor_already_offline = self.motor_output_enabled
+                    && j.status_code == 0
+                    && (self.ov_recovering_mask & (1u16 << idx)) == 0
+                    && self.past_enable_status_grace(now_us);
+                if !motor_already_offline
+                    && now_us.saturating_sub(since) < self.cfg.bus_voltage_fault_debounce_us
+                {
                     if since == now_us {
                         tracing::warn!(
                             joint_idx = idx,
@@ -529,6 +667,9 @@ impl SafetyGate {
                 if overtemp_now {
                     self.soft_damp_overtemp_mask |= 1u16 << idx;
                 }
+                if !self.snapshot_is_pure_overvoltage() {
+                    self.latched_pure_ov_only = false;
+                }
                 tracing::warn!(
                     joint_idx = idx,
                     leg = leg_label,
@@ -682,10 +823,12 @@ impl SafetyGate {
         self.latched_fault = Some(reason);
         if matches!(reason, SafetyTripReason::MotorFaultOrOvertemp) {
             self.record_soft_damp_fault_snapshot(proprio);
+            self.latched_pure_ov_only = self.snapshot_is_pure_overvoltage();
         } else {
             self.soft_damp_fault_bits = [0; NUM_JOINTS];
             self.soft_damp_error_bits = [0; NUM_JOINTS];
             self.soft_damp_overtemp_mask = 0;
+            self.latched_pure_ov_only = false;
         }
         self.soft_damp_allow_proprio_fault = matches!(
             reason,
@@ -712,10 +855,12 @@ impl SafetyGate {
         );
         self.rejected_frames += 1;
         self.latched_fault = Some(reason);
+        self.latched_pure_ov_only = false;
         let damp = self.passive_damping_frame(proprio);
         let _ = hal.send_mit_verified(&damp);
         let _ = hal.disable_motors(false);
         self.motor_output_enabled = false;
+        self.enabled_since_us = None;
     }
 }
 
@@ -1174,5 +1319,143 @@ mod tests {
         );
         assert_eq!(hal.last_cmd().0[0].kp, 0.0);
         assert_eq!(hal.last_cmd().0[0].kd, gate.config().damp_kd_leg);
+    }
+
+    #[test]
+    fn unexpected_status_code_drop_trips_past_enable_grace_and_stays_latched() {
+        let mut hal = BenchNullHal::new(true);
+        let mut gate = SafetyGate::new(SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        });
+        gate.enable_motors(&mut hal).unwrap();
+        let mut cmd = MitCmd16::default();
+        for i in 0..WHEEL_START_INDEX {
+            cmd.0[i] = MitTarget::leg_pd(0.0, 90.0, 6.93);
+        }
+
+        // Within 150ms enable grace: status_code=0 (still enabling) does not trip.
+        let mut p_zero = hal.sample_proprio(1_000);
+        for j in &mut p_zero.joints {
+            j.status_code = 0;
+        }
+        for step in 0..20u64 {
+            assert!(gate
+                .filter_and_dispatch(&mut hal, &p_zero, 1_000 + step * 5_000, None, &cmd)
+                .is_ok());
+        }
+
+        // During active online OV recovery on joint 3, status_code=0 on joint 3 is suppressed.
+        gate.set_ov_recovering_mask(1u16 << 3);
+        let mut p_mix = hal.sample_proprio(200_000);
+        p_mix.joints[3].status_code = 0;
+        for step in 0..10u64 {
+            assert!(gate
+                .filter_and_dispatch(&mut hal, &p_mix, 200_000 + step * 5_000, None, &cmd)
+                .is_ok());
+        }
+
+        // Outside OV recovery & past 150ms grace: 6 consecutive frames of status_code=0 trips!
+        gate.set_ov_recovering_mask(0);
+        for step in 1..DEFAULT_UNEXPECTED_DISABLED_STREAK_THRESHOLD {
+            assert!(gate
+                .filter_and_dispatch(
+                    &mut hal,
+                    &p_mix,
+                    300_000 + u64::from(step - 1) * 5_000,
+                    None,
+                    &cmd
+                )
+                .is_ok());
+        }
+        assert_eq!(
+            gate.filter_and_dispatch(&mut hal, &p_mix, 330_000, None, &cmd)
+                .unwrap_err(),
+            SafetyTripReason::MotorFaultOrOvertemp
+        );
+        // Silent status_code=0 drop has no OV bit, so it must NOT be treated as pure-OV auto-releasable!
+        assert!(!gate.latched_trip_is_pure_overvoltage());
+        gate.disable_motors(&mut hal, false).unwrap();
+        assert!(!gate.release_pure_ov_latch_when_grounded());
+        assert_eq!(
+            gate.latched_fault(),
+            Some(SafetyTripReason::MotorFaultOrOvertemp)
+        );
+    }
+
+    #[test]
+    fn pure_overvoltage_latch_releases_only_when_grounded_and_without_non_ov_fault() {
+        use doso_core::ROBSTRIDE_FAULT_OVERVOLTAGE;
+
+        let mut hal = BenchNullHal::new(true);
+        let mut gate = SafetyGate::new(SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        });
+        gate.enable_motors(&mut hal).unwrap();
+        let mut p_ov = hal.sample_proprio(1_000);
+        p_ov.joints[2].fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE;
+        p_ov.joints[2].error_bits = COMPRESSED_OVERVOLTAGE_BIT;
+        gate.latch_soft_fault(&p_ov, SafetyTripReason::MotorFaultOrOvertemp);
+        assert!(gate.latched_trip_is_pure_overvoltage());
+        // Cannot release while motors are still enabled.
+        assert!(!gate.release_pure_ov_latch_when_grounded());
+
+        // Disabling with clear_errors=false preserves pure-OV latch until cleanup confirms & releases it.
+        gate.disable_motors(&mut hal, false).unwrap();
+        assert!(gate.latched_trip_is_pure_overvoltage());
+        assert!(gate.release_pure_ov_latch_when_grounded());
+        assert!(gate.latched_fault().is_none());
+
+        // Non-OV fault (or mixed fault during descent) NEVER releases via release_pure_ov_latch_when_grounded!
+        gate.enable_motors(&mut hal).unwrap();
+        gate.latch_soft_fault(&p_ov, SafetyTripReason::MotorFaultOrOvertemp);
+        let mut p_mixed = hal.sample_proprio(10_000);
+        p_mixed.joints[5].error_bits = 0x10; // stallOverload
+        let damp = gate.passive_damping_frame(&p_mixed);
+        gate.dispatch_controlled_fault_sit(&mut hal, &p_mixed, 10_000, &damp)
+            .unwrap();
+        gate.disable_motors(&mut hal, false).unwrap();
+        assert!(!gate.latched_trip_is_pure_overvoltage());
+        assert!(!gate.release_pure_ov_latch_when_grounded());
+        assert_eq!(
+            gate.latched_fault(),
+            Some(SafetyTripReason::MotorFaultOrOvertemp)
+        );
+    }
+
+    #[test]
+    fn bus_voltage_fault_with_offline_status_code_zero_bypasses_150ms_debounce() {
+        use doso_core::ROBSTRIDE_FAULT_OVERVOLTAGE;
+
+        let mut hal = BenchNullHal::new(true);
+        let mut gate = SafetyGate::new(SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        });
+        gate.enable_motors(&mut hal).unwrap();
+        let cmd = MitCmd16::default();
+
+        // Advance past 150ms enable status grace with healthy motors.
+        let p_ok = hal.sample_proprio(1_000);
+        assert!(gate
+            .filter_and_dispatch(&mut hal, &p_ok, 1_000, None, &cmd)
+            .is_ok());
+        let p_ok2 = hal.sample_proprio(200_000);
+        assert!(gate
+            .filter_and_dispatch(&mut hal, &p_ok2, 200_000, None, &cmd)
+            .is_ok());
+
+        // Motor with overVoltage + status_code == 0 (already dropped offline outside OV recovery)
+        // must trip immediately on frame 1 instead of debouncing for 150ms.
+        let mut p_dropped = hal.sample_proprio(205_000);
+        p_dropped.joints[2].fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE;
+        p_dropped.joints[2].error_bits = COMPRESSED_OVERVOLTAGE_BIT;
+        p_dropped.joints[2].status_code = 0;
+        assert_eq!(
+            gate.filter_and_dispatch(&mut hal, &p_dropped, 205_000, None, &cmd)
+                .unwrap_err(),
+            SafetyTripReason::MotorFaultOrOvertemp
+        );
     }
 }

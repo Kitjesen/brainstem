@@ -176,6 +176,8 @@ pub struct JointFeedback {
     #[serde(default)]
     pub fault_bits: u32,
     pub vbus_v: f32,
+    #[serde(default)]
+    pub vbus_updated_us: u64,
     pub last_seen_us: u64,
     pub online: bool,
 }
@@ -191,6 +193,7 @@ impl Default for JointFeedback {
             error_bits: 0,
             fault_bits: 0,
             vbus_v: 48.0,
+            vbus_updated_us: 0,
             last_seen_us: 0,
             online: false,
         }

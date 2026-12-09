@@ -75,6 +75,9 @@ pub fn decode_standard_sbus_frame(
     if end != 0x00 && (end & 0x0F) != 0x04 {
         return None;
     }
+    if (frame[23] & 0xF0) != 0 {
+        return None;
+    }
     let data = &frame[1..23];
     let mut channels = [0u16; 16];
     for (ch_idx, out) in channels.iter_mut().enumerate() {

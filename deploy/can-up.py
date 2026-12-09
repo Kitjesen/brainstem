@@ -5,11 +5,26 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 
 DEFAULT_IFACES = ("can0", "can1", "can2", "can3")
-IP = "/usr/sbin/ip"
+IP = shutil.which("ip") or ("/usr/sbin/ip" if Path("/usr/sbin/ip").exists() else "/sbin/ip")
+
+
+def settle_udev(timeout_sec: int = 5) -> None:
+    udevadm = shutil.which("udevadm")
+    if not udevadm:
+        return
+    try:
+        subprocess.run(
+            [udevadm, "settle", f"--timeout={timeout_sec}"],
+            check=False,
+            timeout=timeout_sec + 2,
+        )
+    except Exception:
+        pass
 
 
 def parse_usb_routes(raw: str) -> dict[str, str]:
@@ -25,7 +40,9 @@ def parse_usb_routes(raw: str) -> dict[str, str]:
     return routes
 
 
-def inspect_and_plan(ifaces: tuple[str, ...], strict_routes: dict[str, str]) -> list[list[str]]:
+def inspect_and_plan(
+    ifaces: tuple[str, ...], strict_routes: dict[str, str], check_only: bool = False
+) -> list[list[str]]:
     links = json.loads(
         subprocess.check_output([IP, "-details", "-json", "link", "show", "type", "can"], text=True)
     )
@@ -44,19 +61,28 @@ def inspect_and_plan(ifaces: tuple[str, ...], strict_routes: dict[str, str]) -> 
             raise RuntimeError(f"{name}: not a SocketCAN link")
         if "UP" in link.get("flags", []):
             bitrate = link["linkinfo"].get("info_data", {}).get("bittiming", {}).get("bitrate")
-            if bitrate != 1000000:
-                raise RuntimeError(f"{name}: already UP at unexpected bitrate {bitrate} (expected 1000000)")
             restart_ms = link["linkinfo"].get("info_data", {}).get("restart_ms", 0)
             txqlen = link.get("txqlen", 0)
-            if not restart_ms:
+            if bitrate != 1000000:
+                if check_only:
+                    raise RuntimeError(f"{name}: already UP at unexpected bitrate {bitrate} (expected 1000000)")
                 commands.extend([
                     [IP, "link", "set", "dev", name, "down"],
                     [IP, "link", "set", "dev", name, "type", "can", "bitrate", "1000000", "restart-ms", "100"],
                     [IP, "link", "set", "dev", name, "txqueuelen", "128"],
                     [IP, "link", "set", "dev", name, "up"],
                 ])
+            elif not restart_ms:
+                if not check_only:
+                    commands.extend([
+                        [IP, "link", "set", "dev", name, "down"],
+                        [IP, "link", "set", "dev", name, "type", "can", "bitrate", "1000000", "restart-ms", "100"],
+                        [IP, "link", "set", "dev", name, "txqueuelen", "128"],
+                        [IP, "link", "set", "dev", name, "up"],
+                    ])
             elif txqlen < 128:
-                commands.append([IP, "link", "set", "dev", name, "txqueuelen", "128"])
+                if not check_only:
+                    commands.append([IP, "link", "set", "dev", name, "txqueuelen", "128"])
         else:
             commands.extend([
                 [IP, "link", "set", "dev", name, "type", "can", "bitrate", "1000000", "restart-ms", "100"],
@@ -93,12 +119,28 @@ def main() -> None:
             raise RuntimeError(f"Hardware devices unavailable: {', '.join(missing)}")
         time.sleep(0.2)
 
-    commands = inspect_and_plan(ifaces, strict_routes)
+    if not args.check:
+        # Wait for in-flight udev interface renames before bringing links UP (prevents EBUSY races).
+        settle_udev(timeout_sec=5)
+
+    commands = inspect_and_plan(ifaces, strict_routes, check_only=args.check)
     if args.check and commands:
         raise RuntimeError("One or more CAN links are DOWN; --check will not modify interfaces")
-    for cmd in commands:
-        subprocess.run(cmd, check=True, timeout=5)
-    if inspect_and_plan(ifaces, strict_routes):
+    executed = 0
+    if commands:
+        for attempt in range(2):
+            try:
+                for cmd in commands:
+                    subprocess.run(cmd, check=True, timeout=5)
+                    executed += 1
+                break
+            except subprocess.CalledProcessError:
+                if attempt == 1:
+                    raise
+                settle_udev(timeout_sec=3)
+                time.sleep(0.3)
+                commands = inspect_and_plan(ifaces, strict_routes, check_only=False)
+    if inspect_and_plan(ifaces, strict_routes, check_only=True):
         raise RuntimeError("CAN links did not transition to UP @ 1 Mbps")
 
     print(
@@ -107,7 +149,7 @@ def main() -> None:
                 "check_only": args.check,
                 "ifaces": list(ifaces),
                 "all_up_1mbps": True,
-                "commands_executed": len(commands),
+                "commands_executed": executed,
             }
         )
     )

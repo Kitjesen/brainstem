@@ -7,8 +7,9 @@ Before=doso-brainstem.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+TimeoutStartSec=75s
 EnvironmentFile=-/etc/doso/brainstem.env
-ExecStart=/usr/bin/python3 /opt/doso/libexec/can-up.py
+ExecStart=/usr/bin/python3 /opt/doso/libexec/can-up.py --wait-sec 45
 
 [Install]
 WantedBy=multi-user.target

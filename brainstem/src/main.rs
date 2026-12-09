@@ -925,6 +925,7 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
             let mut shm_session_id = String::new();
             let mut last_external_active = false;
             let mut last_shm_open_attempt: Option<Instant> = None;
+            let mut rt_tick_idx = 0u64;
 
             pin_rt_thread_cpus_best_effort(&active_rt_cpus);
             lock_process_memory_best_effort();
@@ -940,10 +941,14 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
                 {
                     last_shm_open_attempt = Some(Instant::now());
                     #[cfg(target_os = "linux")]
-                    const MIN_EXTERNAL_CMD_SHM_BYTES: u64 = (64
-                        + doso_shm_ipc::DOSO_SHM_CMD_SLOTS
-                            * std::mem::size_of::<doso_shm_ipc::DosoExternalCmdPayload>())
-                        as u64;
+                    const EXTERNAL_CMD_SLOT_STRIDE: usize = (8
+                        + std::mem::size_of::<doso_shm_ipc::DosoExternalCmdPayload>()
+                        + 8
+                        + 63)
+                        & !63;
+                    #[cfg(target_os = "linux")]
+                    const MIN_EXTERNAL_CMD_SHM_BYTES: u64 =
+                        (64 + doso_shm_ipc::DOSO_SHM_CMD_SLOTS * EXTERNAL_CMD_SLOT_STRIDE) as u64;
                     #[cfg(target_os = "linux")]
                     let shm_ready = {
                         let clean = shm_cmd_name.trim_start_matches('/');
@@ -958,12 +963,12 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
                     }
                 }
 
-                let now_us = rt_shared.now_us();
-                rt_shared.mark_rt_tick(now_us);
                 let mut guard = rt_shared
                     .engine
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let now_us = rt_shared.now_us();
+                rt_shared.mark_rt_tick(now_us);
                 if shm_enabled && guard.external.active {
                     let active_sid = guard.external.session_id.as_str();
                     if shm_session_id != active_sid {
@@ -1009,11 +1014,25 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
                 let p = *guard.latest_proprio();
                 let deferred_ov_mask = guard.deferred_overvoltage_reported_mask();
                 let shm_flags = shm_writer.as_ref().map(|_| guard.rt_shm_flags());
+                let read_cache_snap = if (rt_tick_idx & 3) == 0 {
+                    Some((
+                        rt_shared.next_read_cache_gen(),
+                        guard.status_snapshot(now_us),
+                        guard.speed_mode(),
+                        guard.body_height_status(),
+                    ))
+                } else {
+                    None
+                };
+                rt_tick_idx = rt_tick_idx.wrapping_add(1);
                 drop(guard);
 
                 proprio_writer.publish(&p);
                 rt_shared.publish_proprio(p);
                 rt_shared.publish_deferred_overvoltage_mask(deferred_ov_mask);
+                if let Some((generation, st, mode, bh)) = read_cache_snap {
+                    rt_shared.update_read_cache_if_newer(generation, st, mode, bh);
+                }
 
                 if let (Some(writer), Some((fsm_state, control_owner, motor_output_enabled, critical_motor_fault))) =
                     (&mut shm_writer, shm_flags)
@@ -1072,9 +1091,12 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         _ = &mut rt_exit_rx => "RT_LOOP_EXIT",
     };
     shared.begin_shutdown();
+    if let Some(ref wd) = watchdog {
+        wd.notify_stopping().await;
+    }
     info!(signal = signal_name, "Shutting down doso-brainstem...");
 
-    // Deterministic shutdown order (total worst-case <= 13.5s < systemd TimeoutStopSec=15s):
+    // Deterministic shutdown order (total worst-case <= 21s < systemd TimeoutStopSec=25s):
     // 1) Immediately stop all control ingress (:7447 Zenoh + :5052 gRPC + optional :13145 compat
     //    + 200Hz telemetry) BEFORE SitDown so no remote client can inject StandUp/Walk/EnableMotors
     //    during SitDown. BaseGatewayService calls Brainstem in-process with zero `:13145` hop.
@@ -1109,25 +1131,48 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         let _ = tokio::time::timeout(Duration::from_millis(250), session.close()).await;
     }
 
-    // 2) Graceful SitDown (up to 12s, retrying deferred handstand/broadjump once settled onto 4 wheels,
-    //    and allowing full 9.4s All-Elbow StanceFlip -> SitDown) + verified motor disable (up to 300ms).
+    // 2) Graceful SitDown (up to 18s, retrying deferred handstand/broadjump once settled onto 4 wheels,
+    //    and allowing full 9.4s All-Elbow StanceFlip -> SitDown) + progressive Damp fallback if still active
+    //    + verified motor disable (up to 300ms).
     //    Skip graceful SitDown wait immediately if the RT loop exited/panicked so shutdown proceeds directly to emergency damp/disable.
     if signal_name != "RT_LOOP_EXIT" && !shared.is_rt_exited() {
         let needs_graceful_sit = shared.lock_engine().begin_graceful_shutdown();
         if needs_graceful_sit {
-            info!("Shutdown: waiting up to 12s for graceful SitDown to Grounded...");
-            let sit_deadline = Instant::now() + Duration::from_secs(12);
+            info!("Shutdown: waiting up to 18s for graceful SitDown to Grounded...");
+            let sit_deadline = Instant::now() + Duration::from_secs(18);
+            let mut sat_done = false;
             while Instant::now() < sit_deadline {
-                let done = shared.lock_engine().poll_graceful_shutdown_sit_down();
-                if done {
+                if shared.lock_engine().poll_graceful_shutdown_sit_down() {
+                    sat_done = true;
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let _ = shared.lock_engine().disable_motors(false);
+            if !sat_done && shared.lock_engine().escalate_graceful_shutdown_to_damp() {
+                info!("Shutdown: 18s SitDown deadline expired; ramping progressive Damping before disable");
+                let damp_deadline = Instant::now() + Duration::from_millis(600);
+                while Instant::now() < damp_deadline {
+                    if shared.lock_engine().poll_graceful_shutdown_sit_down() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            {
+                let mut guard = shared.lock_engine();
+                let _ = guard.disable_motors(false);
+                shared.publish_read_cache_from_guard(&guard, shared.now_us());
+            }
             let disable_deadline = Instant::now() + Duration::from_millis(300);
             while Instant::now() < disable_deadline {
-                let confirmed = shared.lock_engine().hal.motor_disable_confirmed();
+                let confirmed = {
+                    let guard = shared.lock_engine();
+                    let confirmed = guard.hal.motor_disable_confirmed();
+                    if confirmed {
+                        shared.publish_read_cache_from_guard(&guard, shared.now_us());
+                    }
+                    confirmed
+                };
                 if confirmed {
                     break;
                 }
@@ -1136,13 +1181,31 @@ async fn run(args: Args, active_rt_cpus: Vec<usize>) -> Result<()> {
         }
     }
 
-    // 3) Stop RT loop -> passive damping + disable_motors(false)
+    // 3) Stop RT loop (bounded 1.5s join) -> passive damping + disable_motors(false)
     stop_flag.store(true, Ordering::SeqCst);
-    let rt_panicked = match rt_handle.join() {
-        Ok(()) => false,
+    let (rt_done_tx, rt_done_rx) = std::sync::mpsc::channel();
+    let rt_join_waiter = std::thread::Builder::new()
+        .name("doso-rt-join-waiter".into())
+        .spawn(move || {
+            let panicked = rt_handle.join().is_err();
+            let _ = rt_done_tx.send(panicked);
+        });
+    let rt_panicked = match rt_join_waiter {
+        Ok(_waiter) => match rt_done_rx.recv_timeout(Duration::from_millis(1500)) {
+            Ok(panicked) => {
+                if panicked {
+                    warn!("RT loop thread joined after panic");
+                }
+                panicked
+            }
+            Err(_) => {
+                warn!("Timed out waiting 1.5s for RT loop thread join; proceeding to emergency motor disable");
+                false
+            }
+        },
         Err(err) => {
-            warn!("RT loop thread joined after panic: {err:?}");
-            true
+            warn!(error = %err, "Failed to spawn RT join waiter thread; skipping blocking join");
+            false
         }
     };
 

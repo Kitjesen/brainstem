@@ -14,14 +14,24 @@ pub const YUNZHUO_DIRECTION_ARM_DEADZONE: f64 = 0.02;
 /// unchecksummed SBUS frames from false-triggering a motor cut.
 pub const YUNZHUO_SAFETY_SWITCH_CONFIRM_FRAMES: u8 = 3;
 
-/// Anti-glitch streak filter for YunZhuo `H` (falling edge) and `RED` (rising edge) switches.
+/// Anti-glitch streak filter for YunZhuo `H` (symmetric falling/rising edge),
+/// `RED` (rising edge) switches, and 2-frame debounce on `L1/L2/R1/R2` action buttons.
 #[derive(Debug, Clone)]
 pub struct SbusSafetySwitchFilter {
     confirm_frames: u8,
     confirmed_h: Option<bool>,
     h_fall_streak: u8,
+    h_rise_streak: u8,
     confirmed_red: bool,
     red_rise_streak: u8,
+    confirmed_l1: Option<bool>,
+    l1_streak: u8,
+    confirmed_l2: Option<bool>,
+    l2_streak: u8,
+    confirmed_r1: Option<bool>,
+    r1_streak: u8,
+    confirmed_r2: Option<bool>,
+    r2_streak: u8,
 }
 
 impl Default for SbusSafetySwitchFilter {
@@ -36,28 +46,68 @@ impl SbusSafetySwitchFilter {
             confirm_frames,
             confirmed_h: None,
             h_fall_streak: 0,
+            h_rise_streak: 0,
             confirmed_red: false,
             red_rise_streak: 0,
+            confirmed_l1: None,
+            l1_streak: 0,
+            confirmed_l2: None,
+            l2_streak: 0,
+            confirmed_r1: None,
+            r1_streak: 0,
+            confirmed_r2: None,
+            r2_streak: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.confirmed_h = None;
         self.h_fall_streak = 0;
+        self.h_rise_streak = 0;
         self.confirmed_red = false;
         self.red_rise_streak = 0;
+        self.confirmed_l1 = None;
+        self.l1_streak = 0;
+        self.confirmed_l2 = None;
+        self.l2_streak = 0;
+        self.confirmed_r1 = None;
+        self.r1_streak = 0;
+        self.confirmed_r2 = None;
+        self.r2_streak = 0;
+    }
+
+    fn debounce_bool(confirmed: &mut Option<bool>, streak: &mut u8, val: &mut bool, threshold: u8) {
+        match *confirmed {
+            None => {
+                *confirmed = Some(*val);
+                *streak = 0;
+            }
+            Some(prev) if *val != prev => {
+                *streak = streak.saturating_add(1);
+                if *streak < threshold {
+                    *val = prev;
+                } else {
+                    *confirmed = Some(*val);
+                    *streak = 0;
+                }
+            }
+            Some(_) => {
+                *streak = 0;
+            }
+        }
     }
 
     /// Filters a decoded `YunZhuoState` in place, suppressing 1..`(confirm_frames-1)`-frame
-    /// transient `H: true -> false` drops and `RED: false -> true` spikes.
+    /// transient `H` drops/rises and `RED: false -> true` spikes plus 1-frame `L1/L2/R1/R2` glitches.
     /// Returns `(h_glitch_suppressed, red_glitch_suppressed)`.
     pub fn apply(&mut self, yz: &mut YunZhuoState) -> (bool, bool) {
         let threshold = self.confirm_frames.max(1);
         if !yz.healthy {
-            self.h_fall_streak = 0;
-            self.red_rise_streak = 0;
             let red_suppressed = yz.red && !self.confirmed_red;
             yz.red = self.confirmed_red;
+            if let Some(h) = self.confirmed_h {
+                yz.h = h;
+            }
             return (false, red_suppressed);
         }
 
@@ -66,8 +116,10 @@ impl SbusSafetySwitchFilter {
             None => {
                 self.confirmed_h = Some(yz.h);
                 self.h_fall_streak = 0;
+                self.h_rise_streak = 0;
             }
             Some(true) if !yz.h => {
+                self.h_rise_streak = 0;
                 self.h_fall_streak = self.h_fall_streak.saturating_add(1);
                 if self.h_fall_streak < threshold {
                     yz.h = true;
@@ -77,9 +129,21 @@ impl SbusSafetySwitchFilter {
                     self.h_fall_streak = 0;
                 }
             }
+            Some(false) if yz.h => {
+                self.h_fall_streak = 0;
+                self.h_rise_streak = self.h_rise_streak.saturating_add(1);
+                if self.h_rise_streak < threshold {
+                    yz.h = false;
+                    h_suppressed = true;
+                } else {
+                    self.confirmed_h = Some(true);
+                    self.h_rise_streak = 0;
+                }
+            }
             _ => {
                 self.confirmed_h = Some(yz.h);
                 self.h_fall_streak = 0;
+                self.h_rise_streak = 0;
             }
         }
 
@@ -97,6 +161,32 @@ impl SbusSafetySwitchFilter {
             self.confirmed_red = false;
             self.red_rise_streak = 0;
         }
+
+        let btn_threshold = threshold.min(2);
+        Self::debounce_bool(
+            &mut self.confirmed_l1,
+            &mut self.l1_streak,
+            &mut yz.l1,
+            btn_threshold,
+        );
+        Self::debounce_bool(
+            &mut self.confirmed_l2,
+            &mut self.l2_streak,
+            &mut yz.l2,
+            btn_threshold,
+        );
+        Self::debounce_bool(
+            &mut self.confirmed_r1,
+            &mut self.r1_streak,
+            &mut yz.r1,
+            btn_threshold,
+        );
+        Self::debounce_bool(
+            &mut self.confirmed_r2,
+            &mut self.r2_streak,
+            &mut yz.r2,
+            btn_threshold,
+        );
 
         (h_suppressed, red_suppressed)
     }
@@ -835,6 +925,7 @@ impl JoystickPadMapper {
 #[cfg(target_os = "linux")]
 mod linux_reader {
     use std::ffi::CString;
+    use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -854,6 +945,25 @@ mod linux_reader {
     };
 
     const PROBE_SWITCH_TIMEOUT: Duration = Duration::from_millis(450);
+    const SERIAL_SILENCE_REOPEN_TIMEOUT: Duration = Duration::from_millis(2_000);
+
+    fn fd_dev_ino(fd: i32) -> Option<(u64, u64)> {
+        if fd < 0 {
+            return None;
+        }
+        unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut st) == 0 {
+                #[allow(clippy::unnecessary_cast)]
+                return Some((st.st_dev as u64, st.st_ino as u64));
+            }
+        }
+        None
+    }
+
+    fn path_dev_ino(path: &str) -> Option<(u64, u64)> {
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum SerialMode {
@@ -943,6 +1053,7 @@ mod linux_reader {
                     on_frame(&channels, flags, YunZhuoWireProtocol::Sbus100k8E2);
                     decoded = true;
                 } else {
+                    self.locked = false;
                     self.sbus_buf.remove(0);
                 }
             }
@@ -1136,52 +1247,59 @@ mod linux_reader {
         }
 
         pub fn sample(&self, now_us: u64) -> RemotePadState {
-            let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
-            let now_inst = Instant::now();
-            let rel_us = now_inst.saturating_duration_since(guard.boot).as_micros() as u64;
+            let mut expired_age_ms: Option<u64> = None;
+            let result = {
+                let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+                let now_inst = Instant::now();
+                let rel_us = now_inst.saturating_duration_since(guard.boot).as_micros() as u64;
 
-            if let Some(last_rx) = guard.yunzhuo_last_rx {
-                let age_us = now_inst.saturating_duration_since(last_rx).as_micros() as u64;
-                if age_us <= YUNZHUO_WATCHDOG_TIMEOUT_US && guard.yunzhuo_pad.active {
-                    let mut out = guard.yunzhuo_pad;
-                    if guard.yunzhuo_machine.ch5_gates_dog_drive() {
-                        let scale = guard.yunzhuo_machine.scale_at(rel_us).clamp(0.0, 1.0);
-                        if guard.yunzhuo_machine.mode() != super::YunZhuoControlMode::Dog
-                            && scale == 0.0
-                        {
-                            out.lx = 0.0;
-                            out.ly = 0.0;
-                            out.rx = 0.0;
-                            out.ry = 0.0;
+                if let Some(last_rx) = guard.yunzhuo_last_rx {
+                    let age_us = now_inst.saturating_duration_since(last_rx).as_micros() as u64;
+                    if age_us <= YUNZHUO_WATCHDOG_TIMEOUT_US && guard.yunzhuo_pad.active {
+                        let mut out = guard.yunzhuo_pad;
+                        if guard.yunzhuo_machine.ch5_gates_dog_drive() {
+                            let scale = guard.yunzhuo_machine.scale_at(rel_us).clamp(0.0, 1.0);
+                            if guard.yunzhuo_machine.mode() != super::YunZhuoControlMode::Dog
+                                && scale == 0.0
+                            {
+                                out.lx = 0.0;
+                                out.ly = 0.0;
+                                out.rx = 0.0;
+                                out.ry = 0.0;
+                            }
                         }
+                        out.l1 = std::mem::replace(&mut guard.pending_l1, false);
+                        out.l2 = std::mem::replace(&mut guard.pending_l2, false);
+                        out.r1 = std::mem::replace(&mut guard.pending_r1, false);
+                        out.r2 = std::mem::replace(&mut guard.pending_r2, false);
+                        out.timestamp_us = now_us.saturating_sub(age_us);
+                        return out;
                     }
-                    out.l1 = std::mem::replace(&mut guard.pending_l1, false);
-                    out.l2 = std::mem::replace(&mut guard.pending_l2, false);
-                    out.r1 = std::mem::replace(&mut guard.pending_r1, false);
-                    out.r2 = std::mem::replace(&mut guard.pending_r2, false);
-                    out.timestamp_us = now_us.saturating_sub(age_us);
-                    return out;
+                    expired_age_ms = Some(age_us / 1000);
+                    guard.yunzhuo_machine.reset_for_input_loss();
+                    guard.safety_switch_filter.reset();
+                    guard.yunzhuo_pad = RemotePadState::default();
+                    guard.yunzhuo_last_rx = None;
+                    guard.pending_l1 = false;
+                    guard.pending_l2 = false;
+                    guard.pending_r1 = false;
+                    guard.pending_r2 = false;
+                    guard.receiving_logged = false;
+                    guard.unarmed_warned = false;
+                    guard.live_status.healthy = false;
+                    guard.live_status.direction_armed = false;
                 }
+
+                guard.js_mapper.sample(now_us)
+            };
+            if let Some(age_ms) = expired_age_ms {
                 tracing::warn!(
-                    age_ms = age_us / 1000,
+                    age_ms,
                     timeout_ms = YUNZHUO_WATCHDOG_TIMEOUT_US / 1000,
                     "YunZhuo input watchdog expired without healthy frame; resetting input"
                 );
-                guard.yunzhuo_machine.reset_for_input_loss();
-                guard.safety_switch_filter.reset();
-                guard.yunzhuo_pad = RemotePadState::default();
-                guard.yunzhuo_last_rx = None;
-                guard.pending_l1 = false;
-                guard.pending_l2 = false;
-                guard.pending_r1 = false;
-                guard.pending_r2 = false;
-                guard.receiving_logged = false;
-                guard.unarmed_warned = false;
-                guard.live_status.healthy = false;
-                guard.live_status.direction_armed = false;
             }
-
-            guard.js_mapper.sample(now_us)
+            result
         }
 
         fn configure_yunzhuo_serial(fd: i32, mode: SerialMode) -> std::io::Result<()> {
@@ -1316,6 +1434,14 @@ mod linux_reader {
             {
                 let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                 guard.safety_switch_filter.reset();
+                guard.yunzhuo_pad.lx = 0.0;
+                guard.yunzhuo_pad.ly = 0.0;
+                guard.yunzhuo_pad.rx = 0.0;
+                guard.yunzhuo_pad.ry = 0.0;
+                guard.pending_l1 = false;
+                guard.pending_l2 = false;
+                guard.pending_r1 = false;
+                guard.pending_r2 = false;
                 guard.live_status.serial_open = false;
                 guard.live_status.protocol = None;
                 guard.live_status.last_error = Some(reason.to_string());
@@ -1340,6 +1466,7 @@ mod linux_reader {
             let mut probe = SerialProtocolProbe::new(preferred_mode);
             let mut last_hotplug_scan = Instant::now() - Duration::from_secs(1);
             let mut last_serial_err: Option<String> = None;
+            let mut last_serial_rx_on_fd: Option<Instant> = None;
 
             let mut serial_buf = [0u8; 512];
             let mut js_buf = [0u8; LinuxJsEvent::SIZE * 32];
@@ -1347,6 +1474,23 @@ mod linux_reader {
             while !stop.load(Ordering::Relaxed) {
                 if last_hotplug_scan.elapsed() >= Duration::from_millis(500) {
                     last_hotplug_scan = Instant::now();
+                    if serial_fd >= 0 {
+                        if let Some(ref port) = serial_port {
+                            let inode_changed = fd_dev_ino(serial_fd)
+                                .is_some_and(|cur_id| path_dev_ino(port) != Some(cur_id));
+                            let silent_after_rx = last_serial_rx_on_fd
+                                .is_some_and(|t| t.elapsed() >= SERIAL_SILENCE_REOPEN_TIMEOUT);
+                            if inode_changed || silent_after_rx {
+                                let reason = if inode_changed {
+                                    "TTY device node changed/removed"
+                                } else {
+                                    "serial stream silent >2s after active RX"
+                                };
+                                last_serial_rx_on_fd = None;
+                                Self::close_serial_and_log(&mut serial_fd, port, reason, &shared);
+                            }
+                        }
+                    }
                     if serial_fd < 0 {
                         if let Some(ref port) = serial_port {
                             if !Path::new(port).exists() {
@@ -1368,6 +1512,7 @@ mod linux_reader {
                                 match Self::open_yunzhuo_serial(port, preferred_mode) {
                                     Ok(fd) => {
                                         serial_fd = fd;
+                                        last_serial_rx_on_fd = None;
                                         probe.reset_for_mode(preferred_mode);
                                         last_serial_err = None;
                                         tracing::info!(
@@ -1447,6 +1592,7 @@ mod linux_reader {
                 if serial_fd >= 0 {
                     let port_label = serial_port.as_deref().unwrap_or("/dev/yunzhuo");
                     if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        last_serial_rx_on_fd = None;
                         Self::close_serial_and_log(
                             &mut serial_fd,
                             port_label,
@@ -1465,6 +1611,7 @@ mod linux_reader {
                             if n > 0 {
                                 let chunk = &serial_buf[..n as usize];
                                 let now_inst = Instant::now();
+                                last_serial_rx_on_fd = Some(now_inst);
                                 let next_mode =
                                     probe.feed(chunk, now_inst, |channels, flags, proto| {
                                         Self::apply_yunzhuo_channels(
@@ -1479,6 +1626,7 @@ mod linux_reader {
                                         Self::configure_yunzhuo_serial(serial_fd, target_mode)
                                     {
                                         preferred_mode = SerialMode::Subs115200_8N1;
+                                        last_serial_rx_on_fd = None;
                                         Self::close_serial_and_log(
                                             &mut serial_fd,
                                             port_label,
@@ -1493,6 +1641,7 @@ mod linux_reader {
                                     preferred_mode = target_mode;
                                 }
                             } else if n == 0 {
+                                last_serial_rx_on_fd = None;
                                 Self::close_serial_and_log(
                                     &mut serial_fd,
                                     port_label,
@@ -1509,6 +1658,7 @@ mod linux_reader {
                                 {
                                     break;
                                 }
+                                last_serial_rx_on_fd = None;
                                 Self::close_serial_and_log(
                                     &mut serial_fd,
                                     port_label,
@@ -1582,21 +1732,21 @@ mod linux_reader {
             channels: &[u16; 16],
             flags: u8,
         ) {
+            let mut log_glitch = (false, false);
+            let mut log_frame_lost = false;
+            let mut log_link_active: Option<(bool, GSState, f64, bool)> = None;
+            let mut log_unarmed: Option<([f64; 2], f64, f64)> = None;
+            let mut log_r1: Option<(u16, bool)> = None;
+            let mut log_r2: Option<(u16, bool)> = None;
+            let mut log_aux_diff: Option<(u16, u16)> = None;
+            let mut log_failsafe = false;
             {
                 let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                 let rel_us = now_inst.saturating_duration_since(guard.boot).as_micros() as u64;
                 let mut yz = YunZhuoState::from_channels(channels, flags);
                 let (h_suppressed, red_suppressed) = guard.safety_switch_filter.apply(&mut yz);
                 if h_suppressed || red_suppressed {
-                    tracing::warn!(
-                        port = port_label,
-                        protocol = protocol.as_str(),
-                        h_suppressed,
-                        red_suppressed,
-                        ch5_h = channels[5],
-                        ch12_red = channels[12],
-                        "Suppressed transient YunZhuo H/RED glitch (awaiting 3 consecutive frames)"
-                    );
+                    log_glitch = (h_suppressed, red_suppressed);
                 }
                 guard.live_status.protocol = Some(protocol);
                 guard.live_status.frames_rx = guard.live_status.frames_rx.saturating_add(1);
@@ -1604,12 +1754,7 @@ mod linux_reader {
 
                 if yz.healthy {
                     if (flags & 0x04) != 0 {
-                        tracing::debug!(
-                            port = port_label,
-                            protocol = protocol.as_str(),
-                            flags = format_args!("0x{:02x}", flags),
-                            "YunZhuo RF frame_lost bit set (keeping link active)"
-                        );
+                        log_frame_lost = true;
                     }
                     let externally_enabled = guard.externally_enabled;
                     let control_enabled = yz.h || externally_enabled;
@@ -1623,15 +1768,7 @@ mod linux_reader {
                     guard.live_status.knob = yz.knob;
                     guard.live_status.direction_armed = snap.direction_armed;
                     if !guard.receiving_logged || guard.unhealthy_warned {
-                        tracing::info!(
-                            port = port_label,
-                            protocol = protocol.as_str(),
-                            h = yz.h,
-                            ch5 = ?yz.g_s,
-                            knob = format_args!("{:.3}", yz.knob),
-                            armed = snap.direction_armed,
-                            "YunZhuo serial link active"
-                        );
+                        log_link_active = Some((yz.h, yz.g_s, yz.knob, snap.direction_armed));
                         guard.receiving_logged = true;
                         guard.unhealthy_warned = false;
                     }
@@ -1641,13 +1778,7 @@ mod linux_reader {
                             || yz.right_stick[0].abs() > 0.10
                             || yz.knob.abs() >= 0.02;
                         if stick_moved && !guard.unarmed_warned {
-                            tracing::warn!(
-                                lx = format_args!("{:.3}", yz.left_stick[0]),
-                                ly = format_args!("{:.3}", yz.left_stick[1]),
-                                rx = format_args!("{:.3}", yz.right_stick[0]),
-                                knob = format_args!("{:.3}", yz.knob),
-                                "YunZhuo sticks blocked waiting for neutral center arming (|lx|,|ly|,|knob+0.5*rx| < 0.02)"
-                            );
+                            log_unarmed = Some((yz.left_stick, yz.right_stick[0], yz.knob));
                             guard.unarmed_warned = true;
                         }
                     } else if snap.direction_armed {
@@ -1664,19 +1795,11 @@ mod linux_reader {
                     }
                     if snap.pad.r1 {
                         guard.pending_r1 = true;
-                        tracing::info!(
-                            ch14 = yz.raw_channels[14],
-                            r1 = yz.r1,
-                            "YunZhuo R1 edge queued"
-                        );
+                        log_r1 = Some((yz.raw_channels[14], yz.r1));
                     }
                     if snap.pad.r2 {
                         guard.pending_r2 = true;
-                        tracing::info!(
-                            ch15 = yz.raw_channels[15],
-                            r2 = yz.r2,
-                            "YunZhuo R2 edge queued"
-                        );
+                        log_r2 = Some((yz.raw_channels[15], yz.r2));
                     }
                     let mut aux_mask = 0u16;
                     for (idx, &raw) in yz.raw_channels.iter().enumerate().skip(4) {
@@ -1687,16 +1810,7 @@ mod linux_reader {
                     if let Some(prev_mask) = guard.prev_aux_high {
                         let diff = prev_mask ^ aux_mask;
                         if diff != 0 {
-                            for idx in 4..16 {
-                                if idx != 13 && (diff & (1u16 << idx)) != 0 {
-                                    tracing::info!(
-                                        ch = idx,
-                                        raw = yz.raw_channels[idx],
-                                        high = (aux_mask & (1u16 << idx)) != 0,
-                                        "YunZhuo aux channel toggled"
-                                    );
-                                }
-                            }
+                            log_aux_diff = Some((diff, aux_mask));
                         }
                     }
                     guard.prev_aux_high = Some(aux_mask);
@@ -1709,15 +1823,78 @@ mod linux_reader {
                     guard.yunzhuo_pad.rx = 0.0;
                     guard.yunzhuo_pad.ry = 0.0;
                     if !guard.unhealthy_warned {
-                        tracing::warn!(
-                            port = port_label,
-                            protocol = protocol.as_str(),
-                            flags = format_args!("0x{:02x}", flags),
-                            "YunZhuo RF frame failsafe (0x08); zeroing sticks (500ms watchdog active)"
-                        );
+                        log_failsafe = true;
                         guard.unhealthy_warned = true;
                     }
                 }
+            }
+
+            // Emit tracing logs strictly outside `shared.lock()` so slow stderr/journald I/O
+            // cannot stall the 200Hz RT thread's `sample()` call.
+            if log_glitch.0 || log_glitch.1 {
+                tracing::warn!(
+                    port = port_label,
+                    protocol = protocol.as_str(),
+                    h_suppressed = log_glitch.0,
+                    red_suppressed = log_glitch.1,
+                    ch5_h = channels[5],
+                    ch12_red = channels[12],
+                    "Suppressed transient YunZhuo H/RED glitch (awaiting 3 consecutive frames)"
+                );
+            }
+            if log_frame_lost {
+                tracing::debug!(
+                    port = port_label,
+                    protocol = protocol.as_str(),
+                    flags = format_args!("0x{:02x}", flags),
+                    "YunZhuo RF frame_lost bit set (keeping link active)"
+                );
+            }
+            if let Some((h, ch5, knob, armed)) = log_link_active {
+                tracing::info!(
+                    port = port_label,
+                    protocol = protocol.as_str(),
+                    h,
+                    ?ch5,
+                    knob = format_args!("{:.3}", knob),
+                    armed,
+                    "YunZhuo serial link active"
+                );
+            }
+            if let Some((left_stick, rx, knob)) = log_unarmed {
+                tracing::warn!(
+                    lx = format_args!("{:.3}", left_stick[0]),
+                    ly = format_args!("{:.3}", left_stick[1]),
+                    rx = format_args!("{:.3}", rx),
+                    knob = format_args!("{:.3}", knob),
+                    "YunZhuo sticks blocked waiting for neutral center arming (|lx|,|ly|,|knob+0.5*rx| < 0.02)"
+                );
+            }
+            if let Some((ch14, r1)) = log_r1 {
+                tracing::info!(ch14, r1, "YunZhuo R1 edge queued");
+            }
+            if let Some((ch15, r2)) = log_r2 {
+                tracing::info!(ch15, r2, "YunZhuo R2 edge queued");
+            }
+            if let Some((diff, aux_mask)) = log_aux_diff {
+                for (idx, &raw) in channels.iter().enumerate().skip(4) {
+                    if idx != 13 && (diff & (1u16 << idx)) != 0 {
+                        tracing::info!(
+                            ch = idx,
+                            raw,
+                            high = (aux_mask & (1u16 << idx)) != 0,
+                            "YunZhuo aux channel toggled"
+                        );
+                    }
+                }
+            }
+            if log_failsafe {
+                tracing::warn!(
+                    port = port_label,
+                    protocol = protocol.as_str(),
+                    flags = format_args!("0x{:02x}", flags),
+                    "YunZhuo RF frame failsafe (0x08); zeroing sticks (500ms watchdog active)"
+                );
             }
         }
 

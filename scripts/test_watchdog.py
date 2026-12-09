@@ -341,6 +341,53 @@ class TestBrainstemWatchdogOtaMutex(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+            # 6) Missing/DOWN USB-CAN hardware (can-up.py --check fails) -> MUST skip firmware rollback!
+            fake_can_up = root / "fake_can_up.py"
+            fake_can_up.write_text("import sys; sys.exit(1)\n", encoding="utf-8", newline="\n")
+            res_can_fail = run_watchdog({"DOSO_CAN_UP_SCRIPT": to_posix_path(fake_can_up, bash, mode)})
+            self.assertEqual(res_can_fail.returncode, 0, res_can_fail.stderr)
+            self.assertIn("Hardware CAN check failed", res_can_fail.stderr)
+            self.assertEqual((current / "version.txt").read_text(encoding="utf-8"), "1.1.0")
+
+            # 7) Non-socketcan HAL backend (e.g. bench) skips can-up.py --check and rolls back cleanly!
+            res_bench = run_watchdog(
+                {
+                    "DOSO_HAL_BACKEND": "bench",
+                    "DOSO_CAN_UP_SCRIPT": to_posix_path(fake_can_up, bash, mode),
+                }
+            )
+            self.assertEqual(res_bench.returncode, 0, res_bench.stderr)
+            self.assertNotIn("Hardware CAN check failed", res_bench.stderr)
+            self.assertIn("auto-rolling back", res_bench.stderr)
+
+    def test_can_up_check_allows_up_1mbps_without_restart_ms_or_high_txqlen(self) -> None:
+        import importlib.util
+        import unittest.mock
+
+        can_up_path = REPO_ROOT / "deploy" / "can-up.py"
+        spec = importlib.util.spec_from_file_location("doso_can_up", can_up_path)
+        assert spec is not None and spec.loader is not None
+        can_up = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(can_up)
+
+        fake_links = json.dumps(
+            [
+                {
+                    "ifname": "can0",
+                    "flags": ["UP"],
+                    "txqlen": 10,
+                    "linkinfo": {
+                        "info_kind": "can",
+                        "info_data": {"bittiming": {"bitrate": 1000000}, "restart_ms": 0},
+                    },
+                }
+            ]
+        )
+        with unittest.mock.patch.object(can_up.subprocess, "check_output", return_value=fake_links):
+            self.assertEqual(can_up.inspect_and_plan(("can0",), {}, check_only=True), [])
+            planned = can_up.inspect_and_plan(("can0",), {}, check_only=False)
+            self.assertTrue(any("restart-ms" in " ".join(cmd) for cmd in planned))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1167,12 +1167,36 @@ pub struct CommandLimitsSpec {
     pub vy_max: f64,
     #[serde(default = "default_f64_one")]
     pub yaw_max: f64,
+    /// Optional per-axis ceiling for `SpeedMode::High`.
+    /// When omitted, `SpeedMode::High` stays strictly within `vx_max` / `vy_max` / `yaw_max`.
+    #[serde(default)]
+    pub high_vx_max: Option<f64>,
+    #[serde(default)]
+    pub high_vy_max: Option<f64>,
+    #[serde(default)]
+    pub high_yaw_max: Option<f64>,
     #[serde(default)]
     pub forward_min: f64,
     #[serde(default = "default_lateral_min")]
     pub lateral_min: f64,
     #[serde(default = "default_yaw_min")]
     pub yaw_min: f64,
+}
+
+impl CommandLimitsSpec {
+    /// Returns `(vx_max, vy_max, yaw_max)` bound strictly to this policy's declared limits.
+    #[inline]
+    pub fn effective_limits(&self, high_speed: bool) -> (f64, f64, f64) {
+        if high_speed {
+            (
+                self.high_vx_max.unwrap_or(self.vx_max),
+                self.high_vy_max.unwrap_or(self.vy_max),
+                self.high_yaw_max.unwrap_or(self.yaw_max),
+            )
+        } else {
+            (self.vx_max, self.vy_max, self.yaw_max)
+        }
+    }
 }
 
 fn default_lateral_min() -> f64 {
@@ -1189,6 +1213,9 @@ impl Default for CommandLimitsSpec {
             vx_max: 1.0,
             vy_max: 1.0,
             yaw_max: 1.0,
+            high_vx_max: None,
+            high_vy_max: None,
+            high_yaw_max: None,
             forward_min: 0.0,
             lateral_min: 0.30,
             yaw_min: 0.40,
@@ -1916,6 +1943,17 @@ impl PolicyManifest {
             || lim.yaw_max <= 0.0
         {
             bail!("command_limits vx_max/vy_max/yaw_max must be positive finite numbers");
+        }
+        for (name, high, base) in [
+            ("high_vx_max", lim.high_vx_max, lim.vx_max),
+            ("high_vy_max", lim.high_vy_max, lim.vy_max),
+            ("high_yaw_max", lim.high_yaw_max, lim.yaw_max),
+        ] {
+            if let Some(h) = high {
+                if !h.is_finite() || h < base {
+                    bail!("command_limits.{name}={h} must be finite and >= {base}");
+                }
+            }
         }
         if !lim.forward_min.is_finite()
             || !(0.0..=1.0).contains(&lim.forward_min)

@@ -91,7 +91,7 @@ doso-cli --admin-url http://192.168.66.13:5054 rollback --slot height
 
 - **速度范围设定**：
   - 策略训练命令范围：`vx ±2.5 m/s`、`vy ±1.0 m/s`、`wz ±1.0 rad/s`；
-  - 实机控制器默认普通档限速（`models/packages/thunder_height_v1_0_0/policy.yaml`）：**`vx_max = 1.5 m/s`、`vy_max = 0.6 m/s`、`yaw_max = 1.0 rad/s`**（在训练范围与硬件轮速安全裕度内兼顾机动与低姿稳定）；切换高速档（`SpeedMode::High`）时放开至全局上限。
+  - 实机控制器限速（`models/packages/thunder_height_v1_0_0/policy.yaml`）：**`vx_max = 1.5 m/s`、`vy_max = 0.6 m/s`、`yaw_max = 1.0 rad/s`**（在训练范围与硬件轮速安全裕度内兼顾机动与低姿稳定）；`SpeedMode::High` 严格受各策略 `policy.yaml` 声明的 `command_limits`（含可选 `high_*_max`）约束，绝不突破策略训练上限。
 - **站立态与行走态统一闭环**：
   - `thunder_height_v1_0_0` 关闭停机锁轮（`force_zero_wheel_on_stop: false`），在 `Standing` 和 `Walking` 状态下均保持轮足微调平衡；从体高 `Standing` 给速度进入 `Walking` 时不再重置动作历史或叠加二次入场混合。
 - **站立态在线平滑切模（无需趴地/下电）**：

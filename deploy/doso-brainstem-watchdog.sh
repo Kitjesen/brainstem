@@ -30,6 +30,8 @@ COOLDOWN_SEC="${DOSO_BRAINSTEM_WATCHDOG_COOLDOWN_SEC:-300}"
 ON_FAILURE="${DOSO_BRAINSTEM_WATCHDOG_ON_FAILURE:-0}"
 SKIP_SYSTEMCTL="${DOSO_BRAINSTEM_WATCHDOG_SKIP_SYSTEMCTL:-0}"
 REQUIRE_SAFE="${DOSO_BRAINSTEM_WATCHDOG_REQUIRE_SAFE:-1}"
+CAN_UP_SCRIPT="${DOSO_CAN_UP_SCRIPT:-/opt/doso/libexec/can-up.py}"
+SKIP_CAN_CHECK="${DOSO_BRAINSTEM_WATCHDOG_SKIP_CAN_CHECK:-0}"
 
 log_msg() {
     local msg="$1"
@@ -140,6 +142,15 @@ fi
 if [ "$SKIP_SYSTEMCTL" != "1" ] && command -v systemctl >/dev/null 2>&1; then
     if systemctl is-active --quiet "$UNIT_NAME" 2>/dev/null; then
         log_msg "Service $UNIT_NAME is still active; refusing watchdog rollback"
+        exit 0
+    fi
+fi
+
+# 0.5 Do not blame/rollback firmware when underlying USB-CAN hardware is absent or DOWN.
+HAL_BACKEND="${DOSO_HAL_BACKEND:-socketcan}"
+if [ "$SKIP_CAN_CHECK" != "1" ] && [ "$HAL_BACKEND" = "socketcan" ] && [ -f "$CAN_UP_SCRIPT" ] && command -v python3 >/dev/null 2>&1; then
+    if ! python3 "$CAN_UP_SCRIPT" --check >/dev/null 2>&1; then
+        log_msg "Hardware CAN check failed ($CAN_UP_SCRIPT --check); skipping firmware rollback"
         exit 0
     fi
 fi

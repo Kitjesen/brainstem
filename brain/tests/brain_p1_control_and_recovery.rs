@@ -39,6 +39,7 @@ struct SharedMockState {
     pad: RemotePadState,
     imu_override: Option<ImuState>,
     q_override: Option<[f64; 16]>,
+    wheel_dq_override: Option<f64>,
     last_cmd: MitCmd16,
     motors_enabled: bool,
     disable_confirmed: bool,
@@ -51,6 +52,7 @@ impl Default for SharedMockState {
             pad: RemotePadState::default(),
             imu_override: None,
             q_override: None,
+            wheel_dq_override: None,
             last_cmd: MitCmd16::default(),
             motors_enabled: false,
             disable_confirmed: true,
@@ -89,6 +91,11 @@ impl HalBackend for ControllableHal {
         if let Some(q_ov) = st.q_override {
             for (j, &qv) in p.joints.iter_mut().zip(q_ov.iter()) {
                 j.q = qv;
+            }
+        }
+        if let Some(wdq) = st.wheel_dq_override {
+            for j in &mut p.joints[12..16] {
+                j.dq = wdq;
             }
         }
         p
@@ -517,7 +524,7 @@ fn speed_mode_clamps_walk_velocity_and_reclamps_on_downgrade() {
         }
     );
 
-    // High mode allows up to [-2.5, 2.5] on vx, vy, yaw
+    // High mode unlocks flat_w5 declared high_vx_max (2.5 m/s) while keeping vy/yaw strictly within policy bounds (1.0)
     engine.set_speed_mode(SpeedMode::High);
     assert_eq!(engine.speed_mode(), SpeedMode::High);
     engine
@@ -531,8 +538,8 @@ fn speed_mode_clamps_walk_velocity_and_reclamps_on_downgrade() {
         engine.walk_command(),
         WalkCommand {
             vx: 2.2,
-            vy: -1.9,
-            yaw: -2.3,
+            vy: -1.0,
+            yaw: -1.0,
         }
     );
 
@@ -547,8 +554,8 @@ fn speed_mode_clamps_walk_velocity_and_reclamps_on_downgrade() {
         engine.walk_command(),
         WalkCommand {
             vx: 2.5,
-            vy: -2.5,
-            yaw: 2.5,
+            vy: -1.0,
+            yaw: 1.0,
         }
     );
 
@@ -1335,6 +1342,7 @@ fn walk_zero_lease_expiry_stand_up_exit_and_damp_wheel_kd_parity() {
         engine.status_snapshot(now_us).fsm_state,
         FsmState::Transitioning
     );
+    mock_state.lock().unwrap().wheel_dq_override = Some(0.0);
     for _ in 0..=240 {
         step_50hz(&mut engine, &mut now_us);
         if engine.status_snapshot(now_us).fsm_state == FsmState::Standing {
@@ -1342,6 +1350,7 @@ fn walk_zero_lease_expiry_stand_up_exit_and_damp_wheel_kd_parity() {
         }
     }
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+    mock_state.lock().unwrap().wheel_dq_override = None;
 
     // 4. Damp from tilted Walking ramps kd smoothly over 0.50s (25 ticks) to buildDampKd (legs=8.0, wheels=3.0)
     engine
@@ -2414,6 +2423,7 @@ fn p0_dart_safety_parity_red_estop_r1_l1_settle_soft_trip_and_low_voltage() {
         FsmState::Transitioning,
         "R1 in Walking while rolling must immediately transition into fixed StandUp"
     );
+    mock_state.lock().unwrap().wheel_dq_override = Some(0.5);
     for _ in 0..=240 {
         tick4(&mut engine, &mut now_us);
         if engine.status_snapshot(now_us).fsm_state == FsmState::Standing {
@@ -2421,6 +2431,7 @@ fn p0_dart_safety_parity_red_estop_r1_l1_settle_soft_trip_and_low_voltage() {
         }
     }
     assert_eq!(engine.status_snapshot(now_us).fsm_state, FsmState::Standing);
+    mock_state.lock().unwrap().wheel_dq_override = None;
 
     // ── 3. Body tilt alone does NOT trip; sustained MotorFaultOrOvertemp while tilted enters
     //    slow 0.50s progressive ramp Damping with the faulted joint gated to kp == 0.0 ──

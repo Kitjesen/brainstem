@@ -34,6 +34,7 @@ fn emergency_disable_motors_with_attempts(shared: &SharedBrain, attempts: usize)
     let damp_frame = engine.safety.passive_damping_frame(&proprio);
     let _ = engine.hal.send_mit_verified(&damp_frame);
     let _ = engine.disable_motors(false);
+    shared.publish_read_cache_from_guard(&engine, shared.now_us());
     true
 }
 
@@ -174,6 +175,7 @@ mod tests {
                 error_bits: 0,
                 fault_bits: 0,
                 vbus_v: 50.0,
+                vbus_updated_us: now_us,
                 last_seen_us: now_us,
                 online: true,
             });

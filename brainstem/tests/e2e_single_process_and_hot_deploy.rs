@@ -1618,6 +1618,7 @@ async fn grpc_recovery_enable_energizes_motors_and_runs_recovering() {
         },
         joints: [JointFeedback {
             vbus_v: 50.4,
+            vbus_updated_us: now_us,
             temp_c: 28.0,
             last_seen_us: now_us,
             online: true,
@@ -1692,6 +1693,9 @@ async fn grpc_recovery_enable_energizes_motors_and_runs_recovering() {
     .unwrap();
     {
         let mut g = shared.lock_engine();
+        for j in &mut fallen.joints {
+            j.status_code = 2;
+        }
         for step in 0..4u64 {
             fallen.monotonic_us = g.latest_proprio().monotonic_us + 5_000;
             fallen.sequence += 1;
@@ -1960,6 +1964,7 @@ async fn health_vbus_uses_pack_median_ignoring_single_stale_low_motor() {
     let now_us = 10_000u64;
     let mut joints = [JointFeedback {
         vbus_v: 51.0,
+        vbus_updated_us: now_us,
         temp_c: 28.0,
         last_seen_us: now_us,
         online: true,
@@ -2021,6 +2026,7 @@ async fn release_control_empty_token_and_walk_yunzhuo_preemption() {
         },
         joints: [JointFeedback {
             vbus_v: 51.0,
+            vbus_updated_us: now_us,
             temp_c: 28.0,
             last_seen_us: now_us,
             online: true,
@@ -2029,6 +2035,9 @@ async fn release_control_empty_token_and_walk_yunzhuo_preemption() {
     };
     engine.inject_sim_state(frame);
     engine.enable_motors().unwrap();
+    for j in &mut frame.joints {
+        j.status_code = 2;
+    }
     engine.stand_up().unwrap();
     for _ in 0..800 {
         now_us += 5_000;
@@ -2037,6 +2046,7 @@ async fn release_control_empty_token_and_walk_yunzhuo_preemption() {
         frame.imu.timestamp_us = now_us;
         for j in &mut frame.joints {
             j.last_seen_us = now_us;
+            j.vbus_updated_us = now_us;
         }
         engine.inject_sim_state(frame);
         engine.tick_200hz(now_us);
@@ -2556,4 +2566,198 @@ async fn grpc_disable_smoothly_sits_down_when_upright_and_disables_immediately_w
     assert!(shared.lock_engine().safety.motor_output_enabled());
     client.disable(()).await.unwrap();
     assert!(!shared.lock_engine().safety.motor_output_enabled());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readonly_status_rpcs_do_not_block_on_engine_mutex() {
+    let mut engine = BrainEngine::new(Box::new(BenchNullHal::new(false)), SafetyConfig::default());
+    preload_packages(&mut engine, &packages_root()).expect("preload baseline packages");
+    let shared = Arc::new(SharedBrain::new(engine));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let svc = Arc::new(BrainstemGrpcServer {
+        shared: shared.clone(),
+    });
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(RobotControlServer::from_arc(svc))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut client = RobotControlClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    // Populate cached state with non-default speed mode and active gRPC lease.
+    client
+        .set_speed_mode(rpc::SpeedModeRequest {
+            mode: rpc::SpeedMode::High as i32,
+        })
+        .await
+        .unwrap();
+    let lease = client
+        .acquire_control(rpc::AcquireControlRequest {
+            client_id: "lockfree-reader-test".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(lease.accepted);
+
+    // Hold Mutex<BrainEngine> from a dedicated thread while serving read-only gRPC queries.
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let lock_shared = shared.clone();
+    let locker = std::thread::spawn(move || {
+        let _held_guard = lock_shared.lock_engine();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.await.unwrap();
+    assert!(
+        shared.engine.try_lock().is_err(),
+        "engine mutex must be held by background thread during lock-free RPC check"
+    );
+
+    let timeout = Duration::from_millis(500);
+    let ctrl_status = tokio::time::timeout(timeout, client.get_control_status(()))
+        .await
+        .expect("get_control_status timed out while engine mutex held")
+        .unwrap()
+        .into_inner();
+    assert!(ctrl_status.grpc_lease_active);
+    assert_eq!(ctrl_status.owner, doso_core::ControlOwner::Grpc as i32);
+
+    let cms_state = tokio::time::timeout(timeout, client.get_cms_state(()))
+        .await
+        .expect("get_cms_state timed out while engine mutex held")
+        .unwrap()
+        .into_inner();
+    assert_eq!(cms_state.kind, rpc::CmsStateKind::Grounded as i32);
+
+    let speed_mode = tokio::time::timeout(timeout, client.get_speed_mode(()))
+        .await
+        .expect("get_speed_mode timed out while engine mutex held")
+        .unwrap()
+        .into_inner();
+    assert_eq!(speed_mode.mode, rpc::SpeedMode::High as i32);
+
+    let body_height = tokio::time::timeout(timeout, client.get_body_height_status(()))
+        .await
+        .expect("get_body_height_status timed out while engine mutex held")
+        .unwrap()
+        .into_inner();
+    assert!(!body_height.supported);
+
+    let _ = release_tx.send(());
+    locker.join().unwrap();
+
+    // Verify dynamic lease expiry recomputation works lock-free past grpc_lease_expires_us
+    // and clears stale owner identity & sequence alongside lease_remaining_ms.
+    let cached = shared.read_status_lockfree(shared.now_us());
+    assert!(cached.grpc_lease_expires_us > 0);
+    assert_eq!(cached.source_owner, doso_core::ControlOwner::Grpc);
+    assert!(!cached.source_owner_id.is_empty());
+    let expired = shared.read_status_lockfree(cached.grpc_lease_expires_us);
+    assert!(!expired.grpc_lease_active);
+    assert_eq!(expired.lease_remaining_ms, 0);
+    assert_eq!(expired.source_owner, doso_core::ControlOwner::None);
+    assert!(expired.source_owner_id.is_empty());
+    assert_eq!(expired.last_accepted_sequence, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_walk_rpc_acquires_expiring_lease_and_respects_active_grpc_owner() {
+    let mut engine = BrainEngine::new(
+        Box::new(BenchNullHal::new(true)),
+        SafetyConfig {
+            allow_motor_enable: true,
+            ..SafetyConfig::default()
+        },
+    );
+    preload_packages(&mut engine, &packages_root()).expect("preload packages");
+    engine.enable_motors().unwrap();
+    engine.stand_up().unwrap();
+    let mut now = 0u64;
+    for _ in 0..700 {
+        now += 5_000;
+        engine.tick_200hz(now);
+    }
+    assert_eq!(
+        engine.status_snapshot(now).fsm_state,
+        doso_core::FsmState::Standing
+    );
+
+    let shared = Arc::new(SharedBrain::new(engine));
+    let svc = Arc::new(BrainstemGrpcServer {
+        shared: shared.clone(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(RobotControlServer::from_arc(svc))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let mut ctrl = rpc::robot_control_client::RobotControlClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    // 1. Non-zero legacy walk() acquires a gRPC lease so disconnect/crash expires cleanly.
+    ctrl.walk(rpc::Vector3 {
+        x: 0.6,
+        y: 0.0,
+        z: 0.0,
+    })
+    .await
+    .unwrap();
+    {
+        let guard = shared.lock_engine();
+        assert_eq!(guard.arbiter.owner(), doso_core::ControlOwner::Grpc);
+        assert_eq!(guard.arbiter.owner_id(), "legacy-walk@grpc");
+        assert!((guard.walk_command().vx - 0.6).abs() < 1e-6);
+    }
+
+    // 2. Expiring that lease zeroes walk_command on next tick.
+    {
+        let mut guard = shared.lock_engine();
+        let exp = guard.arbiter.lease_expires_us();
+        guard.tick_200hz(exp + 5_000);
+        assert_eq!(guard.arbiter.owner(), doso_core::ControlOwner::None);
+        assert!(guard.walk_command().vx.abs() < 1e-6);
+    }
+
+    // 3. When another gRPC principal holds the exclusive lease, non-zero legacy walk() is rejected,
+    //    while zero-velocity stop walk(0,0,0) remains allowed.
+    let lease = ctrl
+        .acquire_control(rpc::AcquireControlRequest {
+            client_id: "operator-g20".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(lease.accepted);
+    let err = ctrl
+        .walk(rpc::Vector3 {
+            x: 0.5,
+            y: 0.0,
+            z: 0.0,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+    ctrl.walk(rpc::Vector3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    })
+    .await
+    .expect("zero-velocity stop must always be permitted");
 }

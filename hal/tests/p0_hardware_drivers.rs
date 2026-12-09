@@ -519,8 +519,8 @@ fn unreachable_check_edges(sm: &mut YunZhuoModeStateMachine) {
 #[test]
 fn can_startup_sequence_frame_count_and_order_match_thunder_dart() {
     let frames = build_can_startup_frames().unwrap();
-    // 16 disable(false) + 16 disable(true) + 16 set_run_mode(Control) + 4 set_cantimeout_us(4, 500_000) + 3*16 set_reporting(true) = 100
-    assert_eq!(frames.len(), 100);
+    // 16 disable(false) + 16 disable(true) + 16 set_run_mode(Control) + 16 set_cantimeout_us(1..=4, 500_000) + 3*16 set_reporting(true) = 112
+    assert_eq!(frames.len(), 112);
 
     let mut cursor = 0usize;
     for leg in LegId::ALL {
@@ -556,12 +556,16 @@ fn can_startup_sequence_frame_count_and_order_match_thunder_dart() {
         }
     }
     for leg in LegId::ALL {
-        assert_eq!(frames[cursor].leg, leg);
-        assert_eq!(
-            frames[cursor].frame,
-            RsEvent::set_cantimeout_us(4, 500_000).encode().unwrap()
-        );
-        cursor += 1;
+        for can_id in 1..=4 {
+            assert_eq!(frames[cursor].leg, leg);
+            assert_eq!(
+                frames[cursor].frame,
+                RsEvent::set_cantimeout_us(can_id, 500_000)
+                    .encode()
+                    .unwrap()
+            );
+            cursor += 1;
+        }
     }
     for _ in 0..3 {
         for leg in LegId::ALL {
@@ -575,7 +579,7 @@ fn can_startup_sequence_frame_count_and_order_match_thunder_dart() {
             }
         }
     }
-    assert_eq!(cursor, 100);
+    assert_eq!(cursor, 112);
 }
 
 #[test]
@@ -586,9 +590,9 @@ fn verified_disable_vbus_polling_fault_decode_and_set_zero_gates() {
     assert!(passive.motor_disable_confirmed());
     assert!(passive.calibrate_set_zero().is_err());
 
-    // Active mode (`tx_enabled = true`) emits all 100 startup frames
+    // Active mode (`tx_enabled = true`) emits all 112 startup frames
     let (mut core, startup) = SocketCanCore::new(true).unwrap();
-    assert_eq!(startup.len(), 100);
+    assert_eq!(startup.len(), 112);
     assert!(core.motor_disable_confirmed());
 
     // Bring all 16 motors online in reset status (0), verify calibrate_set_zero succeeds while disabled
@@ -777,12 +781,12 @@ fn imu_serial_state_staleness_and_linux_js_event_mapper() {
     assert_eq!(imu_state.push_chunk(&wire[25..], 100_000), 1);
     assert!(imu_state.sample(250_000).online);
     assert!(
-        imu_state.sample(900_000).online,
-        "must stay online within 1000ms tolerance"
+        imu_state.sample(350_000).online,
+        "must stay online within 300ms tolerance"
     );
     assert!(
-        !imu_state.sample(1_100_001).online,
-        "must go offline past 1000ms"
+        !imu_state.sample(400_001).online,
+        "must go offline past 300ms"
     );
 
     // Verify 8-byte Linux js_event parsing and Xbox pad mapping
@@ -989,8 +993,8 @@ fn socketcan_core_encode_mit_cmd_by_leg_respects_safety_gates() {
 }
 
 #[test]
-fn maintenance_frame_buf_holds_worst_case_20_frames_without_heap_alloc() {
-    assert_eq!(MAX_MAINTENANCE_FRAMES_PER_TICK, NUM_JOINTS + 4);
+fn maintenance_frame_buf_holds_worst_case_24_frames_without_heap_alloc() {
+    assert_eq!(MAX_MAINTENANCE_FRAMES_PER_TICK, NUM_JOINTS + 8);
     let mut buf = MaintenanceFrameBuf::new();
     assert!(buf.is_empty());
 
@@ -1254,12 +1258,13 @@ fn type21_overvoltage_survives_interleaved_type2_and_clears_after_hold_or_clear_
         data1: [0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x04],
     }
     .to_can_frame();
-    core.ingest_rx_frame(LegId::Fr, clean_type2, 120_000);
+    // Clean Type-2 feedback within the 80ms hold window (> 50ms 10-frame streak) keeps fault_bits active.
+    core.ingest_rx_frame(LegId::Fr, clean_type2, 160_000);
     assert_eq!(core.joints()[idx].fault_bits, ROBSTRIDE_FAULT_OVERVOLTAGE);
     assert_eq!(core.joints()[idx].error_bits, 0x40);
 
-    // Clean Type-2 feedback strictly after the 40ms hold window (< SafetyGate 150ms debounce) clears fault_bits and folded error_bits.
-    core.ingest_rx_frame(LegId::Fr, clean_type2, 150_000);
+    // Clean Type-2 feedback strictly after the 80ms hold window (< SafetyGate 150ms debounce) clears fault_bits and folded error_bits.
+    core.ingest_rx_frame(LegId::Fr, clean_type2, 190_000);
     assert_eq!(core.joints()[idx].fault_bits, 0);
     assert_eq!(core.joints()[idx].error_bits, 0);
 
@@ -1357,10 +1362,10 @@ fn imu_disconnect_rides_through_stale_budget_and_xbox_lt_keeps_full_scale() {
         .collect();
     assert_eq!(imu_state.push_chunk(&wire, 100_000), 1);
 
-    // Transient serial disconnect must NOT immediately drop online before 1000ms timeout.
+    // Transient serial disconnect must NOT immediately drop online before 300ms timeout.
     imu_state.mark_disconnected();
     assert!(imu_state.sample(350_000).online);
-    assert!(!imu_state.sample(1_150_000).online);
+    assert!(!imu_state.sample(450_000).online);
 
     // Xbox LT held while pushing stick forward must retain 1.0x scale (no 0.5x throttle).
     let mut mapper = JoystickPadMapper::new();
@@ -1502,26 +1507,26 @@ fn socketcan_preserves_faults_while_enabled_merges_error_bits_and_retries_stale_
     assert!(core.disable_pending());
     core.disable_motors(false).unwrap();
     core.ingest_rx_frame(leg0, make_fault(cid0, ROBSTRIDE_FAULT_OVERVOLTAGE), 510_000);
-    core.ingest_rx_frame(leg0, make_motion(cid0, 0, 0), 530_000); // within 40ms hold -> preserved
+    core.ingest_rx_frame(leg0, make_motion(cid0, 0, 0), 570_000); // within 80ms hold -> preserved
     assert_eq!(
-        core.sample_proprio_step(530_000, |_| {}).joints[0].fault_bits,
+        core.sample_proprio_step(570_000, |_| {}).joints[0].fault_bits,
         ROBSTRIDE_FAULT_OVERVOLTAGE
     );
-    core.ingest_rx_frame(leg0, make_motion(cid0, 0, 0), 560_000); // past 40ms (< 150ms SafetyGate debounce) -> clears
+    core.ingest_rx_frame(leg0, make_motion(cid0, 0, 0), 600_000); // past 80ms (< 150ms SafetyGate debounce) -> clears
     assert_eq!(
-        core.sample_proprio_step(560_000, |_| {}).joints[0].fault_bits,
+        core.sample_proprio_step(600_000, |_| {}).joints[0].fault_bits,
         0
     );
 
     // Explicitly sending Type-21 fault_bits=0 clears synthetic 0x40/0x80 bits immediately.
-    core.ingest_rx_frame(leg0, make_fault(cid0, ROBSTRIDE_FAULT_OVERVOLTAGE), 570_000);
+    core.ingest_rx_frame(leg0, make_fault(cid0, ROBSTRIDE_FAULT_OVERVOLTAGE), 610_000);
     assert_ne!(
-        core.sample_proprio_step(575_000, |_| {}).joints[0].error_bits & 0x40,
+        core.sample_proprio_step(615_000, |_| {}).joints[0].error_bits & 0x40,
         0
     );
-    core.ingest_rx_frame(leg0, make_fault(cid0, 0), 580_000);
+    core.ingest_rx_frame(leg0, make_fault(cid0, 0), 620_000);
     assert_eq!(
-        core.sample_proprio_step(585_000, |_| {}).joints[0].error_bits & 0xC0,
+        core.sample_proprio_step(625_000, |_| {}).joints[0].error_bits & 0xC0,
         0
     );
 
@@ -1611,4 +1616,80 @@ fn sbus_safety_switch_filter_rejects_glitches_and_confirms_after_3_frames() {
             assert!(!h_sup && !r_sup && !req.h && req.red);
         }
     }
+
+    // Symmetric H rising-edge debounce: 2 frames of H=true must remain suppressed (false) until frame 3.
+    for frame in 1..=3 {
+        let mut rise = YunZhuoState {
+            healthy: true,
+            h: true,
+            red: false,
+            ..YunZhuoState::default()
+        };
+        let (h_sup, _) = filter.apply(&mut rise);
+        if frame < 3 {
+            assert!(
+                h_sup && !rise.h,
+                "H rising frame {frame} must stay debounced"
+            );
+        } else {
+            assert!(!h_sup && rise.h, "H rising frame 3 must confirm");
+        }
+    }
+
+    // Transient unhealthy (0x08 failsafe) frame must NOT reset an active RED rising streak.
+    let mut red1 = YunZhuoState {
+        healthy: true,
+        h: true,
+        red: true,
+        ..YunZhuoState::default()
+    };
+    assert_eq!(filter.apply(&mut red1), (false, true));
+    assert!(!red1.red);
+    let mut fs_gap = YunZhuoState {
+        healthy: false,
+        h: true,
+        red: false,
+        ..YunZhuoState::default()
+    };
+    let _ = filter.apply(&mut fs_gap);
+    let mut red2 = red1;
+    red2.red = true;
+    assert_eq!(filter.apply(&mut red2), (false, true));
+    assert!(!red2.red);
+    let mut red3 = red1;
+    red3.red = true;
+    assert_eq!(filter.apply(&mut red3), (false, false));
+    assert!(red3.red, "RED streak must survive transient !healthy gap");
+
+    // 1-frame L1/L2/R1/R2 glitch is suppressed, 2nd frame confirms.
+    let mut btn_glitch = YunZhuoState {
+        healthy: true,
+        h: true,
+        l1: true,
+        l2: true,
+        r1: true,
+        r2: true,
+        ..YunZhuoState::default()
+    };
+    let _ = filter.apply(&mut btn_glitch);
+    assert!(!btn_glitch.l1 && !btn_glitch.l2 && !btn_glitch.r1 && !btn_glitch.r2);
+    let mut btn_confirm = YunZhuoState {
+        healthy: true,
+        h: true,
+        l1: true,
+        l2: true,
+        r1: true,
+        r2: true,
+        ..YunZhuoState::default()
+    };
+    let _ = filter.apply(&mut btn_confirm);
+    assert!(btn_confirm.l1 && btn_confirm.l2 && btn_confirm.r1 && btn_confirm.r2);
+
+    // Reserved high bits in SBUS flags byte (frame[23] & 0xF0 != 0) must be rejected.
+    let mut raw_sbus = [0u8; 25];
+    raw_sbus[0] = 0x0F;
+    raw_sbus[24] = 0x00;
+    assert!(doso_hal::yunzhuo::decode_standard_sbus_frame(&raw_sbus).is_some());
+    raw_sbus[23] = 0x10;
+    assert!(doso_hal::yunzhuo::decode_standard_sbus_frame(&raw_sbus).is_none());
 }

@@ -1,7 +1,8 @@
 [Unit]
 Description=DOSO Unified Single-Process Rust Brainstem Runtime
 After=network.target brainstem-can.service doso-realtime-tune.service
-Wants=network.target brainstem-can.service doso-realtime-tune.service
+Requires=brainstem-can.service
+Wants=network.target doso-realtime-tune.service
 Conflicts=brainstem.service brainstem-dds-bridge.service
 OnFailure=doso-brainstem-watchdog.service
 StartLimitIntervalSec=180
@@ -17,11 +18,13 @@ EnvironmentFile=-/etc/doso/brainstem.env
 ExecStart=/opt/doso/current/bin/doso-brainstem
 Restart=on-failure
 RestartSec=2s
-TimeoutStartSec=25s
-TimeoutStopSec=15s
+TimeoutStartSec=60s
+TimeoutStopSec=25s
+WatchdogSec=10s
 KillSignal=SIGTERM
-# Keep process affinity unrestricted across all board CPUs so `doso-brainstem` pins ONLY
-# `doso-rt-loop` (SCHED_FIFO 80) to `DOSO_RT_CPUS` and leaves remaining online cores for aux threads.
+# Explicitly override /etc/systemd/system.conf.d/10-domain-b-default.conf (CPUAffinity=0 1 2 3)
+# so `doso-rt-loop` (SCHED_FIFO 80) can pin to isolated RT cores `4 5` while aux threads use `0..3`.
+CPUAffinity=0 1 2 3 4 5
 Nice=-20
 LimitMEMLOCK=infinity
 LimitRTPRIO=95

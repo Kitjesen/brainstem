@@ -682,6 +682,7 @@ async fn handle_remote_delegation(
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let snap = guard.set_remote_stick_delegation(req.enabled, req.ttl_ms, now);
+        state.shared.publish_read_cache_from_guard(&guard, now);
         let st = guard.status_snapshot(now);
         let jump = guard.jump_status(now);
         remote_state_json(snap, &st, &jump)
@@ -719,6 +720,7 @@ async fn handle_handstand(
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         guard.set_handstand_cmd(req.enabled).map(|()| {
+            state.shared.publish_read_cache_from_guard(&guard, now);
             let st = guard.status_snapshot(now);
             serde_json::json!({
                 "ok": true,
@@ -795,10 +797,13 @@ async fn handle_broadjump_trigger(
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         match guard.trigger_broadjump(req.dx, req.dy, now) {
-            Ok(bj) => (
-                StatusCode::OK,
-                serde_json::json!({ "ok": true, "broadjump": bj }).to_string(),
-            ),
+            Ok(bj) => {
+                state.shared.publish_read_cache_from_guard(&guard, now);
+                (
+                    StatusCode::OK,
+                    serde_json::json!({ "ok": true, "broadjump": bj }).to_string(),
+                )
+            }
             Err(e) => {
                 let bj = guard.broadjump_status(now);
                 (
@@ -836,6 +841,7 @@ async fn handle_switch_profile(
     };
     let _persist_guard = state.persist_lock.lock().await;
     let (code, payload, persist_info) = {
+        let now = state.shared.now_us();
         let mut guard = state
             .shared
             .engine
@@ -843,6 +849,7 @@ async fn handle_switch_profile(
             .unwrap_or_else(|p| p.into_inner());
         match guard.switch_profile(&req.target) {
             Ok(active_after) => {
+                state.shared.publish_read_cache_from_guard(&guard, now);
                 let slots_snapshot: BTreeMap<String, String> = guard
                     .policies
                     .slots()
@@ -947,14 +954,17 @@ async fn handle_jump_arm(
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         match guard.set_jump_armed(req.armed, now) {
-            Ok(jump) => (
-                StatusCode::OK,
-                serde_json::json!({
-                    "ok": true,
-                    "jump": jump,
-                })
-                .to_string(),
-            ),
+            Ok(jump) => {
+                state.shared.publish_read_cache_from_guard(&guard, now);
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "ok": true,
+                        "jump": jump,
+                    })
+                    .to_string(),
+                )
+            }
             Err(e) => {
                 let jump = guard.jump_status(now);
                 (
@@ -991,6 +1001,7 @@ async fn handle_jump_trigger(
             .unwrap_or_else(|p| p.into_inner());
         match guard.trigger_jump(now, true) {
             Ok(policy) => {
+                state.shared.publish_read_cache_from_guard(&guard, now);
                 let jump = guard.jump_status(now);
                 (
                     StatusCode::OK,
@@ -1532,6 +1543,7 @@ async fn handle_push_policy(
                             .iter()
                             .map(|(k, v)| (k.clone(), v.clone()))
                             .collect();
+                        state.shared.publish_read_cache_from_guard(&guard, now);
                         drop(guard);
                         PushInMemoryOutcome::Applied(Box::new(PushAppliedState {
                             report,
@@ -1612,6 +1624,7 @@ async fn handle_push_policy(
                         None => guard.recovery.clear_policy(),
                     }
                     guard.sync_height_spec();
+                    shared.publish_read_cache_from_guard(&guard, now);
                     extra
                 }
             };
@@ -1726,6 +1739,7 @@ async fn handle_rollback_policy(
     };
     let _persist_guard = state.persist_lock.lock().await;
     let (restored, active_after, slots_snapshot, previous_slots_snapshot) = {
+        let now = state.shared.now_us();
         let mut guard = state
             .shared
             .engine
@@ -1733,6 +1747,7 @@ async fn handle_rollback_policy(
             .unwrap_or_else(|p| p.into_inner());
         match guard.rollback_slot(&req.slot) {
             Ok(restored) => {
+                state.shared.publish_read_cache_from_guard(&guard, now);
                 let active_after = guard.policies.active_name().to_string();
                 let slots_snapshot: BTreeMap<String, String> = guard
                     .policies

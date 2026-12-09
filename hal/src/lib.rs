@@ -26,8 +26,11 @@ pub use serial_imu::{
 pub use socketcan::{
     build_all_set_zero_frames, build_can_startup_frames, build_leg_set_zero_frames,
     partition_mit_cmd_by_leg, BenchCanBus, BenchMotorNode, LegCanBatch, MaintenanceFrameBuf,
-    RawCanBus, SocketCanCore, MAX_MAINTENANCE_FRAMES_PER_TICK, MOTORS_PER_LEG, RX_MMSG_BATCH,
+    RawCanBus, SocketCanCore, MAX_MAINTENANCE_FRAMES_PER_TICK, MOTORS_PER_LEG,
+    MOTOR_CAN_TIMEOUT_US, OV_FRESH_VBUS_MAX_AGE_US, OV_RECOVERY_FRESH_VBUS_MAX_AGE_US,
+    OV_REENABLE_VBUS_GATE_V, RX_MMSG_BATCH, TYPE21_FAULT_HOLD_US, VBUS_HIGH_POLL_THRESHOLD_V,
     VBUS_LOW_POLL_INTERVAL_US, VBUS_LOW_POLL_THRESHOLD_V, VBUS_POLL_INTERVAL_US,
+    WHEEL_CAN_TIMEOUT_US,
 };
 #[cfg(target_os = "linux")]
 pub use socketcan::{SocketCanHal, SocketCanRawBus};

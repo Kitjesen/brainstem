@@ -90,6 +90,10 @@ impl ControlArbiter {
         self.owner == ControlOwner::Grpc && now_us < self.lease_expires_us
     }
 
+    pub fn lease_expires_us(&self) -> u64 {
+        self.lease_expires_us
+    }
+
     pub fn lease_remaining_ms(&self, now_us: u64) -> u32 {
         if !self.grpc_lease_active(now_us) {
             return 0;

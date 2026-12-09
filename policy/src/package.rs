@@ -343,9 +343,7 @@ impl PolicyRegistry {
             .get(slot)
             .is_some_and(|cur| cur == &self.active_locomotion);
         self.slots.insert(slot.to_string(), prev.clone());
-        if prev_is_loco
-            && (was_active_slot || self.slots.values().all(|v| v != &self.active_locomotion))
-        {
+        if prev_is_loco && was_active_slot {
             self.active_locomotion = prev.clone();
         }
         if let Some(pkg) = self.packages.get_mut(&prev) {
