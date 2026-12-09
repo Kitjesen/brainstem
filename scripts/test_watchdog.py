@@ -388,6 +388,105 @@ class TestBrainstemWatchdogOtaMutex(unittest.TestCase):
             planned = can_up.inspect_and_plan(("can0",), {}, check_only=False)
             self.assertTrue(any("restart-ms" in " ".join(cmd) for cmd in planned))
 
+    def test_periodic_poll_recovers_stalled_ch340_usb_and_respects_cooldown_without_touching_root_hub(self) -> None:
+        found = find_bash()
+        self.assertIsNotNone(found, "bash must be available")
+        assert found is not None
+        bash, mode = found
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            fake_bin = root / "bin_shim"
+            fake_bin.mkdir()
+
+            # Fake journalctl emitting persistent CH340 EIO error.
+            journal_log = root / "journal.txt"
+            journal_log.write_text(
+                "WARN hal::remote_input: Failed to open YunZhuo serial port /dev/yunzhuo: Input/output error (os error 5)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            jctl = fake_bin / "journalctl"
+            jctl.write_text(
+                f'#!/usr/bin/env bash\ncat "{to_posix_path(journal_log, bash, mode)}"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            jctl.chmod(jctl.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            # Fake sysfs hierarchy: /sys/class/tty/ttyUSB0/device -> .../1-1.2/1-1.2:1.0
+            usb_dev = root / "sys_usb" / "1-1.2"
+            usb_iface = usb_dev / "1-1.2:1.0"
+            usb_iface.mkdir(parents=True)
+            (usb_dev / "idVendor").write_text("1a86\n", encoding="utf-8", newline="\n")
+            (usb_dev / "idProduct").write_text("7523\n", encoding="utf-8", newline="\n")
+            auth_file = usb_dev / "authorized"
+            auth_file.write_text("1\n", encoding="utf-8", newline="\n")
+
+            sysfs_tty = root / "sys_tty"
+            (sysfs_tty / "ttyUSB0").mkdir(parents=True)
+            fake_dev = root / "dev"
+            fake_dev.mkdir()
+            tty_node = fake_dev / "ttyUSB0"
+            tty_node.write_text("", encoding="utf-8")
+            yunzhuo_link = fake_dev / "yunzhuo"
+
+            subprocess.run(
+                [
+                    bash,
+                    "-c",
+                    'ln -sfn "$1" "$2" && ln -sfn "$3" "$4"',
+                    "_",
+                    to_posix_path(usb_iface, bash, mode),
+                    to_posix_path(sysfs_tty / "ttyUSB0" / "device", bash, mode),
+                    to_posix_path(tty_node, bash, mode),
+                    to_posix_path(yunzhuo_link, bash, mode),
+                ],
+                check=True,
+            )
+
+            stamp_file = root / "usb-reset.ts"
+            env = os.environ.copy()
+            shim_posix = to_posix_path(fake_bin, bash, mode)
+            env["PATH"] = f"{shim_posix}:{env.get('PATH', '')}" if os.name != "nt" else f"{fake_bin};{env.get('PATH', '')}"
+            env.update(
+                {
+                    "DOSO_BRAINSTEM_WATCHDOG_ON_FAILURE": "0",
+                    "DOSO_BRAINSTEM_WATCHDOG_SKIP_SYSTEMCTL": "1",
+                    "DOSO_OTA_LOCK_FILE": to_posix_path(root / "no-lock", bash, mode),
+                    "DOSO_REMOTE_PORT": to_posix_path(yunzhuo_link, bash, mode),
+                    "DOSO_SYSFS_TTY_ROOT": to_posix_path(sysfs_tty, bash, mode),
+                    "DOSO_YUNZHUO_USB_RESET_STAMP": to_posix_path(stamp_file, bash, mode),
+                    "DOSO_YUNZHUO_USB_RESET_COOLDOWN_SEC": "60",
+                }
+            )
+
+            # First periodic poll: EIO active -> toggles authorized 0 -> 1 and writes cooldown stamp.
+            res1 = subprocess.run([bash, to_posix_path(WATCHDOG_SH, bash, mode)], env=env, capture_output=True, text=True)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertIn("re-enumerating USB adapter", res1.stderr)
+            self.assertIn("re-authorized", res1.stderr)
+            self.assertEqual(auth_file.read_text(encoding="utf-8").strip(), "1")
+            self.assertTrue(stamp_file.exists())
+
+            # Second immediate poll: blocked by cooldown.
+            res2 = subprocess.run([bash, to_posix_path(WATCHDOG_SH, bash, mode)], env=env, capture_output=True, text=True)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertIn("USB reset in cooldown", res2.stderr)
+
+            # Once serial opens after EIO, recovery is skipped even after cooldown cleared.
+            stamp_file.unlink()
+            journal_log.write_text(
+                "WARN hal::remote_input: Failed to open YunZhuo serial port /dev/yunzhuo: Input/output error (os error 5)\n"
+                "INFO hal::remote_input: YunZhuo serial port opened: /dev/yunzhuo\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            res3 = subprocess.run([bash, to_posix_path(WATCHDOG_SH, bash, mode)], env=env, capture_output=True, text=True)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            self.assertNotIn("re-enumerating USB adapter", res3.stderr)
+            self.assertFalse(stamp_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

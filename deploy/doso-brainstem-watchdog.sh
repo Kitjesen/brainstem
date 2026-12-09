@@ -32,6 +32,11 @@ SKIP_SYSTEMCTL="${DOSO_BRAINSTEM_WATCHDOG_SKIP_SYSTEMCTL:-0}"
 REQUIRE_SAFE="${DOSO_BRAINSTEM_WATCHDOG_REQUIRE_SAFE:-1}"
 CAN_UP_SCRIPT="${DOSO_CAN_UP_SCRIPT:-/opt/doso/libexec/can-up.py}"
 SKIP_CAN_CHECK="${DOSO_BRAINSTEM_WATCHDOG_SKIP_CAN_CHECK:-0}"
+YUNZHUO_PORT="${DOSO_REMOTE_PORT:-/dev/yunzhuo}"
+USB_RESET_STAMP="${DOSO_YUNZHUO_USB_RESET_STAMP:-/run/doso-yunzhuo-usb-reset.ts}"
+USB_RESET_COOLDOWN_SEC="${DOSO_YUNZHUO_USB_RESET_COOLDOWN_SEC:-60}"
+SKIP_USB_RECOVER="${DOSO_BRAINSTEM_WATCHDOG_SKIP_USB_RECOVER:-0}"
+SYSFS_TTY_ROOT="${DOSO_SYSFS_TTY_ROOT:-/sys/class/tty}"
 
 log_msg() {
     local msg="$1"
@@ -131,10 +136,90 @@ else:
     log_msg "Ignoring stale OTA lockfile $OTA_LOCK_FILE (jobId=$job_id component=$comp phase=$phase age=${age}s >= ttl=${OTA_LOCK_STALE_SEC}s)"
 }
 
+maybe_recover_stalled_yunzhuo_usb() {
+    if [ "$SKIP_USB_RECOVER" = "1" ]; then
+        return 0
+    fi
+    if [ "$SKIP_SYSTEMCTL" != "1" ]; then
+        if ! command -v systemctl >/dev/null 2>&1 || ! systemctl is-active --quiet "$UNIT_NAME" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    if [ ! -e "$YUNZHUO_PORT" ] || ! command -v journalctl >/dev/null 2>&1; then
+        return 0
+    fi
+
+    local recent_log last_state
+    recent_log="$(journalctl -u "$UNIT_NAME" --since "30 seconds ago" --no-pager 2>/dev/null || true)"
+    last_state="$(printf '%s\n' "$recent_log" | awk '
+        /YunZhuo serial port opened/ { state="ok" }
+        /Failed to open YunZhuo serial port.*(os error 5|Input\/output error)/ { state="eio" }
+        END { print state }
+    ')"
+    if [ "$last_state" != "eio" ]; then
+        return 0
+    fi
+
+    local now_s last_ts=0
+    now_s="$(date +%s)"
+    if [ -f "$USB_RESET_STAMP" ]; then
+        read -r last_ts < "$USB_RESET_STAMP" || last_ts=0
+        last_ts="${last_ts:-0}"
+    fi
+    if [ "$last_ts" -gt 0 ] && [ $((now_s - last_ts)) -lt "$USB_RESET_COOLDOWN_SEC" ]; then
+        log_msg "YunZhuo USB reset in cooldown (${USB_RESET_COOLDOWN_SEC}s); skipping"
+        return 0
+    fi
+
+    local resolved tty_name cur_dir usb_dir="" vid="" pid="" depth=0
+    resolved="$(readlink -f "$YUNZHUO_PORT" 2>/dev/null || true)"
+    tty_name="$(basename "$resolved")"
+    if [ -z "$tty_name" ] || [ ! -e "$SYSFS_TTY_ROOT/$tty_name/device" ]; then
+        return 0
+    fi
+
+    cur_dir="$(readlink -f "$SYSFS_TTY_ROOT/$tty_name/device" 2>/dev/null || true)"
+    while [ -n "$cur_dir" ] && [ "$cur_dir" != "/" ] && [ "$depth" -lt 6 ]; do
+        if [ -r "$cur_dir/idVendor" ] && [ -r "$cur_dir/idProduct" ] && [ -w "$cur_dir/authorized" ]; then
+            vid="$(tr -d '[:space:]' < "$cur_dir/idVendor" | tr 'A-Z' 'a-z')"
+            pid="$(tr -d '[:space:]' < "$cur_dir/idProduct" | tr 'A-Z' 'a-z')"
+            case "$vid" in
+                1a86|0403|10c4|067b)
+                    usb_dir="$cur_dir"
+                    break
+                    ;;
+                1d6b)
+                    # Never de-authorize a Linux Foundation USB root hub.
+                    break
+                    ;;
+            esac
+        fi
+        cur_dir="$(dirname "$cur_dir")"
+        depth=$((depth + 1))
+    done
+
+    if [ -z "$usb_dir" ]; then
+        log_msg "YunZhuo EIO detected on $YUNZHUO_PORT but no writable USB-UART authorized node found"
+        return 0
+    fi
+
+    local stamp_parent
+    stamp_parent="$(dirname "$USB_RESET_STAMP")"
+    mkdir -p "$stamp_parent" 2>/dev/null || true
+    printf '%s\n' "$now_s" > "${USB_RESET_STAMP}.tmp.$$" && mv -f "${USB_RESET_STAMP}.tmp.$$" "$USB_RESET_STAMP"
+
+    log_msg "YunZhuo serial port stalled with EIO; re-enumerating USB adapter at $usb_dir (${vid}:${pid}) without restarting $UNIT_NAME"
+    printf '0\n' > "$usb_dir/authorized"
+    sleep 0.3
+    printf '1\n' > "$usb_dir/authorized"
+    log_msg "YunZhuo USB adapter re-authorized at $usb_dir"
+}
+
 # 0. Yield cleanly whenever doso-ota is actively installing/verifying/rolling back.
 check_ota_lock
 
 if [ "$ON_FAILURE" != "1" ]; then
+    maybe_recover_stalled_yunzhuo_usb || true
     log_msg "Skipping rollback on periodic poll (ON_FAILURE=$ON_FAILURE)"
     exit 0
 fi

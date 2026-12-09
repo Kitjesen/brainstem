@@ -136,30 +136,36 @@ else
 fi
 
 match="SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"${vid}\", ATTRS{idProduct}==\"${pid}\""
+usb_match="SUBSYSTEM==\"usb\", ATTR{idVendor}==\"${vid}\", ATTR{idProduct}==\"${pid}\""
 if [[ $serial_unique -eq 1 ]]; then
   match+=", ATTRS{serial}==\"${serial}\""
+  usb_match+=", ATTR{serial}==\"${serial}\""
 elif [[ -n "$usb_port" ]]; then
   echo "Notice: serial '${serial:-empty}' is blank/generic/duplicated; pinning by physical USB port KERNELS==\"${usb_port}\"."
   match+=", KERNELS==\"${usb_port}\""
+  usb_match+=", KERNEL==\"${usb_port}\""
 else
   echo "Refusing to write non-unique udev rule for $selected (no unique serial and no USB port)." >&2
   exit 1
 fi
 rule="${match}, MODE=\"0660\", GROUP=\"dialout\", SYMLINK+=\"${SYMLINK_NAME}\""
+usb_rule="${usb_match}, MODE=\"0660\", GROUP=\"dialout\", ATTR{power/control}=\"on\" # doso-usb-reset:${SYMLINK_NAME}"
 
 echo "Selected: $selected"
 echo "Rule:     $rule"
+echo "USB Rule: $usb_rule"
 [[ $DRY_RUN -eq 1 ]] && exit 0
 [[ "$(id -u)" -eq 0 ]] || { echo "Run with sudo to write $RULES_FILE." >&2; exit 1; }
 
 touch "$RULES_FILE"
-if grep -v "SYMLINK+=\"${SYMLINK_NAME}\"" "$RULES_FILE" | grep -Fq "$match"; then
+if grep -v "SYMLINK+=\"${SYMLINK_NAME}\"" "$RULES_FILE" | grep -v "# doso-usb-reset:${SYMLINK_NAME}" | grep -Fq "$match"; then
   echo "Refusing to alias /dev/${SYMLINK_NAME} onto a device already matched in $RULES_FILE ($match)." >&2
   exit 1
 fi
-grep -v "SYMLINK+=\"${SYMLINK_NAME}\"" "$RULES_FILE" > "${RULES_FILE}.tmp" || true
-printf "%s\n" "$rule" >> "${RULES_FILE}.tmp"
+grep -v "SYMLINK+=\"${SYMLINK_NAME}\"" "$RULES_FILE" | grep -v "# doso-usb-reset:${SYMLINK_NAME}" > "${RULES_FILE}.tmp" || true
+printf "%s\n%s\n" "$rule" "$usb_rule" >> "${RULES_FILE}.tmp"
 mv "${RULES_FILE}.tmp" "$RULES_FILE"
 udevadm control --reload-rules
 udevadm trigger --subsystem-match=tty
+udevadm trigger --action=change --subsystem-match=usb --attr-match="idVendor=${vid}" --attr-match="idProduct=${pid}" || true
 echo "Done: ls -l /dev/${SYMLINK_NAME}"

@@ -9,3 +9,5 @@
 
 # YunZhuo SBUS receiver USB-UART bridge (fill exact ATTRS{serial}!)
 # SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", ATTRS{serial}=="REPLACE_WITH_YUNZHUO_SERIAL", MODE="0660", GROUP="dialout", SYMLINK+="yunzhuo"
+# Grant dialout write access on the parent USB device node so Brainstem can self-recover CH340 EP0 STALL via USBDEVFS_RESET without root:
+# SUBSYSTEM=="usb", ATTR{idVendor}=="1a86", ATTR{idProduct}=="7523", MODE="0660", GROUP="dialout", ATTR{power/control}="on"

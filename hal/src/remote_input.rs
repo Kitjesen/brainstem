@@ -946,6 +946,165 @@ mod linux_reader {
 
     const PROBE_SWITCH_TIMEOUT: Duration = Duration::from_millis(450);
     const SERIAL_SILENCE_REOPEN_TIMEOUT: Duration = Duration::from_millis(2_000);
+    /// Brief settle window between closing a USB-UART fd and reopening it so CH340/CH341
+    /// firmware does not hit EP0 STALL (`-32` / `EIO`) on back-to-back close/open cycles.
+    const SERIAL_REOPEN_COOLDOWN: Duration = Duration::from_millis(150);
+    /// Consecutive `EIO` (`os error 5`) open failures before issuing `USBDEVFS_RESET` (~1.5s).
+    const EIO_STREAK_FOR_USB_RESET: u32 = 3;
+    /// Minimum spacing between automatic `USBDEVFS_RESET` attempts on the same serial port.
+    const USB_RESET_COOLDOWN: Duration = Duration::from_secs(8);
+    /// Settle duration after `USBDEVFS_RESET` while the kernel re-enumerates `ttyUSB*`.
+    const POST_USB_RESET_SETTLE: Duration = Duration::from_millis(350);
+    /// Linux `<linux/usbdevice_fs.h>` `_IO('U', 20)` ioctl number (identical on x86_64/aarch64).
+    const USBDEVFS_RESET: libc::c_ulong = 0x5514;
+
+    #[derive(Debug, Clone)]
+    struct UsbEioResetTracker {
+        eio_streak: u32,
+        last_reset_at: Option<Instant>,
+        threshold: u32,
+        cooldown: Duration,
+    }
+
+    impl UsbEioResetTracker {
+        fn new(threshold: u32, cooldown: Duration) -> Self {
+            Self {
+                eio_streak: 0,
+                last_reset_at: None,
+                threshold: threshold.max(1),
+                cooldown,
+            }
+        }
+
+        fn reset_streak(&mut self) {
+            self.eio_streak = 0;
+        }
+
+        fn is_usb_stall_errno(errno: Option<i32>) -> bool {
+            matches!(
+                errno,
+                Some(libc::EIO) | Some(libc::EPIPE) | Some(libc::ETIMEDOUT)
+            )
+        }
+
+        fn record_open_error(&mut self, errno: Option<i32>, now: Instant) -> bool {
+            if !Self::is_usb_stall_errno(errno) {
+                self.eio_streak = 0;
+                return false;
+            }
+            self.eio_streak = self.eio_streak.saturating_add(1);
+            if self.eio_streak < self.threshold {
+                return false;
+            }
+            if let Some(prev) = self.last_reset_at {
+                if now.saturating_duration_since(prev) < self.cooldown {
+                    return false;
+                }
+            }
+            self.last_reset_at = Some(now);
+            self.eio_streak = 0;
+            true
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct UsbBusDev {
+        busnum: u32,
+        devnum: u32,
+        vendor: String,
+        product: String,
+    }
+
+    impl UsbBusDev {
+        fn dev_node_path(&self) -> String {
+            format!("/dev/bus/usb/{:03}/{:03}", self.busnum, self.devnum)
+        }
+    }
+
+    /// Walks up from a TTY sysfs `device` directory to locate the owning USB leaf device
+    /// (requiring `busnum`, `devnum`, `idVendor`, and `idProduct` so root hubs are never matched).
+    fn find_usb_bus_dev_in_sysfs(start_dir: &Path) -> Option<UsbBusDev> {
+        let mut cur: Option<&Path> = Some(start_dir);
+        for _ in 0..8 {
+            let dir = cur?;
+            let bus_path = dir.join("busnum");
+            let dev_path = dir.join("devnum");
+            let vid_path = dir.join("idVendor");
+            let pid_path = dir.join("idProduct");
+            if bus_path.is_file() && dev_path.is_file() && vid_path.is_file() && pid_path.is_file()
+            {
+                let busnum = std::fs::read_to_string(&bus_path)
+                    .ok()?
+                    .trim()
+                    .parse::<u32>()
+                    .ok()?;
+                let devnum = std::fs::read_to_string(&dev_path)
+                    .ok()?
+                    .trim()
+                    .parse::<u32>()
+                    .ok()?;
+                let vendor = std::fs::read_to_string(&vid_path).ok()?.trim().to_string();
+                let product = std::fs::read_to_string(&pid_path).ok()?.trim().to_string();
+                // Reject USB root hubs (1d6b:*) and invalid bus/dev numbers.
+                if (1..=999).contains(&busnum)
+                    && (1..=999).contains(&devnum)
+                    && !vendor.is_empty()
+                    && !product.is_empty()
+                    && !vendor.eq_ignore_ascii_case("1d6b")
+                {
+                    return Some(UsbBusDev {
+                        busnum,
+                        devnum,
+                        vendor,
+                        product,
+                    });
+                }
+                return None;
+            }
+            cur = dir.parent();
+        }
+        None
+    }
+
+    fn resolve_tty_usb_bus_dev(port_path: &str) -> Option<UsbBusDev> {
+        let canonical = std::fs::canonicalize(port_path).ok()?;
+        let tty_name = canonical.file_name()?.to_str()?;
+        if !tty_name.starts_with("ttyUSB") && !tty_name.starts_with("ttyACM") {
+            return None;
+        }
+        let sys_device = std::fs::canonicalize(format!("/sys/class/tty/{tty_name}/device")).ok()?;
+        find_usb_bus_dev_in_sysfs(&sys_device)
+    }
+
+    fn try_usb_reset_tty_device(port_path: &str) -> std::io::Result<String> {
+        let usb = resolve_tty_usb_bus_dev(port_path).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("cannot resolve USB bus/dev for {port_path}"),
+            )
+        })?;
+        let dev_node = usb.dev_node_path();
+        let c_path = CString::new(dev_node.as_str()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "USB path contains NUL")
+        })?;
+        unsafe {
+            let fd = libc::open(c_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let rc = libc::ioctl(fd, USBDEVFS_RESET as _, 0 as libc::c_int);
+            let err = if rc < 0 {
+                Some(std::io::Error::last_os_error())
+            } else {
+                None
+            };
+            libc::close(fd);
+            if let Some(e) = err {
+                return Err(e);
+            }
+        }
+        Ok(format!("{dev_node} ({}:{})", usb.vendor, usb.product))
+    }
 
     fn fd_dev_ino(fd: i32) -> Option<(u64, u64)> {
         if fd < 0 {
@@ -1467,6 +1626,9 @@ mod linux_reader {
             let mut last_hotplug_scan = Instant::now() - Duration::from_secs(1);
             let mut last_serial_err: Option<String> = None;
             let mut last_serial_rx_on_fd: Option<Instant> = None;
+            let mut last_serial_close: Option<Instant> = None;
+            let mut usb_eio_tracker =
+                UsbEioResetTracker::new(EIO_STREAK_FOR_USB_RESET, USB_RESET_COOLDOWN);
 
             let mut serial_buf = [0u8; 512];
             let mut js_buf = [0u8; LinuxJsEvent::SIZE * 32];
@@ -1487,13 +1649,17 @@ mod linux_reader {
                                     "serial stream silent >2s after active RX"
                                 };
                                 last_serial_rx_on_fd = None;
+                                last_serial_close = Some(Instant::now());
                                 Self::close_serial_and_log(&mut serial_fd, port, reason, &shared);
                             }
                         }
                     }
-                    if serial_fd < 0 {
+                    let reopen_ready = last_serial_close
+                        .is_none_or(|closed_at| closed_at.elapsed() >= SERIAL_REOPEN_COOLDOWN);
+                    if serial_fd < 0 && reopen_ready {
                         if let Some(ref port) = serial_port {
                             if !Path::new(port).exists() {
+                                usb_eio_tracker.reset_streak();
                                 let msg = format!("{port} not found");
                                 if last_serial_err.as_deref() != Some(msg.as_str()) {
                                     tracing::warn!(
@@ -1513,6 +1679,8 @@ mod linux_reader {
                                     Ok(fd) => {
                                         serial_fd = fd;
                                         last_serial_rx_on_fd = None;
+                                        last_serial_close = None;
+                                        usb_eio_tracker.reset_streak();
                                         probe.reset_for_mode(preferred_mode);
                                         last_serial_err = None;
                                         tracing::info!(
@@ -1531,6 +1699,7 @@ mod linux_reader {
                                         }
                                     }
                                     Err(err) => {
+                                        let errno = err.raw_os_error();
                                         let msg = format!("open failed: {err}");
                                         if last_serial_err.as_deref() != Some(msg.as_str()) {
                                             tracing::warn!(
@@ -1546,6 +1715,33 @@ mod linux_reader {
                                                     .unwrap_or_else(|p| p.into_inner());
                                                 guard.live_status.serial_open = false;
                                                 guard.live_status.last_error = Some(msg);
+                                            }
+                                        }
+                                        if usb_eio_tracker.record_open_error(errno, Instant::now())
+                                        {
+                                            match try_usb_reset_tty_device(port) {
+                                                Ok(usb_desc) => {
+                                                    tracing::warn!(
+                                                        port = %port,
+                                                        usb = %usb_desc,
+                                                        "YunZhuo serial hit consecutive EIO (USB EP0 stall); issued USBDEVFS_RESET for software self-recovery"
+                                                    );
+                                                    last_serial_err = None;
+                                                    let settle_start = Instant::now();
+                                                    while !stop.load(Ordering::Relaxed)
+                                                        && settle_start.elapsed()
+                                                            < POST_USB_RESET_SETTLE
+                                                    {
+                                                        thread::sleep(Duration::from_millis(25));
+                                                    }
+                                                }
+                                                Err(reset_err) => {
+                                                    tracing::warn!(
+                                                        port = %port,
+                                                        error = %reset_err,
+                                                        "YunZhuo USBDEVFS_RESET failed (grant dialout write access on /dev/bus/usb via setup-udev.sh)"
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -1593,6 +1789,7 @@ mod linux_reader {
                     let port_label = serial_port.as_deref().unwrap_or("/dev/yunzhuo");
                     if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
                         last_serial_rx_on_fd = None;
+                        last_serial_close = Some(Instant::now());
                         Self::close_serial_and_log(
                             &mut serial_fd,
                             port_label,
@@ -1627,6 +1824,7 @@ mod linux_reader {
                                     {
                                         preferred_mode = SerialMode::Subs115200_8N1;
                                         last_serial_rx_on_fd = None;
+                                        last_serial_close = Some(Instant::now());
                                         Self::close_serial_and_log(
                                             &mut serial_fd,
                                             port_label,
@@ -1642,6 +1840,7 @@ mod linux_reader {
                                 }
                             } else if n == 0 {
                                 last_serial_rx_on_fd = None;
+                                last_serial_close = Some(Instant::now());
                                 Self::close_serial_and_log(
                                     &mut serial_fd,
                                     port_label,
@@ -1659,6 +1858,7 @@ mod linux_reader {
                                     break;
                                 }
                                 last_serial_rx_on_fd = None;
+                                last_serial_close = Some(Instant::now());
                                 Self::close_serial_and_log(
                                     &mut serial_fd,
                                     port_label,
@@ -2256,6 +2456,74 @@ mod linux_reader {
                 assert_eq!(g.yunzhuo_pad.h_enabled, Some(false));
                 assert!(g.yunzhuo_pad.damp_btn);
             }
+        }
+
+        #[test]
+        fn usb_eio_reset_tracker_requires_streak_and_respects_cooldown() {
+            let t0 = Instant::now();
+            let mut tracker = UsbEioResetTracker::new(3, Duration::from_secs(8));
+
+            assert!(!tracker.record_open_error(Some(libc::EIO), t0));
+            assert!(!tracker.record_open_error(Some(libc::EIO), t0 + Duration::from_millis(500)));
+            assert!(
+                tracker.record_open_error(Some(libc::EIO), t0 + Duration::from_secs(1)),
+                "3rd consecutive EIO must trigger USBDEVFS_RESET"
+            );
+
+            // Within 8s cooldown, even 3 more EIOs must not spam resets.
+            for step in 1..=4 {
+                assert!(!tracker.record_open_error(
+                    Some(libc::EIO),
+                    t0 + Duration::from_secs(1) + Duration::from_millis(step * 500)
+                ));
+            }
+
+            // Non-stall error (e.g. ENOENT / EACCES) resets the streak.
+            assert!(!tracker.record_open_error(Some(libc::ENOENT), t0 + Duration::from_secs(10)));
+            assert!(!tracker.record_open_error(Some(libc::EIO), t0 + Duration::from_secs(11)));
+            assert!(!tracker.record_open_error(Some(libc::EIO), t0 + Duration::from_secs(12)));
+            assert!(
+                tracker.record_open_error(Some(libc::EIO), t0 + Duration::from_secs(13)),
+                "after cooldown + fresh 3-EIO streak, reset fires again"
+            );
+        }
+
+        #[test]
+        fn find_usb_bus_dev_in_sysfs_walks_up_and_skips_root_hubs() {
+            let unique = format!(
+                "doso_sysfs_test_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            );
+            let root = std::env::temp_dir().join(unique);
+            let iface = root.join("usb1/1-2/1-2.1/1-2.1:1.0/ttyUSB1");
+            let dev = root.join("usb1/1-2/1-2.1");
+            let root_hub = root.join("usb1");
+            std::fs::create_dir_all(&iface).unwrap();
+
+            // Root hub (1d6b:0002) must be rejected when leaf device has no busnum/devnum yet.
+            std::fs::write(root_hub.join("busnum"), "1\n").unwrap();
+            std::fs::write(root_hub.join("devnum"), "1\n").unwrap();
+            std::fs::write(root_hub.join("idVendor"), "1d6b\n").unwrap();
+            std::fs::write(root_hub.join("idProduct"), "0002\n").unwrap();
+            assert_eq!(find_usb_bus_dev_in_sysfs(&iface), None);
+
+            // Leaf CH340 device (1a86:7523) on bus 1, dev 16 resolves cleanly.
+            std::fs::write(dev.join("busnum"), "1\n").unwrap();
+            std::fs::write(dev.join("devnum"), "16\n").unwrap();
+            std::fs::write(dev.join("idVendor"), "1a86\n").unwrap();
+            std::fs::write(dev.join("idProduct"), "7523\n").unwrap();
+            let resolved = find_usb_bus_dev_in_sysfs(&iface).expect("CH340 sysfs node");
+            assert_eq!(resolved.busnum, 1);
+            assert_eq!(resolved.devnum, 16);
+            assert_eq!(resolved.vendor, "1a86");
+            assert_eq!(resolved.product, "7523");
+            assert_eq!(resolved.dev_node_path(), "/dev/bus/usb/001/016");
+
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }

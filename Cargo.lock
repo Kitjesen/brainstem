@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "doso-brain"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "anyhow",
  "doso-core",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "doso-brainstem"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "anyhow",
  "axum",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "doso-cli"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -781,14 +781,14 @@ dependencies = [
 
 [[package]]
 name = "doso-core"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "doso-hal"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "anyhow",
  "doso-core",
@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "doso-policy"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "anyhow",
  "doso-core",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "doso-safety"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "anyhow",
  "doso-core",
