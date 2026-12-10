@@ -31,19 +31,22 @@ action_decode:
   scale_per_group: [0.125, 0.25, 0.25, 5.0]
   raw_clip: [-100.0, 100.0]
   max_abs_raw_guard: 25.0
-  lower_limits: [-0.41, -3.14, 0.0, -0.41, -3.14, -3.14, -0.41, -3.14, -6.28, -0.41, -3.14, 0.0, -37.699112, -37.699112, -37.699112, -37.699112]
-  upper_limits: [0.41, 3.14, 3.14, 0.41, 3.14, 0.0, 0.41, 3.14, 0.0, 0.41, 3.14, 6.28, 37.699112, 37.699112, 37.699112, 37.699112]
+  lower_limits: [-0.41, -3.14, 0.0, -0.41, -3.14, -3.14, -0.41, -3.14, -5.55, -0.41, -3.14, 0.0, -37.699112, -37.699112, -37.699112, -37.699112]
+  upper_limits: [0.41, 3.14, 3.14, 0.41, 3.14, 0.0, 0.41, 3.14, 0.0, 0.41, 3.14, 5.55, 37.699112, 37.699112, 37.699112, 37.699112]
   force_zero_wheel_on_stop: false
   zero_command_wheel_history: false
 gains:
   kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
   kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
-  stand_kd: { hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 5.0 }
+  stand_kp: { hip: 240.0, thigh: 260.0, calf: 260.0 }
+  stand_kd: { hip: 9.5, thigh: 10.0, calf: 10.0, wheel: 5.0 }
 command_limits:
   vx_max: 1.0
+  vx_reverse_max: 1.0
   vy_max: 0.6
   yaw_max: 1.0
   high_vx_max: 2.2
+  high_vx_reverse_max: 1.4
   high_vy_max: 1.0
   high_yaw_max: 1.7
   forward_min: 0.0

@@ -103,11 +103,14 @@ impl BrainEngine {
             }
             if !seamless_height {
                 let entry_pose = self.last_commanded_pose.discard_wheels();
+                let (entry_kp, entry_kd) = self.capture_walk_entry_gains();
                 if let Some(pkg) = self.policies.active_mut() {
                     pkg.reset();
                     pkg.seed_previous_target(entry_pose);
                 }
                 self.walk_entry_pose = entry_pose;
+                self.walk_entry_kp = entry_kp;
+                self.walk_entry_kd = entry_kd;
                 self.walk_entry_frame = 0;
                 self.ramped_walk_cmd = WalkCommand::default();
                 self.walk_vx_zero_pause_ticks = 0;
@@ -145,18 +148,30 @@ impl BrainEngine {
         } else {
             0.0
         };
+        let is_elbow_bwd_brake =
+            self.active_policy_is_all_elbow() && cur_vx < -1e-6 && tgt_vx > cur_vx;
+        let vx_decel_max = if is_elbow_bwd_brake {
+            WALK_ELBOW_BWD_DECEL_MAX_MPS2
+        } else {
+            WALK_VX_DECEL_MAX_MPS2
+        };
+        let vx_low_instant = if is_elbow_bwd_brake {
+            0.12
+        } else {
+            WALK_VX_LOW_SPEED_INSTANT_MPS
+        };
         let next_vx = if self.walk_vx_zero_pause_ticks > 0 {
             self.walk_vx_entered_high_reversal = false;
-            if tgt_vx.abs() <= WALK_VX_LOW_SPEED_INSTANT_MPS {
+            if tgt_vx.abs() <= vx_low_instant {
                 self.walk_vx_zero_pause_ticks = 0;
                 tgt_vx
             } else {
                 self.walk_vx_zero_pause_ticks -= 1;
                 0.0
             }
-        } else if cur_vx.abs() <= WALK_VX_LOW_SPEED_INSTANT_MPS
-            && tgt_vx.abs() <= WALK_VX_LOW_SPEED_INSTANT_MPS
-            && (tgt_vx - cur_vx).abs() <= WALK_VX_LOW_SPEED_INSTANT_MPS
+        } else if cur_vx.abs() <= vx_low_instant
+            && tgt_vx.abs() <= vx_low_instant
+            && (tgt_vx - cur_vx).abs() <= vx_low_instant
         {
             self.walk_vx_entered_high_reversal = false;
             tgt_vx
@@ -164,7 +179,7 @@ impl BrainEngine {
             if cur_vx.abs() > WALK_VX_REVERSAL_PAUSE_ENTRY_MPS {
                 self.walk_vx_entered_high_reversal = true;
             }
-            let a_decel = WALK_VX_DECEL_MAX_MPS2 * WALK_VX_REVERSAL_SCALE;
+            let a_decel = vx_decel_max * WALK_VX_REVERSAL_SCALE;
             let step = a_decel * dt;
             if cur_vx.abs() <= step + 1e-9 {
                 if self.walk_vx_entered_high_reversal {
@@ -185,7 +200,7 @@ impl BrainEngine {
             }
         } else if tgt_vx.abs() < cur_vx.abs() {
             self.walk_vx_entered_high_reversal = false;
-            let step = WALK_VX_DECEL_MAX_MPS2 * dt;
+            let step = vx_decel_max * dt;
             if (cur_vx - tgt_vx).abs() <= step + 1e-9 {
                 tgt_vx
             } else {
@@ -285,6 +300,15 @@ impl BrainEngine {
         (vx_base * scale, vy_base * scale, yaw_max)
     }
 
+    pub(super) fn effective_vx_reverse_limit(
+        &self,
+        lim: CommandLimitsSpec,
+        mode: SpeedMode,
+    ) -> f64 {
+        let scale = self.speed_scale.clamp(MIN_SPEED_SCALE, MAX_SPEED_SCALE);
+        lim.effective_vx_reverse_max(mode == SpeedMode::High) * scale
+    }
+
     pub(super) fn effective_yaw_limit(
         &self,
         lim: CommandLimitsSpec,
@@ -335,6 +359,7 @@ impl BrainEngine {
     pub(super) fn clamp_walk_for_mode(&self, cmd: WalkCommand, mode: SpeedMode) -> WalkCommand {
         let lim = self.active_command_limits();
         let (vx_lim, vy_lim, yaw_lim) = self.effective_walk_limits(lim, mode, self.handstand_cmd);
+        let vx_rev_lim = self.effective_vx_reverse_limit(lim, mode);
         let clean = |v: f64| {
             if v == 0.0 {
                 0.0
@@ -343,7 +368,7 @@ impl BrainEngine {
             }
         };
         WalkCommand {
-            vx: clean(cmd.vx.clamp(-vx_lim, vx_lim)),
+            vx: clean(cmd.vx.clamp(-vx_rev_lim, vx_lim)),
             vy: clean(cmd.vy.clamp(-vy_lim, vy_lim)),
             yaw: clean(cmd.yaw.clamp(-yaw_lim, yaw_lim)),
         }

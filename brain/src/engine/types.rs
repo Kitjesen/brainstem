@@ -72,6 +72,7 @@ pub(super) const OV_DEFERRED_STABLE_GYRO_MAX_RAD_S: f64 = 0.25;
 
 /// Constant Walking deceleration & reversal slew bounds.
 pub(super) const WALK_VX_DECEL_MAX_MPS2: f64 = 4.0;
+pub(super) const WALK_ELBOW_BWD_DECEL_MAX_MPS2: f64 = 2.0;
 pub(super) const WALK_VX_ACCEL_MAX_MPS2: f64 = 5.0;
 pub(super) const WALK_VX_LOW_SPEED_INSTANT_MPS: f64 = 0.50;
 pub(super) const WALK_VX_REVERSAL_SCALE: f64 = 0.85;

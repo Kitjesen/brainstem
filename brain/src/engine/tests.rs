@@ -6950,4 +6950,190 @@ command_limits:
         assert!((engine.set_speed_scale(2.5) - 1.00).abs() < 1e-6);
         assert!((engine.set_speed_scale(f64::NAN) - 1.00).abs() < 1e-6);
     }
+
+    #[test]
+    fn all_elbow_fast_flip_high_stand_gains_smooth_walk_entry_and_bwd_guards() {
+        use crate::stance_transition::{is_all_elbow_pose, E_POSE, X_POSE};
+        let pkg_dir = repo_root().join("models/packages");
+        let flat = LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_flat_v1_0_0")).unwrap();
+        let elbow =
+            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_elbow_v0_6_5")).unwrap();
+
+        // 1. Verify thunder_elbow_v0_6_5 manifest carries conservative elevated stand gains (240/260, 9.5/10),
+        //    +-5.55 rear calf limits, and asymmetric Normal [-1.0, 1.0] / High [-1.4, 2.2] velocity limits.
+        let m = elbow.graph.manifest();
+        assert!((m.gains.stand_kp[0] - 240.0).abs() < 1e-6);
+        assert!((m.gains.stand_kp[8] - 260.0).abs() < 1e-6);
+        assert!((m.gains.stand_kd[8] - 10.0).abs() < 1e-6);
+        assert!((m.gains.stand_kd[12] - 5.0).abs() < 1e-6);
+        assert!((m.action_decode.lower_limits[8] - (-5.55)).abs() < 1e-6);
+        assert!((m.action_decode.upper_limits[11] - 5.55).abs() < 1e-6);
+        assert!((m.command_limits.vx_max - 1.0).abs() < 1e-6);
+        assert!((m.command_limits.effective_vx_reverse_max(false) - 1.0).abs() < 1e-6);
+        assert!((m.command_limits.effective_limits(true).0 - 2.2).abs() < 1e-6);
+        assert!((m.command_limits.effective_vx_reverse_max(true) - 1.4).abs() < 1e-6);
+
+        let mut engine = BrainEngine::new(
+            Box::new(doso_hal::SimHal::new(false)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine.register_policy(flat, Some("flat")).unwrap();
+        engine.register_policy(elbow, Some("elbow")).unwrap();
+        engine.switch_profile("flat").unwrap();
+
+        let pose_proprio = |t_us: u64, q12: &[f64; 12]| {
+            let mut p = standing_proprio(t_us, 54.0, 30.0);
+            for (i, &q) in q12.iter().enumerate() {
+                p.joints[i].q = q;
+            }
+            p
+        };
+
+        let mut now_us = 1_000_000u64;
+        engine.step_with_inputs(
+            pose_proprio(now_us, &X_POSE),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.enable_motors().unwrap();
+        engine.fsm = FsmState::Standing;
+        engine.last_commanded_pose = JointVec16([
+            X_POSE[0], X_POSE[1], X_POSE[2], X_POSE[3], X_POSE[4], X_POSE[5], X_POSE[6], X_POSE[7],
+            X_POSE[8], X_POSE[9], X_POSE[10], X_POSE[11], 0.0, 0.0, 0.0, 0.0,
+        ]);
+
+        // 2. Fast X -> Elbow StanceFlip completes in ~1.32s (~264 ticks @ 200Hz), holding stand_kp=260
+        //    and gravity-compensated RR_calf (slightly > -4.44 so zero rear sag).
+        engine.switch_profile("elbow").unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        let mut ticks_200hz = 0usize;
+        for _ in 0..400 {
+            now_us += 5_000;
+            ticks_200hz += 1;
+            let q_track: [f64; 12] = std::array::from_fn(|k| engine.last_commanded_pose.0[k]);
+            let is_50 = (now_us / 5_000).is_multiple_of(4);
+            engine.step_with_inputs(
+                pose_proprio(now_us, &q_track),
+                doso_core::RemotePadState::default(),
+                now_us,
+                is_50,
+            );
+            assert!(engine.safety.latched_fault().is_none());
+            if engine.fsm == FsmState::Standing {
+                break;
+            }
+        }
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert!(
+            ticks_200hz <= 300,
+            "fast X->Elbow flip must finish <= 1.5s (300 ticks @ 200Hz), took {ticks_200hz}"
+        );
+        assert!(is_all_elbow_pose(&engine.last_commanded_pose.0));
+        assert!(
+            engine.last_commanded_pose.0[8] > E_POSE[8] + 0.03,
+            "Standing All-Elbow RR_calf must include positive gravity FF above -4.44 (got {})",
+            engine.last_commanded_pose.0[8]
+        );
+        // Step one Standing tick so last_commanded_kp latches stand_kp=260.
+        now_us += 20_000;
+        engine.step_with_inputs(
+            pose_proprio(now_us, &E_POSE),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        assert!((engine.last_commanded_kp.0[8] - 260.0).abs() < 1e-6);
+        assert!((engine.last_commanded_kd.0[8] - 10.0).abs() < 1e-6);
+
+        // 3. Asymmetric backward clamp under Normal (-1.0) and High (-1.4) + smooth kp ramp on Walk entry!
+        engine.set_speed_mode(super::SpeedMode::Normal);
+        engine
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: -3.0,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        assert!((engine.walk_command().vx - (-1.0)).abs() < 1e-6);
+
+        let mut kp_trace = Vec::new();
+        for _ in 0..7 {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                pose_proprio(now_us, &E_POSE),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+            kp_trace.push(engine.last_commanded_kp.0[8]);
+        }
+        assert!(
+            (kp_trace[0] - 260.0).abs() < 1e-6,
+            "walk entry frame 0 must hold stand_kp=260 without step drop, got {:?}",
+            kp_trace
+        );
+        assert!(
+            kp_trace[2] > 120.0 && kp_trace[2] < 245.0,
+            "walk entry frame 2 must smoothly ramp kp, got {:?}",
+            kp_trace
+        );
+        assert!(
+            (kp_trace[5] - 90.0).abs() < 1e-6,
+            "walk entry frame >=5 must settle at infer_kp=90, got {:?}",
+            kp_trace
+        );
+
+        // 4. All-Elbow backward braking (-1.0 -> 0.0) decelerates softly at 2.0 m/s^2 (0.04 m/s per 20ms tick).
+        for _ in 0..15 {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                pose_proprio(now_us, &E_POSE),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+        }
+        assert!((engine.ramped_walk_cmd.vx - (-1.0)).abs() < 1e-6);
+        engine
+            .set_walk_velocity(doso_core::WalkCommand::default())
+            .unwrap();
+        now_us += 20_000;
+        engine.step_with_inputs(
+            pose_proprio(now_us, &E_POSE),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        assert!(
+            (engine.ramped_walk_cmd.vx - (-0.96)).abs() < 1e-6,
+            "All-Elbow backward brake must ramp at 2.0 m/s^2 (-1.0 -> -0.96), got {}",
+            engine.ramped_walk_cmd.vx
+        );
+
+        // 5. High speed mode caps backward strictly at -1.4 m/s and forward at +2.2 m/s,
+        //    and respects robot-wide speed_scale=0.50 -> [-0.7, +1.1].
+        engine.set_speed_mode(super::SpeedMode::High);
+        engine
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: -3.0,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        assert!((engine.walk_command().vx - (-1.4)).abs() < 1e-6);
+        engine.set_speed_scale(0.50);
+        assert!((engine.walk_command().vx - (-0.7)).abs() < 1e-6);
+        engine
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: 3.0,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        assert!((engine.walk_command().vx - 1.1).abs() < 1e-6);
+    }
 }

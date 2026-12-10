@@ -35,6 +35,7 @@ use doso_safety::{SafetyConfig, SafetyGate};
 use crate::gestures::GestureCatalog;
 use crate::handover::BodyHeightController;
 use crate::recovery::{RecoveryRuntime, RecoverySnapshot};
+use crate::stance_transition::is_all_elbow_pose;
 use types::*;
 
 /// Complete, decoupled deterministic Brainstem control engine!
@@ -62,6 +63,8 @@ pub struct BrainEngine {
     handstand_ramped_yaw: f64,
     force_wheel_stop: bool,
     walk_entry_pose: JointVec16,
+    walk_entry_kp: JointVec16,
+    walk_entry_kd: JointVec16,
     walk_entry_frame: usize,
     last_commanded_pose: JointVec16,
     last_commanded_kp: JointVec16,
@@ -144,6 +147,8 @@ impl BrainEngine {
             handstand_ramped_yaw: 0.0,
             force_wheel_stop: false,
             walk_entry_pose: JointVec16(nominal_stand),
+            walk_entry_kp: JointVec16::zero(),
+            walk_entry_kd: JointVec16::zero(),
             walk_entry_frame: 0,
             last_commanded_pose: JointVec16::zero(),
             last_commanded_kp: JointVec16::zero(),
@@ -533,6 +538,33 @@ impl BrainEngine {
         } else {
             (JointVec16::zero(), JointVec16::zero())
         }
+    }
+
+    pub(super) fn active_policy_is_all_elbow(&self) -> bool {
+        self.policies
+            .active()
+            .is_some_and(|p| is_all_elbow_pose(&p.graph.manifest().kinematics.standing_pose))
+    }
+
+    pub(super) fn capture_walk_entry_gains(&self) -> (JointVec16, JointVec16) {
+        let (stand_kp, stand_kd) = self.active_stand_gains();
+        let entry_kp = if self.last_commanded_kp.0[..WHEEL_START_INDEX]
+            .iter()
+            .any(|&k| k > 0.0)
+        {
+            self.last_commanded_kp.discard_wheels()
+        } else {
+            stand_kp
+        };
+        let entry_kd = if self.last_commanded_kd.0[..WHEEL_START_INDEX]
+            .iter()
+            .any(|&k| k > 0.0)
+        {
+            self.last_commanded_kd
+        } else {
+            stand_kd
+        };
+        (entry_kp, entry_kd)
     }
 }
 

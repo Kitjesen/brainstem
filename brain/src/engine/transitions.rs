@@ -10,7 +10,8 @@ use super::BrainEngine;
 use crate::gestures::GesturePose;
 use crate::stance_transition::{
     crosses_rear_knee_branch, is_all_elbow_pose, is_asymmetric_rear_knee_branch, leg12_to_joint16,
-    pitch_from_projected_gravity, StanceDirection, E_POSE, X_POSE, X_SIT_POSE,
+    pitch_from_projected_gravity, static_standing_pose_with_ff, StanceDirection, E_POSE, X_POSE,
+    X_SIT_POSE,
 };
 
 impl BrainEngine {
@@ -149,9 +150,19 @@ impl BrainEngine {
                                 {
                                     match target_after {
                                         WalkBrakeTarget::StandUp => {
-                                            let standing_target =
+                                            let standing_target = if is_all_elbow_pose(
+                                                &kinematics.standing_pose,
+                                            ) {
+                                                let q12: [f64; 12] = std::array::from_fn(|k| {
+                                                    kinematics.standing_pose[k]
+                                                });
+                                                let kp12: [f64; 12] =
+                                                    std::array::from_fn(|k| stand_kp.0[k]);
+                                                static_standing_pose_with_ff(&q12, &kp12)
+                                            } else {
                                                 JointVec16(kinematics.standing_pose)
-                                                    .discard_wheels();
+                                                    .discard_wheels()
+                                            };
                                             if crosses_rear_knee_branch(
                                                 &start.0,
                                                 &standing_target.0,

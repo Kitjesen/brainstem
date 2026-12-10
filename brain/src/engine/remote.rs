@@ -85,8 +85,10 @@ impl BrainEngine {
         let bj_spec = self.active_joystick_jump_spec();
         let (vx_max, vy_max, yaw_max) =
             self.effective_walk_limits(lim, self.speed_mode, self.handstand_cmd);
+        let vx_rev_max = self.effective_vx_reverse_limit(lim, self.speed_mode);
         let pad_vx = if pad.active {
-            shape_signed_command(pad.ly, 0.10, lim.forward_min, vx_max)
+            let axis_max = if pad.ly < 0.0 { vx_rev_max } else { vx_max };
+            shape_signed_command(pad.ly, 0.10, lim.forward_min, axis_max)
         } else {
             0.0
         };
@@ -340,11 +342,14 @@ impl BrainEngine {
                         );
                     } else if self.fsm == FsmState::Standing && self.safety.motor_output_enabled() {
                         let entry_pose = self.last_commanded_pose.discard_wheels();
+                        let (entry_kp, entry_kd) = self.capture_walk_entry_gains();
                         if let Some(pkg) = self.policies.active_mut() {
                             pkg.reset();
                             pkg.seed_previous_target(entry_pose);
                         }
                         self.walk_entry_pose = entry_pose;
+                        self.walk_entry_kp = entry_kp;
+                        self.walk_entry_kd = entry_kd;
                         self.walk_entry_frame = 0;
                         self.walk_cmd = WalkCommand::default();
                         self.ramped_walk_cmd = WalkCommand::default();

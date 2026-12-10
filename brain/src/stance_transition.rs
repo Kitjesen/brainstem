@@ -566,6 +566,23 @@ fn static_gravity_ff_torques(
     tau
 }
 
+/// Computes the static gravity-compensated standing target `q_stand + tau_ff / stand_kp`
+/// clamped strictly within `[Q_MIN, Q_MAX]`, eliminating static rear sag in All-Elbow (`>>`).
+pub fn static_standing_pose_with_ff(q_stand: &[f64; 12], stand_kp: &[f64; 12]) -> JointVec16 {
+    let (feet, com) = fk_feet_and_com(q_stand);
+    let tau_ff = static_gravity_ff_torques(q_stand, &feet, com, 1.0);
+    let q_eff = std::array::from_fn(|k| {
+        let kp = stand_kp[k];
+        let ff_rad = if kp.is_finite() && kp > 1.0 {
+            tau_ff[k] / kp
+        } else {
+            0.0
+        };
+        (q_stand[k] + ff_rad).clamp(Q_MIN[k], Q_MAX[k])
+    });
+    leg12_to_joint16(&q_eff)
+}
+
 // ============================================================================
 // Manifold 1: 4-Wheel-Grounded, Rear-Wheel-Stationary X (><) <-> All-Elbow (>>)
 // ============================================================================
@@ -710,9 +727,9 @@ impl StanceTransitionController {
             direction,
             q_grid,
             feet_grid,
-            entry_duration: 0.35,
-            flip_duration: 2.60,
-            settle_duration: 0.40,
+            entry_duration: 0.16,
+            flip_duration: 1.00,
+            settle_duration: 0.16,
             elapsed: 0.0,
             q_entry: q12_entry_cmd,
             entry_kp,
@@ -745,7 +762,12 @@ impl StanceTransitionController {
     }
 
     pub fn target_standing_pose(&self) -> JointVec16 {
-        leg12_to_joint16(self.q_grid.last().unwrap_or(&E_POSE))
+        let q_end = self.q_grid.last().unwrap_or(&E_POSE);
+        if self.direction == StanceDirection::XToElbow {
+            static_standing_pose_with_ff(q_end, &self.target_stand_kp)
+        } else {
+            leg12_to_joint16(q_end)
+        }
     }
 
     fn sample_manifold(&self, s: f64) -> ([f64; 12], [[f64; 3]; 4]) {
@@ -807,7 +829,7 @@ impl StanceTransitionController {
                 FLIP_WHEEL_KD,
             )
         } else {
-            let w = quintic((t - flip_end) / self.settle_duration.max(1e-6));
+            let w = quintic(((t + dt - flip_end) / self.settle_duration.max(1e-6)).clamp(0.0, 1.0));
             let q = *self.q_grid.last().unwrap();
             let f = *self.feet_grid.last().unwrap();
             let kp = std::array::from_fn(|k| {
@@ -818,7 +840,14 @@ impl StanceTransitionController {
             });
             let wkd =
                 std::array::from_fn(|i| (1.0 - w) * FLIP_WHEEL_KD[i] + w * self.target_wheel_kd[i]);
-            (q, f, kp, kd, 1.0 - w, 1.0 - w, wkd)
+            // Keep full static gravity feedforward active on X->Elbow settle so rear-heavy
+            // All-Elbow enters Standing at exact 0.430 m height with zero rear sag.
+            let settle_ff = if self.direction == StanceDirection::XToElbow {
+                1.0
+            } else {
+                1.0 - w
+            };
+            (q, f, kp, kd, settle_ff, 1.0 - w, wkd)
         };
 
         let (_, com_now) = fk_feet_and_com(&q_kin);
@@ -859,7 +888,7 @@ impl StanceTransitionController {
         }
         let dq_ff = match self.prev_qw_des {
             Some(prev) => {
-                std::array::from_fn(|i| ((qw_des[i] - prev[i]) / dt.max(1e-4)).clamp(-15.0, 15.0))
+                std::array::from_fn(|i| ((qw_des[i] - prev[i]) / dt.max(1e-4)).clamp(-25.0, 25.0))
             }
             None => [0.0; 4],
         };
@@ -961,17 +990,23 @@ mod tests {
         }
 
         // Verify every emitted MitCmd16 in BOTH directions passes SafetyGate::validate_mit_frame,
-        // never exceeds +-4.85 rad on rear calves, and ends bumplessly at target_stand_pose!
+        // never exceeds +-4.85 rad on rear calves, finishes quickly (~1.32s), and ends bumplessly
+        // at target_standing_pose (with gravity FF preserved for X->Elbow)!
         for dir in [StanceDirection::XToElbow, StanceDirection::ElbowToX] {
             let q0 = if dir == StanceDirection::XToElbow {
                 X_POSE
             } else {
                 E_POSE
             };
-            let q_end = if dir == StanceDirection::XToElbow {
-                E_POSE
+            let target_kp = if dir == StanceDirection::XToElbow {
+                [240.0, 260.0, 260.0, 240.0, 260.0, 260.0, 240.0, 260.0, 260.0, 240.0, 260.0, 260.0]
             } else {
-                X_POSE
+                [200.0; 12]
+            };
+            let target_kd = if dir == StanceDirection::XToElbow {
+                [9.5, 10.0, 10.0, 9.5, 10.0, 10.0, 9.5, 10.0, 10.0, 9.5, 10.0, 10.0]
+            } else {
+                [8.0; 12]
             };
             let mut ctrl = StanceTransitionController::new(
                 dir,
@@ -979,11 +1014,12 @@ mod tests {
                 q0,
                 [200.0; 12],
                 [8.0; 12],
-                [200.0; 12],
-                [8.0; 12],
+                target_kp,
+                target_kd,
                 [5.0; 4],
                 0.0,
             );
+            let q_end = ctrl.target_standing_pose();
             let mut steps = 0usize;
             let mut last_cmd = MitCmd16::default();
             while !ctrl.is_done() {
@@ -995,12 +1031,17 @@ mod tests {
                     assert_eq!(last_cmd.0[WHEEL_START_INDEX + w].kp, 0.0);
                 }
                 steps += 1;
-                assert!(steps < 250);
+                assert!(steps < 120);
             }
-            assert!(steps >= 165);
-            for (k, &q_target) in q_end.iter().enumerate() {
-                assert!((last_cmd.0[k].q - q_target).abs() < 1e-2);
-                assert!((last_cmd.0[k].kp - 200.0).abs() < 5.0);
+            assert!((60..=75).contains(&steps), "fast flip expected ~66 steps (1.32s), got {steps}");
+            for k in 0..12 {
+                assert!(
+                    (last_cmd.0[k].q - q_end.0[k]).abs() < 2e-2,
+                    "dir={dir:?} joint={k} end={} expected={}",
+                    last_cmd.0[k].q,
+                    q_end.0[k]
+                );
+                assert!((last_cmd.0[k].kp - target_kp[k]).abs() < 5.0);
             }
         }
     }

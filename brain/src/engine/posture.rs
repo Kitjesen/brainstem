@@ -724,6 +724,8 @@ impl BrainEngine {
             self.height.start_handover(entry_pose, entry_kp, entry_kd);
         }
         self.walk_entry_pose = entry_pose;
+        self.walk_entry_kp = entry_kp.discard_wheels();
+        self.walk_entry_kd = entry_kd;
         self.walk_entry_frame = 0;
         self.walk_cmd = WalkCommand::default();
         self.ramped_walk_cmd = WalkCommand::default();

@@ -829,10 +829,51 @@ impl BrainEngine {
         }
 
         if let Some(blended) = target_opt {
+            let needs_walk_entry_gain_ramp = self.active_policy_is_all_elbow()
+                || self.walk_entry_kp.0[..WHEEL_START_INDEX]
+                    .iter()
+                    .any(|&k| k > 250.0);
             let (mut pose, kp, kd) = if self.height.supported {
                 self.height.apply_handover(blended, infer_kp, infer_kd)
-            } else {
+            } else if !needs_walk_entry_gain_ramp
+                || self.broadjump.active_step.is_some()
+                || self.handstand_cmd
+                || entry_frame >= WALK_ENTRY_BLEND_FRAMES
+            {
                 (blended, infer_kp, infer_kd)
+            } else {
+                let entry_kp = if self.walk_entry_kp.0[..WHEEL_START_INDEX]
+                    .iter()
+                    .any(|&k| k > 0.0)
+                {
+                    self.walk_entry_kp
+                } else {
+                    infer_kp
+                };
+                let entry_kd = if self.walk_entry_kd.0[..WHEEL_START_INDEX]
+                    .iter()
+                    .any(|&k| k > 0.0)
+                {
+                    self.walk_entry_kd
+                } else {
+                    infer_kd
+                };
+                (
+                    blended,
+                    blend_walk_entry(
+                        &entry_kp,
+                        &infer_kp,
+                        entry_frame,
+                        WALK_ENTRY_BLEND_FRAMES,
+                    )
+                    .discard_wheels(),
+                    blend_walk_entry(
+                        &entry_kd,
+                        &infer_kd,
+                        entry_frame,
+                        WALK_ENTRY_BLEND_FRAMES,
+                    ),
+                )
             };
             if let Some(ref b) = bounds_opt {
                 Self::clamp_pose_to_bounds(&mut pose, b);

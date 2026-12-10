@@ -1163,6 +1163,10 @@ fn default_handover_100() -> usize {
 pub struct CommandLimitsSpec {
     #[serde(default = "default_f64_one")]
     pub vx_max: f64,
+    /// Optional asymmetric backward (`vx < 0`) speed ceiling (positive magnitude, m/s) for `SpeedMode::Normal`.
+    /// When omitted, backward speed uses `vx_max` symmetrically.
+    #[serde(default)]
+    pub vx_reverse_max: Option<f64>,
     #[serde(default = "default_f64_one")]
     pub vy_max: f64,
     #[serde(default = "default_f64_one")]
@@ -1171,6 +1175,9 @@ pub struct CommandLimitsSpec {
     /// When omitted, `SpeedMode::High` stays strictly within `vx_max` / `vy_max` / `yaw_max`.
     #[serde(default)]
     pub high_vx_max: Option<f64>,
+    /// Optional asymmetric backward (`vx < 0`) speed ceiling (positive magnitude, m/s) for `SpeedMode::High`.
+    #[serde(default)]
+    pub high_vx_reverse_max: Option<f64>,
     #[serde(default)]
     pub high_vy_max: Option<f64>,
     #[serde(default)]
@@ -1197,6 +1204,25 @@ impl CommandLimitsSpec {
             (self.vx_max, self.vy_max, self.yaw_max)
         }
     }
+
+    /// Returns the positive backward (`vx < 0`) speed ceiling for the selected speed mode,
+    /// clamped never to exceed the forward `vx_max` ceiling.
+    #[inline]
+    pub fn effective_vx_reverse_max(&self, high_speed: bool) -> f64 {
+        let (fwd_max, _, _) = self.effective_limits(high_speed);
+        let raw = if high_speed {
+            self.high_vx_reverse_max
+                .or(self.vx_reverse_max)
+                .unwrap_or(fwd_max)
+        } else {
+            self.vx_reverse_max.unwrap_or(fwd_max)
+        };
+        if raw.is_finite() && raw >= 0.0 {
+            raw.min(fwd_max.max(0.0))
+        } else {
+            fwd_max.max(0.0)
+        }
+    }
 }
 
 fn default_lateral_min() -> f64 {
@@ -1211,9 +1237,11 @@ impl Default for CommandLimitsSpec {
     fn default() -> Self {
         Self {
             vx_max: 1.0,
+            vx_reverse_max: None,
             vy_max: 1.0,
             yaw_max: 1.0,
             high_vx_max: None,
+            high_vx_reverse_max: None,
             high_vy_max: None,
             high_yaw_max: None,
             forward_min: 0.0,

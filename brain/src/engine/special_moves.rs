@@ -270,11 +270,14 @@ impl BrainEngine {
 
         let delay_ticks = if self.fsm == FsmState::Standing {
             let entry_pose = self.last_commanded_pose.discard_wheels();
+            let (entry_kp, entry_kd) = self.capture_walk_entry_gains();
             if let Some(pkg) = self.policies.active_mut() {
                 pkg.reset();
                 pkg.seed_previous_target(entry_pose);
             }
             self.walk_entry_pose = entry_pose;
+            self.walk_entry_kp = entry_kp;
+            self.walk_entry_kd = entry_kd;
             self.walk_entry_frame = 0;
             if !spec.is_rolling_cruise() {
                 self.walk_cmd = WalkCommand::default();
@@ -409,11 +412,14 @@ impl BrainEngine {
             }
             if self.fsm == FsmState::Standing {
                 let entry_pose = self.last_commanded_pose.discard_wheels();
+                let (entry_kp, entry_kd) = self.capture_walk_entry_gains();
                 if let Some(pkg) = self.policies.active_mut() {
                     pkg.reset();
                     pkg.seed_previous_target(entry_pose);
                 }
                 self.walk_entry_pose = entry_pose;
+                self.walk_entry_kp = entry_kp;
+                self.walk_entry_kd = entry_kd;
                 self.walk_entry_frame = 0;
                 self.walk_cmd = WalkCommand::default();
                 self.ramped_walk_cmd = WalkCommand::default();
