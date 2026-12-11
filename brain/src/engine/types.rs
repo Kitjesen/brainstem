@@ -274,6 +274,47 @@ pub(super) const HEIGHT_SIT_STAND_BLEND_COUNTS: usize = 35; // 0.7s blend into s
 pub(super) const JUMP_ARM_TTL_US: u64 = 15_000_000;
 pub(super) const JUMP_REQUIRED_STABLE_TICKS: usize = 25;
 
+/// Post-stand static energy-saving hold (`FsmState::Standing`, non-height mode @ 50Hz):
+/// After 0.5s stationary upright, smoothly engages sagittal gravity FF + hip lateral-squeeze
+/// relaxation + softened leg Kp (locking physical height while cutting copper heat & whine).
+/// Any disturbance or motion command snaps back to full `stand_kp` in 1 tick.
+pub(super) const STANDING_ECO_IDLE_TICKS: usize = 25; // 0.50s @ 50Hz
+pub(super) const STANDING_ECO_RAMP_TICKS: usize = 35; // 0.70s @ 50Hz
+pub(super) const STANDING_ECO_KP_SCALE: f64 = 0.58;
+pub(super) const STANDING_ECO_KD_SCALE: f64 = 0.80;
+pub(super) const STANDING_ECO_KP_MIN_X: f64 = 115.0;
+pub(super) const STANDING_ECO_KP_MIN_ELBOW: f64 = 145.0;
+pub(super) const STANDING_ECO_HIP_RELAX_MAX_RAD: f64 = 0.05;
+pub(super) const STANDING_ECO_IDLE_LEG_DQ_MAX: f64 = 0.15;
+pub(super) const STANDING_ECO_IDLE_GYRO_MAX: f64 = 0.20;
+pub(super) const STANDING_ECO_IDLE_UPRIGHT_COS: f64 = 0.99;
+pub(super) const STANDING_ECO_WAKE_GYRO_MAX: f64 = 0.35;
+pub(super) const STANDING_ECO_WAKE_UPRIGHT_COS: f64 = 0.985;
+pub(super) const STANDING_ECO_WAKE_Q_ERR_RAD: f64 = 0.06;
+
+/// Grounded belly-rest auto-unload (`FsmState::Grounded`, motors enabled @ 50Hz):
+/// After 0.5s stationary on belly, smoothly ramps leg gains down to low-heat idle park
+/// (`kp=15, kd=3`, `< 0.5 W` copper heat) while keeping motors armed for instant `StandUp`.
+pub(super) const GROUNDED_IDLE_UNLOAD_DELAY_TICKS: usize = 25; // 0.50s @ 50Hz
+pub(super) const GROUNDED_IDLE_UNLOAD_RAMP_TICKS: usize = 25; // 0.50s @ 50Hz
+pub(super) const GROUNDED_IDLE_LEG_KP: f64 = 15.0;
+pub(super) const GROUNDED_IDLE_LEG_KD: f64 = 3.0;
+pub(super) const GROUNDED_IDLE_WHEEL_KD: f64 = 2.0;
+pub(super) const GROUNDED_IDLE_DRIFT_CLAMP_RAD: f64 = 0.08;
+pub(super) const GROUNDED_IDLE_WAKE_LEG_DQ_MAX: f64 = 0.40;
+pub(super) const GROUNDED_IDLE_WAKE_GYRO_MAX: f64 = 0.35;
+
+/// Full-RL continuous eco-standing (`FsmState::Standing` & `(0,0,0)` stationary `FsmState::Walking` @ 50Hz):
+/// Runs `09_stand_x_eco` / `10_stand_elbow_eco` closed-loop at 50Hz (+ 200Hz wheel virtual-kp inner loop),
+/// ramping 0..25 (0.50s) from nominal stance into minimal-copper-heat eco stance and pinning frame 25 forever.
+pub(super) const RL_STANDING_HOLD_FRAME: usize = 25;
+pub(super) const RL_STANDING_MIN_UPRIGHT_COS: f64 = 0.65;
+pub(super) const WALKING_ECO_IDLE_TICKS: usize = 75; // 1.50s @ 50Hz stopped at (0,0,0)
+pub(super) const WALKING_ECO_IDLE_WHEEL_MAX_RAD_S: f64 = 0.50;
+pub(super) const WALKING_ECO_IDLE_GYRO_MAX_RAD_S: f64 = 0.25;
+pub(super) const WALKING_ECO_IDLE_UPRIGHT_COS: f64 = 0.94;
+pub(super) const WALKING_ECO_WAKE_UPRIGHT_COS: f64 = 0.85;
+
 pub const MIN_SPEED_SCALE: f64 = 0.10;
 pub const MAX_SPEED_SCALE: f64 = 1.00;
 pub const DEFAULT_SPEED_SCALE: f64 = 1.00;
@@ -550,6 +591,57 @@ pub(super) enum TransitionTask {
         peak_wheel_tau_nm: f64,
         min_upright_cos: f64,
     },
+    RlPosture {
+        policy_name: String,
+        clip_name: String,
+        clip_idx: usize,
+        step: usize,
+        total_policy_steps: usize,
+        target_is_sit: bool,
+        target_is_elbow: bool,
+        target_profile: String,
+        pending_chain_clip: Option<String>,
+        pending_sit_down: bool,
+        in_blend: bool,
+        blend_step: usize,
+        blend_total: usize,
+        blend_entry_pose: JointVec16,
+        blend_entry_kp: JointVec16,
+        blend_entry_kd: JointVec16,
+        blend_target_pose: JointVec16,
+        wheel_q_rel: [f64; 4],
+        prev_wheel_dq: [f64; 4],
+        wheel_q_des: [f64; 4],
+        wheel_virtual_kp: f64,
+        wheel_kd: [f64; 4],
+        infer_err_streak: u8,
+        last_tick_us: u64,
+        last_imu_ts_us: u64,
+        gyro_gravity: [f64; 3],
+        prev_gyro_rad_s: [f64; 3],
+        gyro_low_rate_hold_s: f64,
+    },
+}
+
+/// Active continuous closed-loop RL eco-standing session (`09_stand_x_eco` / `10_stand_elbow_eco`).
+#[derive(Debug, Clone)]
+pub(super) struct RlStandingState {
+    pub(super) policy_name: String,
+    pub(super) clip_name: String,
+    pub(super) clip_idx: usize,
+    pub(super) step: usize,
+    pub(super) hold_frame: usize,
+    pub(super) wheel_q_rel: [f64; 4],
+    pub(super) prev_wheel_dq: [f64; 4],
+    pub(super) wheel_q_des: [f64; 4],
+    pub(super) wheel_virtual_kp: f64,
+    pub(super) wheel_kd: [f64; 4],
+    pub(super) infer_err_streak: u8,
+    pub(super) last_tick_us: u64,
+    pub(super) last_imu_ts_us: u64,
+    pub(super) gyro_gravity: [f64; 3],
+    pub(super) prev_gyro_rad_s: [f64; 3],
+    pub(super) gyro_low_rate_hold_s: f64,
 }
 
 pub(super) const JUMP_TRACE_CAPACITY: usize = 1200;

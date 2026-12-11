@@ -102,7 +102,7 @@ impl BrainEngine {
                 self.last_active_mit = None;
             }
             if !seamless_height {
-                let entry_pose = self.last_commanded_pose.discard_wheels();
+                let entry_pose = self.standing_handover_pose();
                 let (entry_kp, entry_kd) = self.capture_walk_entry_gains();
                 if let Some(pkg) = self.policies.active_mut() {
                     pkg.reset();

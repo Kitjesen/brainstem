@@ -312,6 +312,7 @@ impl BrainEngine {
                                     | TransitionTask::WalkBrakeThen { .. }
                                     | TransitionTask::Gesture(_)
                                     | TransitionTask::StanceFlip { .. }
+                                    | TransitionTask::RlPosture { .. }
                             )
                         )))
             {
@@ -341,7 +342,7 @@ impl BrainEngine {
                             "YunZhuo R2 ignored (active policy has no handstand/broadjump capability)"
                         );
                     } else if self.fsm == FsmState::Standing && self.safety.motor_output_enabled() {
-                        let entry_pose = self.last_commanded_pose.discard_wheels();
+                        let entry_pose = self.standing_handover_pose();
                         let (entry_kp, entry_kd) = self.capture_walk_entry_gains();
                         if let Some(pkg) = self.policies.active_mut() {
                             pkg.reset();

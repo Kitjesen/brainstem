@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
 use anyhow::{bail, Context, Result};
@@ -1318,6 +1319,47 @@ fn default_jump_wheel_kp() -> f64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PostureClipSpec {
+    pub total_policy_steps: usize,
+    #[serde(default = "default_posture_blend_steps")]
+    pub blend_steps: usize,
+    pub ref_joint_pos: Vec<[f64; NUM_JOINTS]>,
+    pub ref_joint_vel: Vec<[f64; NUM_JOINTS]>,
+    #[serde(default)]
+    pub target_is_sit: bool,
+    #[serde(default)]
+    pub target_is_elbow: bool,
+}
+
+fn default_posture_blend_steps() -> usize {
+    15
+}
+fn default_posture_wheel_kp() -> f64 {
+    35.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PostureTransitionsSpec {
+    #[serde(default = "default_ten")]
+    pub num_goal_frames: usize,
+    #[serde(default = "default_jump_stride")]
+    pub goal_frame_stride: usize,
+    #[serde(default = "default_posture_wheel_kp")]
+    pub wheel_virtual_kp: f64,
+    pub clips: BTreeMap<String, PostureClipSpec>,
+}
+
+impl PostureTransitionsSpec {
+    pub fn clip_index(&self, name: &str) -> Option<usize> {
+        self.clips.keys().position(|k| k == name)
+    }
+
+    pub fn clip_by_index(&self, idx: usize) -> Option<(&str, &PostureClipSpec)> {
+        self.clips.iter().nth(idx).map(|(k, v)| (k.as_str(), v))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MotionJumpSpec {
     #[serde(default = "default_ten")]
     pub num_goal_frames: usize,
@@ -1486,6 +1528,8 @@ pub struct CapabilitiesSpec {
     pub climb: Option<ClimbSpec>,
     #[serde(default)]
     pub motion_jump: Option<MotionJumpSpec>,
+    #[serde(default)]
+    pub posture_transitions: Option<PostureTransitionsSpec>,
     #[serde(default)]
     pub joystick_jump: Option<JoystickJumpSpec>,
 }
@@ -1728,8 +1772,23 @@ impl PolicyManifest {
                             inp.tensor
                         );
                     }
-                    ObsTerm::MotionGoalWindow { num_frames }
-                    | ObsTerm::MotionAnchorOriB { num_frames } => {
+                    ObsTerm::MotionGoalWindow { num_frames } => {
+                        if num_frames == 0 {
+                            bail!(
+                                "motion obs term in '{}' requires num_frames >= 1",
+                                inp.tensor
+                            );
+                        }
+                        if self.capabilities.motion_jump.is_none()
+                            && self.capabilities.posture_transitions.is_none()
+                        {
+                            bail!(
+                                "motion_goal_window obs term in '{}' requires capabilities.motion_jump or capabilities.posture_transitions",
+                                inp.tensor
+                            );
+                        }
+                    }
+                    ObsTerm::MotionAnchorOriB { num_frames } => {
                         if num_frames == 0 {
                             bail!(
                                 "motion obs term in '{}' requires num_frames >= 1",
@@ -1738,7 +1797,7 @@ impl PolicyManifest {
                         }
                         if self.capabilities.motion_jump.is_none() {
                             bail!(
-                                "motion obs term in '{}' requires capabilities.motion_jump",
+                                "motion_anchor_ori_b obs term in '{}' requires capabilities.motion_jump",
                                 inp.tensor
                             );
                         }
@@ -1962,6 +2021,38 @@ impl PolicyManifest {
                 bail!("invalid capabilities.joystick_jump bounds");
             }
         }
+        if let Some(pt) = &self.capabilities.posture_transitions {
+            if pt.num_goal_frames == 0 || pt.goal_frame_stride == 0 {
+                bail!("capabilities.posture_transitions requires num_goal_frames and goal_frame_stride >= 1");
+            }
+            if !pt.wheel_virtual_kp.is_finite() || !(0.0..=80.0).contains(&pt.wheel_virtual_kp) {
+                bail!("capabilities.posture_transitions.wheel_virtual_kp out of [0, 80]");
+            }
+            if pt.clips.is_empty() {
+                bail!("capabilities.posture_transitions.clips must be non-empty");
+            }
+            for (cname, clip) in &pt.clips {
+                let n = clip.ref_joint_pos.len();
+                if clip.total_policy_steps == 0 || n == 0 || clip.ref_joint_vel.len() != n {
+                    bail!(
+                        "capabilities.posture_transitions.clips['{cname}'] has invalid lengths (total_steps={}, pos={}, vel={})",
+                        clip.total_policy_steps,
+                        n,
+                        clip.ref_joint_vel.len()
+                    );
+                }
+                for (fi, (pos, vel)) in clip
+                    .ref_joint_pos
+                    .iter()
+                    .zip(clip.ref_joint_vel.iter())
+                    .enumerate()
+                {
+                    if !pos.iter().all(|v| v.is_finite()) || !vel.iter().all(|v| v.is_finite()) {
+                        bail!("capabilities.posture_transitions.clips['{cname}'] non-finite at frame {fi}");
+                    }
+                }
+            }
+        }
         let lim = self.command_limits;
         if !lim.vx_max.is_finite()
             || lim.vx_max <= 0.0
@@ -2028,6 +2119,8 @@ pub struct GoldenCase {
     pub joystick_jump_cmd: [f64; 5],
     #[serde(default)]
     pub motion_frame: Option<u64>,
+    #[serde(default)]
+    pub motion_clip: Option<String>,
     pub q: [f64; NUM_JOINTS],
     pub dq: [f64; NUM_JOINTS],
     #[serde(default = "zero_pose", alias = "joint_tau")]

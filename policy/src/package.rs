@@ -69,6 +69,11 @@ impl LoadedPolicyPackage {
                 .map_or(0.0, |b| b.default_m),
             joint_pos: JointVec16(manifest.kinematics.standing_pose),
             motion_frame: Some(0),
+            motion_clip_idx: manifest
+                .capabilities
+                .posture_transitions
+                .as_ref()
+                .map(|_| 0),
             ..PolicyEvalContext::default()
         };
         let mut warmup_last_us = 0u64;
@@ -133,6 +138,11 @@ impl LoadedPolicyPackage {
         let mut golden_max_abs_err = 0.0_f64;
         graph.reset();
         for (step_idx, case) in suite.steps.iter().enumerate() {
+            let clip_idx = match (&case.motion_clip, &manifest.capabilities.posture_transitions) {
+                (Some(cname), Some(pt)) => pt.clip_index(cname),
+                (None, Some(_)) => Some(0),
+                _ => None,
+            };
             let ctx = PolicyEvalContext {
                 gyro_rad_s: case.gyro_rad_s,
                 accel_m_s2: case.accel_m_s2,
@@ -152,6 +162,7 @@ impl LoadedPolicyPackage {
                 joint_tau: JointVec16(case.tau),
                 force_wheel_stop: false,
                 motion_frame: case.motion_frame,
+                motion_clip_idx: clip_idx,
             };
             let out = graph.step(&ctx, backend)?;
             for (j, &exp_raw) in case.expected_raw_action.iter().enumerate() {

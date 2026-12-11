@@ -8,6 +8,10 @@ use super::types::*;
 use super::BrainEngine;
 use crate::handover::blend_walk_entry;
 use crate::recovery::RecoveryPhase;
+use crate::stance_transition::{
+    is_all_elbow_pose, leg12_to_joint16, static_sagittal_gravity_ff_torques,
+    static_standing_pose_with_ff, E_POSE, Q_MAX, Q_MIN,
+};
 
 impl BrainEngine {
     pub fn tick_200hz(&mut self, now_us: u64) {
@@ -369,6 +373,96 @@ impl BrainEngine {
                 *min_upright_cos = min_upright_cos.min(uc);
             }
         }
+        if let Some(TransitionTask::RlPosture {
+            wheel_q_rel,
+            prev_wheel_dq,
+            last_tick_us,
+            last_imu_ts_us,
+            gyro_gravity,
+            prev_gyro_rad_s,
+            gyro_low_rate_hold_s,
+            ..
+        }) = &mut self.transition_task
+        {
+            let dt_s = if *last_tick_us > 0 {
+                ((now_us.saturating_sub(*last_tick_us)) as f64 * 1e-6).clamp(0.0, 0.02)
+            } else {
+                0.0
+            };
+            *last_tick_us = now_us;
+            if dt_s > 0.0 {
+                for w in 0..4 {
+                    let dq_raw = proprio.joints[WHEEL_START_INDEX + w].dq;
+                    let dq = if dq_raw.is_finite() { dq_raw } else { 0.0 };
+                    wheel_q_rel[w] += 0.5 * (prev_wheel_dq[w] + dq) * dt_s;
+                    prev_wheel_dq[w] = dq;
+                }
+                if proprio.imu.online && proprio.imu.timestamp_us > *last_imu_ts_us {
+                    let imu_dt_s = if *last_imu_ts_us == 0 {
+                        dt_s
+                    } else {
+                        ((proprio.imu.timestamp_us - *last_imu_ts_us) as f64 * 1e-6)
+                            .clamp(0.0, 0.05)
+                    };
+                    let g_now: [f64; 3] = std::array::from_fn(|k| {
+                        let v = proprio.imu.gyro_rad_s[k];
+                        if v.is_finite() {
+                            v
+                        } else {
+                            0.0
+                        }
+                    });
+                    *gyro_gravity = doso_policy::step_gyro_gravity(
+                        *gyro_gravity,
+                        *prev_gyro_rad_s,
+                        g_now,
+                        proprio.imu.projected_gravity,
+                        imu_dt_s,
+                        gyro_low_rate_hold_s,
+                    );
+                    *prev_gyro_rad_s = g_now;
+                    *last_imu_ts_us = proprio.imu.timestamp_us;
+                }
+            }
+        }
+        if let Some(st) = &mut self.rl_standing {
+            let dt_s = if st.last_tick_us > 0 {
+                ((now_us.saturating_sub(st.last_tick_us)) as f64 * 1e-6).clamp(0.0, 0.02)
+            } else {
+                0.0
+            };
+            st.last_tick_us = now_us;
+            if dt_s > 0.0 {
+                for w in 0..4 {
+                    let dq_raw = proprio.joints[WHEEL_START_INDEX + w].dq;
+                    let dq = if dq_raw.is_finite() { dq_raw } else { 0.0 };
+                    st.wheel_q_rel[w] += 0.5 * (st.prev_wheel_dq[w] + dq) * dt_s;
+                    st.prev_wheel_dq[w] = dq;
+                }
+                if proprio.imu.online && proprio.imu.timestamp_us > st.last_imu_ts_us {
+                    let imu_dt_s = if st.last_imu_ts_us == 0 {
+                        dt_s
+                    } else {
+                        ((proprio.imu.timestamp_us - st.last_imu_ts_us) as f64 * 1e-6)
+                            .clamp(0.0, 0.05)
+                    };
+                    let g_now: [f64; 3] = std::array::from_fn(|k| {
+                        let v = proprio.imu.gyro_rad_s[k];
+                        if v.is_finite() { v } else { 0.0 }
+                    });
+                    st.gyro_gravity = doso_policy::step_gyro_gravity(
+                        st.gyro_gravity,
+                        st.prev_gyro_rad_s,
+                        g_now,
+                        proprio.imu.projected_gravity,
+                        imu_dt_s,
+                        &mut st.gyro_low_rate_hold_s,
+                    );
+                    st.prev_gyro_rad_s = g_now;
+                    st.last_imu_ts_us = proprio.imu.timestamp_us;
+                }
+            }
+        }
 
         if !is_policy_tick {
             if self.safety.motor_output_enabled() {
@@ -435,6 +529,65 @@ impl BrainEngine {
                         return;
                     }
                 }
+                if let Some(TransitionTask::RlPosture {
+                    step,
+                    in_blend: false,
+                    wheel_q_rel,
+                    wheel_q_des,
+                    wheel_virtual_kp,
+                    wheel_kd,
+                    ..
+                }) = &self.transition_task
+                {
+                    if *step > 0 {
+                        if let Some((mut cmd, mode)) = self.last_active_mit {
+                            let wheel_q_rel = *wheel_q_rel;
+                            let wheel_q_des = *wheel_q_des;
+                            let wheel_virtual_kp = *wheel_virtual_kp;
+                            let wheel_kd = *wheel_kd;
+                            for w in 0..4 {
+                                let kd_w = wheel_kd[w].max(1e-3);
+                                let dq_cmd = (wheel_virtual_kp * (wheel_q_des[w] - wheel_q_rel[w])
+                                    / kd_w)
+                                    .clamp(-44.0, 44.0);
+                                cmd.0[WHEEL_START_INDEX + w] =
+                                    MitTarget::wheel_vel(dq_cmd, wheel_kd[w]);
+                            }
+                            let leg_bounds = match mode {
+                                MitDispatchMode::Normal { leg_bounds } => leg_bounds,
+                                _ => None,
+                            };
+                            let b_ref = leg_bounds.as_ref().map(|(lo, hi)| (lo, hi));
+                            let _ = self.dispatch_mit_checked(&proprio, now_us, b_ref, &cmd);
+                        }
+                        return;
+                    }
+                }
+                if let Some(st) = &self.rl_standing {
+                    if st.step > 0 {
+                        if let Some((mut cmd, mode)) = self.last_active_mit {
+                            let wheel_q_rel = st.wheel_q_rel;
+                            let wheel_q_des = st.wheel_q_des;
+                            let wheel_virtual_kp = st.wheel_virtual_kp;
+                            let wheel_kd = st.wheel_kd;
+                            for w in 0..4 {
+                                let kd_w = wheel_kd[w].max(1e-3);
+                                let dq_cmd = (wheel_virtual_kp * (wheel_q_des[w] - wheel_q_rel[w])
+                                    / kd_w)
+                                    .clamp(-44.0, 44.0);
+                                cmd.0[WHEEL_START_INDEX + w] =
+                                    MitTarget::wheel_vel(dq_cmd, wheel_kd[w]);
+                            }
+                            let leg_bounds = match mode {
+                                MitDispatchMode::Normal { leg_bounds } => leg_bounds,
+                                _ => None,
+                            };
+                            let b_ref = leg_bounds.as_ref().map(|(lo, hi)| (lo, hi));
+                            let _ = self.dispatch_mit_checked(&proprio, now_us, b_ref, &cmd);
+                        }
+                        return;
+                    }
+                }
                 if let Some((cmd, mode)) = self.last_active_mit {
                     match mode {
                         MitDispatchMode::ProtectiveDamp => {
@@ -478,6 +631,19 @@ impl BrainEngine {
         let (stand_kp, stand_kd) = self.active_stand_gains();
         let (infer_kp, infer_kd) = self.active_infer_gains();
 
+        if self.fsm != FsmState::Standing {
+            self.clear_standing_eco_state();
+        }
+        if self.fsm != FsmState::Standing && self.fsm != FsmState::Walking {
+            self.clear_rl_standing_state();
+        }
+        if self.fsm != FsmState::Walking {
+            self.walking_eco_idle_ticks = 0;
+        }
+        if self.fsm != FsmState::Grounded {
+            self.clear_grounded_eco_state();
+        }
+
         match self.fsm {
             FsmState::Grounded => {
                 if self.safety.motor_output_enabled() {
@@ -487,6 +653,7 @@ impl BrainEngine {
                     {
                         let hold = proprio.positions().discard_wheels();
                         self.grounded_hold_pose = Some(hold);
+                        self.clear_grounded_eco_state();
                         tracing::info!(
                             thigh = format_args!(
                                 "[{:.3},{:.3},{:.3},{:.3}]",
@@ -496,16 +663,71 @@ impl BrainEngine {
                         );
                     }
                     if let Some(hold) = self.grounded_hold_pose {
-                        self.last_commanded_pose = hold;
-                        let cmd = MitCmd16::from_action_and_gains(&hold, &stand_kp, &stand_kd);
+                        let online_full = proprio.online_mask() == 0xFFFF && proprio.imu.online;
+                        let max_leg_dq = proprio.joints[..WHEEL_START_INDEX]
+                            .iter()
+                            .map(|j| if j.dq.is_finite() { j.dq.abs() } else { 99.0 })
+                            .fold(0.0_f64, f64::max);
+                        let max_gyro = proprio
+                            .imu
+                            .gyro_rad_s
+                            .iter()
+                            .map(|&g| if g.is_finite() { g.abs() } else { 99.0 })
+                            .fold(0.0_f64, f64::max);
+                        if !online_full
+                            || max_leg_dq > GROUNDED_IDLE_WAKE_LEG_DQ_MAX
+                            || max_gyro > GROUNDED_IDLE_WAKE_GYRO_MAX
+                        {
+                            self.clear_grounded_eco_state();
+                        } else if Self::is_proprio_stationary(&proprio) {
+                            self.grounded_idle_ticks =
+                                self.grounded_idle_ticks.saturating_add(1);
+                            if self.grounded_idle_ticks >= GROUNDED_IDLE_UNLOAD_DELAY_TICKS {
+                                let step = 1.0 / GROUNDED_IDLE_UNLOAD_RAMP_TICKS as f64;
+                                self.grounded_eco_blend =
+                                    (self.grounded_eco_blend + step).min(1.0);
+                            }
+                        } else if self.grounded_eco_blend == 0.0 {
+                            self.grounded_idle_ticks = 0;
+                        }
+
+                        let u = self.grounded_eco_blend;
+                        let s = u * u * (3.0 - 2.0 * u);
+                        let mut pose = hold;
+                        let mut kp = stand_kp;
+                        let mut kd = stand_kd;
+                        if s > 0.0 {
+                            for k in 0..WHEEL_START_INDEX {
+                                let q_m = proprio.joints[k].q;
+                                let q_settled = if q_m.is_finite() {
+                                    q_m.clamp(
+                                        hold.0[k] - GROUNDED_IDLE_DRIFT_CLAMP_RAD,
+                                        hold.0[k] + GROUNDED_IDLE_DRIFT_CLAMP_RAD,
+                                    )
+                                } else {
+                                    hold.0[k]
+                                };
+                                pose.0[k] = hold.0[k] + s * (q_settled - hold.0[k]);
+                                kp.0[k] = stand_kp.0[k] + s * (GROUNDED_IDLE_LEG_KP - stand_kp.0[k]);
+                                kd.0[k] = stand_kd.0[k] + s * (GROUNDED_IDLE_LEG_KD - stand_kd.0[k]);
+                            }
+                            for w in WHEEL_START_INDEX..NUM_JOINTS {
+                                pose.0[w] = 0.0;
+                                kp.0[w] = 0.0;
+                                kd.0[w] =
+                                    stand_kd.0[w] + s * (GROUNDED_IDLE_WHEEL_KD - stand_kd.0[w]);
+                            }
+                        }
+                        self.last_commanded_pose = pose;
+                        let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
                         let _ = self.dispatch_mit_checked(&proprio, now_us, None, &cmd);
                         self.record_history(
                             now_us,
                             &proprio,
                             prev_action,
-                            hold,
-                            stand_kp,
-                            stand_kd,
+                            pose,
+                            kp,
+                            kd,
                             Vec::new(),
                         );
                     } else {
@@ -521,6 +743,7 @@ impl BrainEngine {
                     }
                 } else {
                     self.last_active_mit = None;
+                    self.clear_grounded_eco_state();
                     if self.grounded_hold_pose.take().is_some() {
                         tracing::info!("Grounded hold released: motor output disabled");
                     }
@@ -593,6 +816,8 @@ impl BrainEngine {
                 && proprio.imu.projected_gravity[2].is_finite()
                 && (-proprio.imu.projected_gravity[2]) >= 0.50);
         if self.height.supported && upright_for_height {
+            self.clear_standing_eco_state();
+            self.clear_rl_standing_state();
             let mut height_step: Option<PolicyStepTarget> = None;
             if let Some(pkg) = self.policies.active_mut() {
                 let manifest = pkg.graph.manifest();
@@ -689,18 +914,272 @@ impl BrainEngine {
             );
             return;
         }
-        let pose = self.last_commanded_pose.discard_wheels();
-        let cmd = MitCmd16::from_action_and_gains(&pose, &stand_kp, &stand_kd);
+        // Full-RL continuous eco-standing (`09_stand_x_eco` / `10_stand_elbow_eco`) when available.
+        if self.rl_standing.is_some() || self.try_enter_rl_standing(proprio) {
+            if self.step_rl_standing_tick(proprio, now_us, prev_action) {
+                return;
+            }
+        }
+
+        let entry_pose = *self
+            .standing_entry_pose
+            .get_or_insert_with(|| self.last_commanded_pose.discard_wheels());
+        let nominal_pose = *self.standing_nominal_pose.get_or_insert_with(|| {
+            if is_all_elbow_pose(&entry_pose.0) {
+                let kp12: [f64; 12] = std::array::from_fn(|k| stand_kp.0[k]);
+                let e_ff = static_standing_pose_with_ff(&E_POSE, &kp12);
+                let already_ff = (0..12).all(|k| (entry_pose.0[k] - e_ff.0[k]).abs() < 0.03);
+                if already_ff {
+                    return leg12_to_joint16(&E_POSE);
+                }
+            }
+            entry_pose
+        });
+
+        let online_full =
+            self.has_proprio && proprio.online_mask() == 0xFFFF && proprio.imu.online;
+        let uc = -proprio.imu.projected_gravity[2];
+        let max_gyro = proprio
+            .imu
+            .gyro_rad_s
+            .iter()
+            .map(|&g| if g.is_finite() { g.abs() } else { 99.0 })
+            .fold(0.0_f64, f64::max);
+        let max_leg_dq = proprio.joints[..WHEEL_START_INDEX]
+            .iter()
+            .map(|j| if j.dq.is_finite() { j.dq.abs() } else { 99.0 })
+            .fold(0.0_f64, f64::max);
+        let max_q_err = (0..WHEEL_START_INDEX)
+            .map(|k| {
+                let qm = proprio.joints[k].q;
+                if qm.is_finite() {
+                    (qm - nominal_pose.0[k]).abs()
+                } else {
+                    99.0
+                }
+            })
+            .fold(0.0_f64, f64::max);
+
+        // 1-tick instant stiff wake-up on tilt, push, angular velocity, or sensor drop.
+        let disturbed = !online_full
+            || !uc.is_finite()
+            || uc < STANDING_ECO_WAKE_UPRIGHT_COS
+            || max_gyro > STANDING_ECO_WAKE_GYRO_MAX
+            || (self.standing_eco_blend > 0.0 && max_q_err > STANDING_ECO_WAKE_Q_ERR_RAD);
+
+        if disturbed {
+            self.standing_eco_idle_ticks = 0;
+            self.standing_eco_blend = 0.0;
+        } else if uc >= STANDING_ECO_IDLE_UPRIGHT_COS
+            && max_gyro <= STANDING_ECO_IDLE_GYRO_MAX
+            && max_leg_dq <= STANDING_ECO_IDLE_LEG_DQ_MAX
+        {
+            self.standing_eco_idle_ticks = self.standing_eco_idle_ticks.saturating_add(1);
+            if self.standing_eco_idle_ticks >= STANDING_ECO_IDLE_TICKS {
+                let step = 1.0 / STANDING_ECO_RAMP_TICKS as f64;
+                self.standing_eco_blend = (self.standing_eco_blend + step).min(1.0);
+            }
+        } else if self.standing_eco_blend == 0.0 {
+            self.standing_eco_idle_ticks = 0;
+        }
+
+        let u = self.standing_eco_blend;
+        let s = u * u * (3.0 - 2.0 * u);
+        let (pose, kp, kd) = if s > 0.0 {
+            let is_elbow = is_all_elbow_pose(&nominal_pose.0);
+            let kp_floor = if is_elbow {
+                STANDING_ECO_KP_MIN_ELBOW
+            } else {
+                STANDING_ECO_KP_MIN_X
+            };
+            let mut q_eq = [0.0; 12];
+            for k in 0..12 {
+                if k % 3 == 0 {
+                    // Gently relax hip lateral-squeeze torque toward settled tire footprint.
+                    let qm = proprio.joints[k].q;
+                    q_eq[k] = if qm.is_finite() {
+                        qm.clamp(
+                            nominal_pose.0[k] - STANDING_ECO_HIP_RELAX_MAX_RAD,
+                            nominal_pose.0[k] + STANDING_ECO_HIP_RELAX_MAX_RAD,
+                        )
+                    } else {
+                        nominal_pose.0[k]
+                    };
+                } else {
+                    q_eq[k] = nominal_pose.0[k];
+                }
+            }
+            let tau_ff = static_sagittal_gravity_ff_torques(&q_eq);
+            let mut cmd_pose = entry_pose;
+            let mut cmd_kp = stand_kp;
+            let mut cmd_kd = stand_kd;
+            for k in 0..WHEEL_START_INDEX {
+                let target_kp = (stand_kp.0[k] * STANDING_ECO_KP_SCALE)
+                    .max(kp_floor)
+                    .min(stand_kp.0[k]);
+                let target_kd = (stand_kd.0[k] * STANDING_ECO_KD_SCALE).min(stand_kd.0[k]);
+                let kp_eff = stand_kp.0[k] + s * (target_kp - stand_kp.0[k]);
+                let kd_eff = stand_kd.0[k] + s * (target_kd - stand_kd.0[k]);
+                let ff_rad = if kp_eff > 1.0 { tau_ff[k] / kp_eff } else { 0.0 };
+                let q_eco_cmd = (q_eq[k] + ff_rad).clamp(Q_MIN[k], Q_MAX[k]);
+                cmd_pose.0[k] = entry_pose.0[k] + s * (q_eco_cmd - entry_pose.0[k]);
+                cmd_kp.0[k] = kp_eff;
+                cmd_kd.0[k] = kd_eff;
+            }
+            (cmd_pose.discard_wheels(), cmd_kp.discard_wheels(), cmd_kd)
+        } else {
+            (entry_pose, stand_kp, stand_kd)
+        };
+
+        self.last_commanded_pose = pose;
+        let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
         let _ = self.dispatch_mit_checked(&proprio, now_us, None, &cmd);
         self.record_history(
             now_us,
             &proprio,
             prev_action,
             pose,
-            stand_kp,
-            stand_kd,
+            kp,
+            kd,
             Vec::new(),
         );
+    }
+
+    /// Executes one 50Hz closed-loop RL eco-standing tick (`09_stand_x_eco` / `10_stand_elbow_eco`).
+    /// Returns `true` if handled, or `false` if dropped back to fallback PD/Walking.
+    fn step_rl_standing_tick(
+        &mut self,
+        proprio: &ProprioFrame,
+        now_us: u64,
+        prev_action: JointVec16,
+    ) -> bool {
+        let uc = -proprio.imu.projected_gravity[2];
+        if proprio.online_mask() != 0xFFFF
+            || !proprio.imu.online
+            || !uc.is_finite()
+            || uc < SMOOTH_SIT_MIN_UPRIGHT_COS
+        {
+            self.rl_standing = None;
+            return false;
+        }
+        let Some(mut st) = self.rl_standing.take() else {
+            return false;
+        };
+        let mut proprio_for_policy = *proprio;
+        for (w, val) in st.wheel_q_rel.iter().enumerate() {
+            proprio_for_policy.joints[WHEEL_START_INDEX + w].q = *val;
+        }
+        let frame_idx = st.step.min(st.hold_frame) as u64;
+        let ctx = PolicyEvalContext::from_proprio(
+            &proprio_for_policy,
+            WalkCommand::default(),
+            0.0,
+            false,
+        )
+        .with_gyro_gravity(st.gyro_gravity)
+        .with_motion_frame(frame_idx)
+        .with_motion_clip_idx(st.clip_idx);
+
+        type StandStepData = anyhow::Result<(
+            JointVec16,
+            JointVec16,
+            JointVec16,
+            JointBounds,
+            Vec<f64>,
+        )>;
+        let step_data: Option<StandStepData> =
+            self.policies.get_mut(st.policy_name.as_str()).map(|pkg| {
+                let manifest = pkg.graph.manifest();
+                let post_kp = JointVec16(manifest.gains.infer_kp);
+                let post_kd = JointVec16(manifest.gains.infer_kd);
+                let bounds = (
+                    manifest.action_decode.lower_limits,
+                    manifest.action_decode.upper_limits,
+                );
+                pkg.step(&ctx).map(|out| {
+                    let obs = pkg.graph.packed_input_f64(0).to_vec();
+                    (out.target_action, post_kp, post_kd, bounds, obs)
+                })
+            });
+
+        match step_data {
+            Some(Ok((target_action, post_kp, post_kd, bounds, obs_vec))) => {
+                st.infer_err_streak = 0;
+                let mut cmd = MitCmd16::default();
+                for i in 0..WHEEL_START_INDEX {
+                    cmd.0[i] = MitTarget::leg_pd(target_action.0[i], post_kp.0[i], post_kd.0[i]);
+                }
+                for w in 0..4 {
+                    let q_des = target_action.0[WHEEL_START_INDEX + w];
+                    st.wheel_q_des[w] = q_des;
+                    let kd_w = st.wheel_kd[w].max(1e-3);
+                    let dq_cmd = (st.wheel_virtual_kp * (q_des - st.wheel_q_rel[w]) / kd_w)
+                        .clamp(-44.0, 44.0);
+                    cmd.0[WHEEL_START_INDEX + w] = MitTarget::wheel_vel(dq_cmd, st.wheel_kd[w]);
+                }
+                let (pose_vec, kp_vec, kd_vec) = Self::extract_cmd_vectors(&cmd);
+                self.last_commanded_pose = pose_vec;
+                if self
+                    .dispatch_mit_checked(
+                        proprio,
+                        now_us,
+                        Some((&bounds.0, &bounds.1)),
+                        &cmd,
+                    )
+                    .is_ok()
+                {
+                    st.step = st.step.saturating_add(1).min(st.hold_frame);
+                    self.rl_standing = Some(st);
+                }
+                self.record_history(
+                    now_us,
+                    proprio,
+                    prev_action,
+                    pose_vec,
+                    kp_vec,
+                    kd_vec,
+                    obs_vec,
+                );
+                true
+            }
+            Some(Err(err)) => {
+                st.infer_err_streak = st.infer_err_streak.saturating_add(1);
+                tracing::warn!(
+                    policy = %st.policy_name,
+                    clip = %st.clip_name,
+                    error = %err,
+                    streak = st.infer_err_streak,
+                    "RL eco-standing inference failed"
+                );
+                if st.infer_err_streak < WALKING_INFER_ERR_STREAK_LIMIT {
+                    let hold_pose = self.last_commanded_pose.discard_wheels();
+                    let hold_kp = self.last_commanded_kp.discard_wheels();
+                    let hold_kd = self.last_commanded_kd;
+                    let hold_cmd = MitCmd16::from_action_and_gains(&hold_pose, &hold_kp, &hold_kd);
+                    if self
+                        .dispatch_mit_checked(proprio, now_us, None, &hold_cmd)
+                        .is_ok()
+                    {
+                        self.rl_standing = Some(st);
+                    }
+                    self.record_history(
+                        now_us,
+                        proprio,
+                        prev_action,
+                        hold_pose,
+                        hold_kp,
+                        hold_kd,
+                        Vec::new(),
+                    );
+                    true
+                } else {
+                    // Sustained error: drop cleanly to fallback Standing PD without slamming.
+                    self.last_commanded_pose = proprio.positions().discard_wheels();
+                    false
+                }
+            }
+            None => false,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -733,6 +1212,82 @@ impl BrainEngine {
             .active()
             .map(|p| p.graph.manifest().model.step_dt_s)
             .unwrap_or(0.02);
+
+        // (0,0,0) Walking auto-eco-standing: after 1.5s stationary upright with posture eco-stand clips,
+        // delegate to closed-loop RL eco-standing (cutting heat by ~60-75% & locking wheels on slopes).
+        // Any non-zero command, handstand, broadjump, or tilt wakes locomotion RL in 1 tick!
+        let can_eco_idle = self.walk_cmd.is_zero()
+            && self.ramped_walk_cmd.is_zero()
+            && !self.handstand_cmd
+            && !self.is_broadjump_active()
+            && !self.height.supported
+            && !self.force_wheel_stop
+            && self.posture_policy_name().is_some();
+        let uc_walk = -proprio.imu.projected_gravity[2];
+        let max_whl_dq = proprio.joints[WHEEL_START_INDEX..NUM_JOINTS]
+            .iter()
+            .map(|j| if j.dq.is_finite() { j.dq.abs() } else { 99.0 })
+            .fold(0.0_f64, f64::max);
+        let max_gyro_walk = proprio
+            .imu
+            .gyro_rad_s
+            .iter()
+            .map(|&g| if g.is_finite() { g.abs() } else { 99.0 })
+            .fold(0.0_f64, f64::max);
+
+        if can_eco_idle
+            && proprio.online_mask() == 0xFFFF
+            && proprio.imu.online
+            && uc_walk.is_finite()
+        {
+            if self.rl_standing.is_some() {
+                if uc_walk >= WALKING_ECO_WAKE_UPRIGHT_COS
+                    && self.step_rl_standing_tick(proprio, now_us, prev_action)
+                {
+                    return;
+                }
+                // Severe disturbance or failure -> instant 1-tick wake back to locomotion RL!
+                self.rl_standing = None;
+                self.walking_eco_idle_ticks = 0;
+                let wake_pose = proprio.positions().discard_wheels();
+                if let Some(pkg) = self.policies.active_mut() {
+                    pkg.reset();
+                    pkg.seed_previous_target(wake_pose);
+                }
+                self.walk_entry_pose = wake_pose;
+                self.walk_entry_kp = self.last_commanded_kp.discard_wheels();
+                self.walk_entry_kd = self.last_commanded_kd;
+                self.walk_entry_frame = 0;
+            } else if uc_walk >= WALKING_ECO_IDLE_UPRIGHT_COS
+                && max_whl_dq <= WALKING_ECO_IDLE_WHEEL_MAX_RAD_S
+                && max_gyro_walk <= WALKING_ECO_IDLE_GYRO_MAX_RAD_S
+            {
+                self.walking_eco_idle_ticks = self.walking_eco_idle_ticks.saturating_add(1);
+                if self.walking_eco_idle_ticks >= WALKING_ECO_IDLE_TICKS
+                    && self.try_enter_rl_standing(proprio)
+                    && self.step_rl_standing_tick(proprio, now_us, prev_action)
+                {
+                    return;
+                }
+            } else {
+                self.walking_eco_idle_ticks = 0;
+            }
+        } else {
+            self.walking_eco_idle_ticks = 0;
+            if self.rl_standing.take().is_some() {
+                // 1-tick seamless wake-up from RL eco-standing back into active locomotion RL!
+                let wake_pose = proprio.positions().discard_wheels();
+                if let Some(pkg) = self.policies.active_mut() {
+                    pkg.reset();
+                    pkg.seed_previous_target(wake_pose);
+                }
+                self.walk_entry_pose = wake_pose;
+                self.walk_entry_kp = self.last_commanded_kp.discard_wheels();
+                self.walk_entry_kd = self.last_commanded_kd;
+                self.walk_entry_frame = 0;
+            }
+        }
+
         let mut walk_cmd = self.walk_cmd;
         let hs_spec = self.active_handstand_spec();
         if let Some(hs) = hs_spec {

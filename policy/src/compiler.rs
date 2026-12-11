@@ -3,7 +3,7 @@ use doso_core::{JointVec16, ProprioFrame, WalkCommand, NUM_JOINTS, WHEEL_START_I
 
 use crate::blocks::{
     HistoryLayout, HistoryOrder, HistoryPadding, InputTensorSpec, JointPosSubset, MotionJumpSpec,
-    ObsTerm, PolicyManifest,
+    ObsTerm, PolicyManifest, PostureTransitionsSpec,
 };
 use crate::ort::InferenceBackend;
 
@@ -24,6 +24,7 @@ pub struct PolicyEvalContext {
     pub joint_tau: JointVec16,
     pub force_wheel_stop: bool,
     pub motion_frame: Option<u64>,
+    pub motion_clip_idx: Option<usize>,
 }
 
 impl Default for PolicyEvalContext {
@@ -43,6 +44,7 @@ impl Default for PolicyEvalContext {
             joint_tau: JointVec16::zero(),
             force_wheel_stop: false,
             motion_frame: None,
+            motion_clip_idx: None,
         }
     }
 }
@@ -70,6 +72,7 @@ impl PolicyEvalContext {
             joint_tau: JointVec16(std::array::from_fn(|i| proprio.joints[i].tau)),
             force_wheel_stop,
             motion_frame: None,
+            motion_clip_idx: None,
         }
     }
 
@@ -88,6 +91,12 @@ impl PolicyEvalContext {
     #[inline]
     pub fn with_motion_frame(mut self, motion_frame: u64) -> Self {
         self.motion_frame = Some(motion_frame);
+        self
+    }
+
+    #[inline]
+    pub fn with_motion_clip_idx(mut self, motion_clip_idx: usize) -> Self {
+        self.motion_clip_idx = Some(motion_clip_idx);
         self
     }
 
@@ -165,6 +174,7 @@ impl InputChannelState {
         step_dt_s: f64,
         default_clip: Option<[f64; 2]>,
         motion_jump: Option<&MotionJumpSpec>,
+        posture_transitions: Option<&PostureTransitionsSpec>,
         motion_frame: u64,
         motion_yaw0_inv: Option<[f64; 4]>,
     ) -> usize {
@@ -425,18 +435,43 @@ impl InputChannelState {
             }
             ObsTerm::MotionGoalWindow { num_frames } => {
                 let width = num_frames * (NUM_JOINTS * 2);
-                if let Some(mj) = motion_jump {
-                    let last_valid = mj.ref_joint_pos.len().saturating_sub(1) as u64;
-                    let stride = mj.goal_frame_stride as u64;
+                let ref_pair: Option<(&[[f64; NUM_JOINTS]], &[[f64; NUM_JOINTS]], u64)> =
+                    if let (Some(pt), Some(cidx)) = (posture_transitions, ctx.motion_clip_idx) {
+                        pt.clip_by_index(cidx).map(|(_, c)| {
+                            (
+                                c.ref_joint_pos.as_slice(),
+                                c.ref_joint_vel.as_slice(),
+                                pt.goal_frame_stride as u64,
+                            )
+                        })
+                    } else if let Some(pt) = posture_transitions {
+                        pt.clip_by_index(0).map(|(_, c)| {
+                            (
+                                c.ref_joint_pos.as_slice(),
+                                c.ref_joint_vel.as_slice(),
+                                pt.goal_frame_stride as u64,
+                            )
+                        })
+                    } else {
+                        motion_jump.map(|mj| {
+                            (
+                                mj.ref_joint_pos.as_slice(),
+                                mj.ref_joint_vel.as_slice(),
+                                mj.goal_frame_stride as u64,
+                            )
+                        })
+                    };
+                if let Some((ref_pos, ref_vel, stride)) = ref_pair {
+                    let last_valid = ref_pos.len().saturating_sub(1) as u64;
                     for k in 0..num_frames {
                         let fi = motion_frame
                             .saturating_add((k as u64).saturating_mul(stride))
                             .min(last_valid) as usize;
                         let base = k * (NUM_JOINTS * 2);
-                        for (j, &q_val) in mj.ref_joint_pos[fi].iter().enumerate() {
+                        for (j, &q_val) in ref_pos[fi].iter().enumerate() {
                             dst[base + j] = sanitize_f64(apply_clip(q_val, default_clip));
                         }
-                        for (j, &dq_val) in mj.ref_joint_vel[fi].iter().enumerate() {
+                        for (j, &dq_val) in ref_vel[fi].iter().enumerate() {
                             dst[base + NUM_JOINTS + j] =
                                 sanitize_f64(apply_clip(dq_val, default_clip));
                         }
@@ -487,6 +522,7 @@ impl InputChannelState {
         step_index: u64,
         step_dt_s: f64,
         motion_jump: Option<&MotionJumpSpec>,
+        posture_transitions: Option<&PostureTransitionsSpec>,
         motion_frame: u64,
         motion_yaw0_inv: Option<[f64; 4]>,
     ) {
@@ -504,6 +540,7 @@ impl InputChannelState {
                 step_dt_s,
                 default_clip,
                 motion_jump,
+                posture_transitions,
                 motion_frame,
                 motion_yaw0_inv,
             );
@@ -585,6 +622,7 @@ impl InputChannelState {
                 step_dt_s,
                 default_clip,
                 motion_jump,
+                posture_transitions,
                 motion_frame,
                 motion_yaw0_inv,
             );
@@ -678,6 +716,7 @@ impl CompiledPolicyGraph {
         let standing = &self.manifest.kinematics.standing_pose;
         let step_dt = self.manifest.model.step_dt_s;
         let motion_jump = self.manifest.capabilities.motion_jump.as_ref();
+        let posture_transitions = self.manifest.capabilities.posture_transitions.as_ref();
         let motion_frame = ctx.motion_frame.unwrap_or(self.step_index);
         let candidate_yaw0_inv = if motion_jump.is_some() {
             Some(
@@ -696,6 +735,7 @@ impl CompiledPolicyGraph {
                 self.step_index,
                 step_dt,
                 motion_jump,
+                posture_transitions,
                 motion_frame,
                 candidate_yaw0_inv,
             );
