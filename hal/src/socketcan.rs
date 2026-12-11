@@ -301,6 +301,11 @@ pub struct SocketCanCore {
     seq: u64,
     imu: ImuState,
     joints: [JointFeedback; NUM_JOINTS],
+    /// Boot-time multi-turn `±2π` unwrap offset (`q_logical = q_motor + boot_q_offset`),
+    /// latched once before motor enable when rear legs boot folded in All-Elbow (`E_SIT` / `E_POSE`).
+    boot_q_offset: [f64; NUM_JOINTS],
+    rear_calf_boot_latched: [bool; 2],
+    rear_boot_raw_q: [Option<f64>; 4],
     firmware_versions: [Option<[u8; 4]>; NUM_JOINTS],
     rx_frames: u64,
 }
@@ -333,6 +338,9 @@ impl SocketCanCore {
             seq: 0,
             imu: ImuState::default(),
             joints: [JointFeedback::default(); NUM_JOINTS],
+            boot_q_offset: [0.0; NUM_JOINTS],
+            rear_calf_boot_latched: [false; 2],
+            rear_boot_raw_q: [None; 4],
             firmware_versions: [None; NUM_JOINTS],
             rx_frames: 0,
         };
@@ -365,6 +373,71 @@ impl SocketCanCore {
 
     pub fn joints(&self) -> &[JointFeedback; NUM_JOINTS] {
         &self.joints
+    }
+
+    pub fn boot_q_offsets(&self) -> &[f64; NUM_JOINTS] {
+        &self.boot_q_offset
+    }
+
+    /// Dual-sensor thigh+calf boot-time multi-turn `±2π` unwrap for rear calves (`RR=8`, `RL=11`).
+    ///
+    /// With RobStride `zero_sta = 1`, power-cycling while parked in All-Elbow (`E_SIT`:
+    /// `RR_thigh=+2.90, RR_calf=-6.00 -> raw +0.283`, or `E_POSE`: `RR_thigh=+1.92, RR_calf=-4.44 -> raw +1.843`)
+    /// wraps rear calf single-turn readings into `(-π, +π]`. Because mechanical stops keep `RR_calf <= 0`
+    /// (`RL_calf >= 0`) and `X_SIT`/`X_POSE` always have `|rear_thigh| <= 1.0`, latching `±2π` when
+    /// both `|rear_thigh| > 1.25` AND raw calf wraps across zero (`> +0.15` for RR / `< -0.15` for RL)
+    /// cleanly restores true multi-turn angle with zero false triggers on X-stance boot.
+    fn maybe_latch_rear_calf_boot_unwrap(&mut self, flat_idx: usize, raw_pos: f64) {
+        if self.motors_enabled || !raw_pos.is_finite() {
+            return;
+        }
+        const RR_THIGH: usize = 7;
+        const RR_CALF: usize = 8;
+        const RL_THIGH: usize = 10;
+        const RL_CALF: usize = 11;
+        const THIGH_MIN_RAD: f64 = 1.25;
+        // Allow slight negative/positive wrap across ±2pi (e.g. E_SIT=-6.19 -> raw +0.093, or sagged -6.30 -> -0.017).
+        const CALF_WRAP_MARGIN_RAD: f64 = 0.25;
+
+        match flat_idx {
+            RR_THIGH => self.rear_boot_raw_q[0] = Some(raw_pos),
+            RR_CALF => self.rear_boot_raw_q[1] = Some(raw_pos),
+            RL_THIGH => self.rear_boot_raw_q[2] = Some(raw_pos),
+            RL_CALF => self.rear_boot_raw_q[3] = Some(raw_pos),
+            _ => return,
+        }
+
+        if !self.rear_calf_boot_latched[0] {
+            if let (Some(th), Some(cf)) = (self.rear_boot_raw_q[0], self.rear_boot_raw_q[1]) {
+                self.rear_calf_boot_latched[0] = true;
+                if th > THIGH_MIN_RAD && cf > -CALF_WRAP_MARGIN_RAD && cf <= std::f64::consts::PI {
+                    self.boot_q_offset[RR_CALF] = -std::f64::consts::TAU;
+                    self.joints[RR_CALF].q = cf - std::f64::consts::TAU;
+                    tracing::info!(
+                        rr_thigh_rad = format_args!("{th:.3}"),
+                        rr_calf_raw_rad = format_args!("{cf:.3}"),
+                        rr_calf_unwrapped_rad = format_args!("{:.3}", cf - std::f64::consts::TAU),
+                        "HAL boot-time All-Elbow multi-turn unwrap latched (-2pi) on RR calf"
+                    );
+                }
+            }
+        }
+
+        if !self.rear_calf_boot_latched[1] {
+            if let (Some(th), Some(cf)) = (self.rear_boot_raw_q[2], self.rear_boot_raw_q[3]) {
+                self.rear_calf_boot_latched[1] = true;
+                if th < -THIGH_MIN_RAD && cf < CALF_WRAP_MARGIN_RAD && cf >= -std::f64::consts::PI {
+                    self.boot_q_offset[RL_CALF] = std::f64::consts::TAU;
+                    self.joints[RL_CALF].q = cf + std::f64::consts::TAU;
+                    tracing::info!(
+                        rl_thigh_rad = format_args!("{th:.3}"),
+                        rl_calf_raw_rad = format_args!("{cf:.3}"),
+                        rl_calf_unwrapped_rad = format_args!("{:.3}", cf + std::f64::consts::TAU),
+                        "HAL boot-time All-Elbow multi-turn unwrap latched (+2pi) on RL calf"
+                    );
+                }
+            }
+        }
     }
 
     pub fn firmware_versions(&self) -> &[Option<[u8; 4]>; NUM_JOINTS] {
@@ -610,7 +683,7 @@ impl SocketCanCore {
                             "RobStride motor feedback reported error bits"
                         );
                     }
-                    slot.q = m.position;
+                    slot.q = m.position + self.boot_q_offset[flat_idx];
                     slot.dq = m.velocity;
                     slot.tau = m.torque;
                     slot.temp_c = m.temperature_c;
@@ -661,6 +734,7 @@ impl SocketCanCore {
                             self.disable_pending_since_us = None;
                         }
                     }
+                    self.maybe_latch_rear_calf_boot_unwrap(flat_idx, m.position);
                 }
             }
             RsDecodedState::Param {
@@ -1314,6 +1388,10 @@ impl SocketCanCore {
                     out.0[idx] = MitTarget::wheel_vel(0.0, 0.0);
                 }
             }
+            // Convert logical multi-turn target back to motor encoder frame (`q_motor = q_logical - boot_q_offset`).
+            if idx < WHEEL_START_INDEX && self.boot_q_offset[idx] != 0.0 {
+                out.0[idx].q = (out.0[idx].q - self.boot_q_offset[idx]).clamp(-POSITION_MAX, POSITION_MAX);
+            }
         }
         out
     }
@@ -1360,6 +1438,9 @@ impl SocketCanCore {
         if !self.motor_disable_confirmed() {
             bail!("calibrate_set_zero refused: motor disable is not confirmed");
         }
+        self.boot_q_offset = [0.0; NUM_JOINTS];
+        self.rear_calf_boot_latched = [true; 2];
+        self.rear_boot_raw_q = [None; 4];
         build_all_set_zero_frames()
     }
 }
@@ -3504,5 +3585,71 @@ mod tests {
                     .unwrap()));
         core.restore_last_reinit_if_leg(LegId::Fr);
         assert!(core.needs_runtime_init[0]);
+    }
+
+    #[test]
+    fn boot_time_all_elbow_rear_calf_unwrap_restores_e_sit_and_e_pose_and_skips_x_stance() {
+        let make_motion_pos = |can_id: u8, pos_rad: f64, status_code: u16| {
+            let pos_u16 = float_to_u16(pos_rad, -POSITION_MAX, POSITION_MAX);
+            let mut data1 = [0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x04];
+            data1[0..2].copy_from_slice(&pos_u16.to_be_bytes());
+            RsDataFrame {
+                mode: 0x02,
+                data2: (status_code << 14) | u16::from(can_id),
+                can_id: DEFAULT_HOST_ID,
+                data1,
+            }
+            .to_can_frame()
+        };
+
+        // 1. Power-on while parked in E_SIT (RR_thigh=+2.90, RR_calf=-6.00 -> raw +0.2832;
+        //    RL_thigh=-2.90, RL_calf=+6.00 -> raw -0.2832).
+        let (mut core, _) = SocketCanCore::new(true).unwrap();
+        let rr_raw = -6.00 + std::f64::consts::TAU;
+        let rl_raw = 6.00 - std::f64::consts::TAU;
+        core.ingest_rx_frame(LegId::Rr, make_motion_pos(2, 2.90, 0), 10_000);
+        core.ingest_rx_frame(LegId::Rr, make_motion_pos(3, rr_raw, 0), 10_000);
+        core.ingest_rx_frame(LegId::Rl, make_motion_pos(2, -2.90, 0), 10_000);
+        core.ingest_rx_frame(LegId::Rl, make_motion_pos(3, rl_raw, 0), 10_000);
+
+        assert!((core.joints()[8].q - (-6.00)).abs() < 2e-3);
+        assert!((core.joints()[11].q - 6.00).abs() < 2e-3);
+        assert!((core.boot_q_offsets()[8] + std::f64::consts::TAU).abs() < 1e-9);
+        assert!((core.boot_q_offsets()[11] - std::f64::consts::TAU).abs() < 1e-9);
+
+        // TX transforms logical E_POSE (-4.44 / +4.44) back to motor frame (+1.843 / -1.843).
+        let _ = core.enable_motors().unwrap();
+        let mut cmd = MitCmd16::default();
+        cmd.0[8] = MitTarget::leg_pd(-4.44, 120.0, 8.0);
+        cmd.0[11] = MitTarget::leg_pd(4.44, 120.0, 8.0);
+        let frames = core.encode_mit_cmd(&cmd).unwrap();
+        let rr_tx = frames.iter().find(|f| f.leg == LegId::Rr && (f.frame.id & 0xFF) == 3).unwrap();
+        let rl_tx = frames.iter().find(|f| f.leg == LegId::Rl && (f.frame.id & 0xFF) == 3).unwrap();
+        let rr_pos_u16 = u16::from_be_bytes([rr_tx.frame.data[0], rr_tx.frame.data[1]]);
+        let rl_pos_u16 = u16::from_be_bytes([rl_tx.frame.data[0], rl_tx.frame.data[1]]);
+        let rr_tx_rad = (rr_pos_u16 as f64 / 65535.0) * (2.0 * POSITION_MAX) - POSITION_MAX;
+        let rl_tx_rad = (rl_pos_u16 as f64 / 65535.0) * (2.0 * POSITION_MAX) - POSITION_MAX;
+        assert!((rr_tx_rad - (-4.44 + std::f64::consts::TAU)).abs() < 2e-3);
+        assert!((rl_tx_rad - (4.44 - std::f64::consts::TAU)).abs() < 2e-3);
+
+        // SetZero clears boot unwrap offset cleanly.
+        let _ = core.disable_motors(false).unwrap();
+        for idx in 0..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            core.ingest_rx_frame(leg, make_motion_pos(can_id, 0.0, 0), 20_000);
+        }
+        let _ = core.calibrate_set_zero().unwrap();
+        assert_eq!(core.boot_q_offsets()[8], 0.0);
+        assert_eq!(core.boot_q_offsets()[11], 0.0);
+
+        // 2. Power-on in X_SIT ([0; 12]) even with slight calf bump (+0.20 rad) must NOT unwrap!
+        let (mut core_x, _) = SocketCanCore::new(true).unwrap();
+        core_x.ingest_rx_frame(LegId::Rr, make_motion_pos(2, 0.05, 0), 10_000);
+        core_x.ingest_rx_frame(LegId::Rr, make_motion_pos(3, 0.20, 0), 10_000);
+        core_x.ingest_rx_frame(LegId::Rl, make_motion_pos(2, -0.05, 0), 10_000);
+        core_x.ingest_rx_frame(LegId::Rl, make_motion_pos(3, -0.20, 0), 10_000);
+        assert_eq!(core_x.boot_q_offsets()[8], 0.0);
+        assert_eq!(core_x.boot_q_offsets()[11], 0.0);
+        assert!((core_x.joints()[8].q - 0.20).abs() < 2e-3);
     }
 }

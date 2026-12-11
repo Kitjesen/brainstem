@@ -324,33 +324,49 @@ impl BrainEngine {
                                 let sit_start =
                                     Self::sanitize_joint_vec16(proprio.positions(), pose)
                                         .discard_wheels();
+                                let active_name = self.policies.active_name().to_string();
                                 if is_all_elbow_pose(&sit_start.0)
                                     || is_all_elbow_pose(&pose.0)
                                 {
-                                    let active_name =
-                                        self.policies.active_name().to_string();
-                                    self.begin_stance_flip(
-                                        active_name,
-                                        StanceDirection::ElbowToX,
-                                        pose,
-                                        stand_kp,
-                                        stand_kd,
-                                        true,
-                                    );
-                                } else if let Some(kinematics) = self
-                                    .policies
-                                    .active()
-                                    .map(|pkg| pkg.graph.manifest().kinematics.clone())
-                                {
-                                    let sit_target = JointVec16(kinematics.sitting_pose)
-                                        .discard_wheels();
-                                    self.begin_sit_down_from(
-                                        sit_start,
-                                        sit_target,
-                                        kinematics.sit_down_counts,
-                                    );
+                                    if !self.try_begin_rl_posture(
+                                        "07_elbow_to_sit",
+                                        active_name.clone(),
+                                        None,
+                                        false,
+                                    ) {
+                                        self.begin_stance_flip(
+                                            active_name,
+                                            StanceDirection::ElbowToX,
+                                            pose,
+                                            stand_kp,
+                                            stand_kd,
+                                            true,
+                                        );
+                                    }
                                 } else {
-                                    self.fsm = FsmState::Standing;
+                                    let rl_sit_clip = Self::select_rl_x_to_sit_clip(&sit_start.0);
+                                    if !self.try_begin_rl_posture(
+                                        rl_sit_clip,
+                                        active_name,
+                                        None,
+                                        false,
+                                    ) {
+                                        if let Some(kinematics) = self
+                                            .policies
+                                            .active()
+                                            .map(|pkg| pkg.graph.manifest().kinematics.clone())
+                                        {
+                                            let sit_target =
+                                                JointVec16(kinematics.sitting_pose).discard_wheels();
+                                            self.begin_sit_down_from(
+                                                sit_start,
+                                                sit_target,
+                                                kinematics.sit_down_counts,
+                                            );
+                                        } else {
+                                            self.fsm = FsmState::Standing;
+                                        }
+                                    }
                                 }
                             } else if let Some(flip_target) = pending_stance_flip_to.take()
                             {
@@ -1486,6 +1502,371 @@ impl BrainEngine {
                                     metrics,
                                     &format!("blend_safety_trip:{reason:?}"),
                                 );
+                            }
+                        }
+                        self.record_history(
+                            now_us,
+                            &proprio,
+                            prev_action,
+                            pose,
+                            kp,
+                            kd,
+                            Vec::new(),
+                        );
+                    }
+                }
+                TransitionTask::RlPosture {
+                    policy_name,
+                    clip_name,
+                    clip_idx,
+                    step,
+                    total_policy_steps,
+                    target_is_sit,
+                    target_is_elbow,
+                    target_profile,
+                    pending_chain_clip,
+                    pending_sit_down,
+                    in_blend,
+                    blend_step,
+                    blend_total,
+                    blend_entry_pose,
+                    blend_entry_kp,
+                    blend_entry_kd,
+                    blend_target_pose,
+                    wheel_q_rel,
+                    prev_wheel_dq,
+                    wheel_q_des,
+                    wheel_virtual_kp,
+                    wheel_kd,
+                    infer_err_streak,
+                    gyro_gravity,
+                    prev_gyro_rad_s,
+                    gyro_low_rate_hold_s,
+                    ..
+                } => {
+                    if !*in_blend {
+                        type PostureStepData = Result<(
+                            JointVec16,
+                            JointVec16,
+                            JointVec16,
+                            JointBounds,
+                            Vec<f64>,
+                        )>;
+                        let mut step_data: Option<PostureStepData> = None;
+                        let mut proprio_for_policy = *proprio;
+                        for (w, val) in wheel_q_rel.iter().enumerate() {
+                            proprio_for_policy.joints[WHEEL_START_INDEX + w].q = *val;
+                        }
+                        let ctx = PolicyEvalContext::from_proprio(
+                            &proprio_for_policy,
+                            WalkCommand::default(),
+                            0.0,
+                            false,
+                        )
+                        .with_gyro_gravity(*gyro_gravity)
+                        .with_motion_frame(
+                            (*step).min(total_policy_steps.saturating_sub(1)) as u64,
+                        )
+                        .with_motion_clip_idx(*clip_idx);
+                        if let Some(pkg) = self.policies.get_mut(policy_name.as_str()) {
+                            let manifest = pkg.graph.manifest();
+                            let post_kp = JointVec16(manifest.gains.infer_kp);
+                            let post_kd = JointVec16(manifest.gains.infer_kd);
+                            let bounds = (
+                                manifest.action_decode.lower_limits,
+                                manifest.action_decode.upper_limits,
+                            );
+                            step_data = Some(pkg.step(&ctx).map(|out| {
+                                let obs = pkg.graph.packed_input_f64(0).to_vec();
+                                (out.target_action, post_kp, post_kd, bounds, obs)
+                            }));
+                        }
+                        match step_data {
+                            Some(Ok((
+                                target_action,
+                                post_kp,
+                                post_kd,
+                                bounds,
+                                obs_vec,
+                            ))) => {
+                                *infer_err_streak = 0;
+                                let mut cmd = MitCmd16::default();
+                                for i in 0..WHEEL_START_INDEX {
+                                    cmd.0[i] = MitTarget::leg_pd(
+                                        target_action.0[i],
+                                        post_kp.0[i],
+                                        post_kd.0[i],
+                                    );
+                                }
+                                for w in 0..4 {
+                                    let q_des = target_action.0[WHEEL_START_INDEX + w];
+                                    wheel_q_des[w] = q_des;
+                                    let kd_w = wheel_kd[w].max(1e-3);
+                                    let dq_cmd = ((*wheel_virtual_kp)
+                                        * (q_des - wheel_q_rel[w])
+                                        / kd_w)
+                                        .clamp(-44.0, 44.0);
+                                    cmd.0[WHEEL_START_INDEX + w] =
+                                        MitTarget::wheel_vel(dq_cmd, wheel_kd[w]);
+                                }
+                                let (pose_vec, kp_vec, kd_vec) =
+                                    Self::extract_cmd_vectors(&cmd);
+                                self.last_commanded_pose = pose_vec;
+                                if self
+                                    .dispatch_mit_checked(
+                                        &proprio,
+                                        now_us,
+                                        Some((&bounds.0, &bounds.1)),
+                                        &cmd,
+                                    )
+                                    .is_ok()
+                                {
+                                    self.maybe_log_trace10(&proprio, &pose_vec, &kp_vec, &kd_vec);
+                                    *step = (*step + 1).min(*total_policy_steps);
+                                    if *step >= *total_policy_steps {
+                                        let want_sit = *pending_sit_down;
+                                        let end_is_sit = *target_is_sit;
+                                        let end_is_elbow = *target_is_elbow;
+                                        let done_profile = target_profile.clone();
+                                        if let Some(next_clip) = pending_chain_clip.take() {
+                                            if !self.try_begin_rl_posture(
+                                                &next_clip,
+                                                done_profile,
+                                                None,
+                                                want_sit,
+                                            ) {
+                                                *in_blend = true;
+                                                *blend_step = 0;
+                                                *blend_entry_pose = pose_vec.discard_wheels();
+                                                *blend_entry_kp = kp_vec.discard_wheels();
+                                                *blend_entry_kd = kd_vec;
+                                                self.transition_task = Some(task);
+                                            }
+                                        } else if want_sit && !end_is_sit {
+                                            let next_sit_clip = if end_is_elbow {
+                                                "07_elbow_to_sit"
+                                            } else {
+                                                Self::select_rl_x_to_sit_clip(&pose_vec.0)
+                                            };
+                                            if !self.try_begin_rl_posture(
+                                                next_sit_clip,
+                                                done_profile,
+                                                None,
+                                                false,
+                                            ) {
+                                                self.analytic_smooth_sit_and_disable(
+                                                    &proprio,
+                                                    now_us,
+                                                    "rl_posture_chain_sit_missing",
+                                                );
+                                            }
+                                        } else {
+                                            let stand_clip = if end_is_elbow {
+                                                "10_stand_elbow_eco"
+                                            } else {
+                                                "09_stand_x_eco"
+                                            };
+                                            let handed_to_rl_standing = !end_is_sit
+                                                && !self.height.supported
+                                                && self.try_enter_rl_standing_from_live(
+                                                    &proprio,
+                                                    stand_clip,
+                                                    false,
+                                                    *wheel_q_rel,
+                                                    *prev_wheel_dq,
+                                                    *gyro_gravity,
+                                                    *prev_gyro_rad_s,
+                                                    *gyro_low_rate_hold_s,
+                                                );
+                                            if handed_to_rl_standing {
+                                                self.walk_cmd = WalkCommand::default();
+                                                self.handstand_cmd = false;
+                                                if let Some(pkg) = self.policies.active_mut() {
+                                                    pkg.reset();
+                                                }
+                                                self.fsm = FsmState::Standing;
+                                                tracing::info!(
+                                                    policy = %policy_name,
+                                                    clip = %clip_name,
+                                                    stand_clip,
+                                                    profile = %done_profile,
+                                                    "RL Posture transition handed directly into continuous RL eco-standing (zero PD hop)"
+                                                );
+                                            } else {
+                                                *in_blend = true;
+                                                *blend_step = 0;
+                                                *blend_entry_pose = pose_vec.discard_wheels();
+                                                *blend_entry_kp = kp_vec.discard_wheels();
+                                                *blend_entry_kd = kd_vec;
+                                                tracing::info!(
+                                                    policy = %policy_name,
+                                                    clip = %clip_name,
+                                                    blend_steps = *blend_total,
+                                                    target_is_sit = end_is_sit,
+                                                    "RL Posture clip finished; blending gains cleanly"
+                                                );
+                                                self.transition_task = Some(task);
+                                            }
+                                        }
+                                    } else {
+                                        self.transition_task = Some(task);
+                                    }
+                                }
+                                self.record_history(
+                                    now_us,
+                                    &proprio,
+                                    prev_action,
+                                    pose_vec,
+                                    kp_vec,
+                                    kd_vec,
+                                    obs_vec,
+                                );
+                            }
+                            Some(Err(err)) => {
+                                *infer_err_streak = infer_err_streak.saturating_add(1);
+                                if *infer_err_streak < WALKING_INFER_ERR_STREAK_LIMIT {
+                                    tracing::warn!(
+                                        policy = %policy_name,
+                                        clip = %clip_name,
+                                        error = %err,
+                                        streak = *infer_err_streak,
+                                        limit = WALKING_INFER_ERR_STREAK_LIMIT,
+                                        "Transient RlPosture inference failed; holding last pose"
+                                    );
+                                    let hold_pose = self.last_commanded_pose.discard_wheels();
+                                    let hold_kp = if self.last_commanded_kp.0[0] > 0.0 {
+                                        self.last_commanded_kp.discard_wheels()
+                                    } else {
+                                        stand_kp
+                                    };
+                                    let hold_kd = if self.last_commanded_kd.0[0] > 0.0 {
+                                        self.last_commanded_kd
+                                    } else {
+                                        stand_kd
+                                    };
+                                    let hold_cmd = MitCmd16::from_action_and_gains(
+                                        &hold_pose, &hold_kp, &hold_kd,
+                                    );
+                                    if self
+                                        .dispatch_mit_checked(&proprio, now_us, None, &hold_cmd)
+                                        .is_ok()
+                                    {
+                                        self.transition_task = Some(task);
+                                    }
+                                    self.record_history(
+                                        now_us,
+                                        &proprio,
+                                        prev_action,
+                                        hold_pose,
+                                        hold_kp,
+                                        hold_kd,
+                                        Vec::new(),
+                                    );
+                                } else {
+                                    tracing::warn!(
+                                        policy = %policy_name,
+                                        clip = %clip_name,
+                                        error = %err,
+                                        "RlPosture sustained inference failure; smoothly falling back to analytic SitDown"
+                                    );
+                                    self.analytic_smooth_sit_and_disable(
+                                        &proprio,
+                                        now_us,
+                                        "rl_posture_inference_error",
+                                    );
+                                    self.record_history(
+                                        now_us,
+                                        &proprio,
+                                        prev_action,
+                                        self.last_commanded_pose,
+                                        self.last_commanded_kp,
+                                        self.last_commanded_kd,
+                                        Vec::new(),
+                                    );
+                                }
+                            }
+                            None => {
+                                tracing::warn!(
+                                    policy = %policy_name,
+                                    clip = %clip_name,
+                                    "RlPosture policy unavailable; smoothly falling back to analytic SitDown"
+                                );
+                                self.analytic_smooth_sit_and_disable(
+                                    &proprio,
+                                    now_us,
+                                    "rl_posture_policy_missing",
+                                );
+                                self.record_history(
+                                    now_us,
+                                    &proprio,
+                                    prev_action,
+                                    self.last_commanded_pose,
+                                    self.last_commanded_kp,
+                                    self.last_commanded_kd,
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    } else {
+                        let linear = if *blend_total == 0 {
+                            1.0
+                        } else {
+                            (*blend_step as f64 / *blend_total as f64).clamp(0.0, 1.0)
+                        };
+                        let smooth = linear * linear * (3.0 - 2.0 * linear);
+                        let pose = JointVec16::lerp(blend_entry_pose, blend_target_pose, smooth)
+                            .discard_wheels();
+                        let kp = JointVec16::lerp(blend_entry_kp, &stand_kp, smooth)
+                            .discard_wheels();
+                        let kd = JointVec16::lerp(blend_entry_kd, &stand_kd, smooth);
+                        self.last_commanded_pose = pose;
+                        let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
+                        if self
+                            .dispatch_sit_path_checked(&proprio, now_us, &cmd)
+                            .is_ok()
+                        {
+                            if *blend_step >= *blend_total {
+                                if *target_is_sit {
+                                    self.fsm = FsmState::Grounded;
+                                    self.grounded_hold_pose = Some(pose);
+                                    if self.pending_disable_after_sit {
+                                        tracing::info!(
+                                            policy = %policy_name,
+                                            clip = %clip_name,
+                                            "RL Posture SitDown completed; disabling motors safely on floor"
+                                        );
+                                        let _ = self.disable_motors(false);
+                                        self.arm_grounded_overvoltage_clear_if_needed(
+                                            &proprio, now_us,
+                                        );
+                                    } else {
+                                        tracing::info!(
+                                            policy = %policy_name,
+                                            clip = %clip_name,
+                                            "RL Posture SitDown completed; FSM entered Grounded"
+                                        );
+                                    }
+                                } else {
+                                    self.walk_cmd = WalkCommand::default();
+                                    self.handstand_cmd = false;
+                                    if let Some(pkg) = self.policies.active_mut() {
+                                        pkg.reset();
+                                    }
+                                    self.fsm = FsmState::Standing;
+                                    if self.height.supported {
+                                        self.height.anchor_height(self.height.max_m);
+                                        self.height.start_handover(pose, stand_kp, stand_kd);
+                                    }
+                                    tracing::info!(
+                                        policy = %policy_name,
+                                        clip = %clip_name,
+                                        profile = %target_profile,
+                                        "RL Posture transition completed; FSM entered Standing"
+                                    );
+                                }
+                            } else {
+                                *blend_step += 1;
+                                self.transition_task = Some(task);
                             }
                         }
                         self.record_history(

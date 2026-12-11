@@ -464,6 +464,7 @@ fn bidirectional_joint_order_observation_and_action_symmetry_across_rollouts() {
             })),
             force_wheel_stop: false,
             motion_frame: None,
+            motion_clip_idx: None,
         };
 
         let ref_out = g_thunder.step(&ctx, &mut b_thunder).unwrap();
@@ -751,4 +752,124 @@ capabilities:
         "    landing_phase_window: [0.42, 0.34, 0.58, 0.74]"
     ))
     .is_err());
+}
+
+#[test]
+fn posture_transitions_multi_clip_switches_motion_goal_window_zero_alloc() {
+    let yaml = r#"
+schema_version: 2
+name: thunder_posture_test
+kind: custom
+robot: thunder_v4
+model: { file: mock.onnx, step_dt_s: 0.02 }
+inputs:
+  - tensor: obs
+    history: { length: 5, layout: term_major, order: oldest_first, padding: repeat_first }
+    obs:
+      - gyro_gravity
+      - { source: gyro_rad_s, scale: 1.0 }
+      - { source: joint_pos_rel, subset: all16, scale: 1.0 }
+      - { source: joint_vel, scale_per_group: [1.0, 1.0, 1.0, 1.0] }
+      - last_action
+    tail_obs: [motion_goal_window]
+outputs: { action_tensor: actions }
+action_decode:
+  scale_per_group: [0.4, 0.8, 1.0, 0.25]
+  lower_limits: [-0.39, -3.0, 0.0, -0.39, 0.0, -3.14, -0.39, 0.0, -6.2, -0.39, -3.0, 0.0, -12.5, -12.5, -12.5, -12.5]
+  upper_limits: [0.39, 0.0, 3.14, 0.39, 3.0, 0.0, 0.39, 3.0, 0.0, 0.39, 0.0, 6.2, 12.5, 12.5, 12.5, 12.5]
+gains:
+  kp: { hip: 120.0, thigh: 120.0, calf: 120.0 }
+  kd: { hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 4.0 }
+capabilities:
+  posture_transitions:
+    num_goal_frames: 10
+    goal_frame_stride: 5
+    wheel_virtual_kp: 35.0
+    clips:
+      01_sit_to_x:
+        total_policy_steps: 2
+        blend_steps: 10
+        target_is_sit: false
+        target_is_elbow: false
+        ref_joint_pos:
+          - [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+          - [-0.12, -0.92, 2.14, 0, 0.12, 0.92, -2.14, 0, 0.12, 0.92, -2.14, 0, -0.12, -0.92, 2.14, 0]
+        ref_joint_vel:
+          - [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+          - [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      08_sit_to_elbow:
+        total_policy_steps: 2
+        blend_steps: 10
+        target_is_sit: false
+        target_is_elbow: true
+        ref_joint_pos:
+          - [0, 0, 0, 0, 0, 0, 0, 0, 0, 2.90, -6.00, 0, 0, -2.90, 6.00, 0]
+          - [-0.12, -0.98, 2.15, 0, 0.12, 0.98, -2.15, 0, 0.12, 2.10, -4.46, 0, -0.12, -2.10, 4.46, 0]
+        ref_joint_vel:
+          - [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+          - [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+"#;
+    let m = PolicyManifest::from_yaml_str(yaml).expect("posture manifest must validate");
+    let pt = m.capabilities.posture_transitions.as_ref().unwrap();
+    let idx_x = pt.clip_index("01_sit_to_x").unwrap();
+    let idx_e = pt.clip_index("08_sit_to_elbow").unwrap();
+    assert_ne!(idx_x, idx_e);
+
+    let mut graph = CompiledPolicyGraph::new(m.clone());
+    let mut backend = doso_policy::AnalyticalMockBackend::default();
+    let ctx_x = PolicyEvalContext::default()
+        .with_gyro_gravity([0.0, 0.0, -1.0])
+        .with_motion_frame(0)
+        .with_motion_clip_idx(idx_x);
+    let _ = graph.step(&ctx_x, &mut backend).unwrap();
+    let obs_x = graph.packed_input_f64(0).to_vec();
+    assert_eq!(obs_x.len(), 590);
+    assert!((obs_x[270 + 10] - 0.0).abs() < 1e-9);
+
+    graph.reset();
+    let ctx_e = PolicyEvalContext::default()
+        .with_gyro_gravity([0.0, 0.0, -1.0])
+        .with_motion_frame(0)
+        .with_motion_clip_idx(idx_e);
+    let _ = graph.step(&ctx_e, &mut backend).unwrap();
+    let obs_e = graph.packed_input_f64(0).to_vec();
+    assert!((obs_e[270 + 10] - (-6.00)).abs() < 1e-9);
+}
+
+#[test]
+fn thunder_posture_v1_0_0_package_passes_rust_ort_and_9_clip_golden_gate() {
+    let pkg_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("models")
+        .join("packages")
+        .join("thunder_posture_v1_0_0");
+    let pkg = LoadedPolicyPackage::load_from_dir(&pkg_dir)
+        .expect("thunder_posture_v1_0_0 must pass SHA256, 590d manifest, ORT warmup, and 18-step 9-clip golden gate");
+    let m = pkg.graph.manifest();
+    assert_eq!(m.name, "thunder_posture_v1_0_0");
+    assert_eq!(m.inputs[0].total_dim(), 590);
+    let pt = m
+        .capabilities
+        .posture_transitions
+        .as_ref()
+        .expect("posture_transitions capability required");
+    assert!(
+        pt.clips.len() >= 9,
+        "posture_transitions must contain at least 9 clips, got {}",
+        pt.clips.len()
+    );
+    assert_eq!(pkg.report.golden_steps_checked, pt.clips.len() * 2);
+    assert!(
+        pkg.report.golden_max_abs_err < 1e-4,
+        "thunder_posture_v1_0_0 golden max err {} exceeded 1e-4",
+        pkg.report.golden_max_abs_err
+    );
+    println!(
+        "[PASS] thunder_posture_v1_0_0 total_dim=590 clips={} golden_steps={} max_err={:.3e} sha256={}",
+        pt.clips.len(),
+        pkg.report.golden_steps_checked,
+        pkg.report.golden_max_abs_err,
+        pkg.report.sha256
+    );
 }

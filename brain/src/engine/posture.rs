@@ -9,12 +9,360 @@ use super::BrainEngine;
 use crate::gestures::{GestureClip, GesturePlayer, GesturePose};
 use crate::recovery::RecoveryPhase;
 use crate::stance_transition::{
-    crosses_rear_knee_branch, has_any_elbow_rear_calf, is_all_elbow_pose,
+    crosses_rear_knee_branch, fk_leg, has_any_elbow_rear_calf, is_all_elbow_pose,
     is_asymmetric_rear_knee_branch, leg12_to_joint16, pitch_from_projected_gravity,
     StanceDirection, StanceTransitionController, E_POSE, X_POSE,
 };
 
 impl BrainEngine {
+    pub(super) fn measure_wheelbase_m(q: &[f64]) -> f64 {
+        if q.len() < 12 {
+            return 0.748;
+        }
+        let fr = fk_leg(0, [q[0], q[1], q[2]]);
+        let fl = fk_leg(1, [q[3], q[4], q[5]]);
+        let rr = fk_leg(2, [q[6], q[7], q[8]]);
+        let rl = fk_leg(3, [q[9], q[10], q[11]]);
+        let w = 0.5 * (fr[0] + fl[0]) - 0.5 * (rr[0] + rl[0]);
+        if w.is_finite() {
+            w
+        } else {
+            0.748
+        }
+    }
+
+    pub(super) fn select_rl_x_to_sit_clip(q: &[f64]) -> &'static str {
+        if Self::measure_wheelbase_m(q) >= 0.69 {
+            "02a_x_to_sit_wx"
+        } else {
+            "02b_x_to_sit_wsit"
+        }
+    }
+
+    pub(super) fn select_rl_x_to_elbow_clip(q: &[f64]) -> &'static str {
+        if Self::measure_wheelbase_m(q) >= 0.69 {
+            "03_x_to_elbow_wx"
+        } else {
+            "04_x_to_elbow_wsit"
+        }
+    }
+
+    pub(super) fn select_rl_elbow_to_x_clip(q: &[f64]) -> &'static str {
+        if Self::measure_wheelbase_m(q) >= 0.69 {
+            "05_elbow_to_x_wx"
+        } else {
+            "06_elbow_to_x_we"
+        }
+    }
+
+    pub fn posture_policy_name(&self) -> Option<String> {
+        if let Some(name) = self.policies.slots().get("posture") {
+            if self
+                .policies
+                .get(name)
+                .is_some_and(|p| p.graph.manifest().capabilities.posture_transitions.is_some())
+            {
+                return Some(name.clone());
+            }
+        }
+        for r in self.policies.reports() {
+            if self
+                .policies
+                .get(&r.name)
+                .is_some_and(|p| p.graph.manifest().capabilities.posture_transitions.is_some())
+            {
+                return Some(r.name);
+            }
+        }
+        None
+    }
+
+    pub(super) fn try_begin_rl_posture(
+        &mut self,
+        clip_name: &str,
+        target_profile: String,
+        pending_chain_clip: Option<String>,
+        pending_sit_down: bool,
+    ) -> bool {
+        if self.controlled_fault_sit {
+            return false;
+        }
+        if self.has_proprio {
+            let uc = -self.latest_proprio.imu.projected_gravity[2];
+            if !self.latest_proprio.imu.online || !uc.is_finite() || uc < 0.65 {
+                return false;
+            }
+        }
+        let Some(policy_name) = self.posture_policy_name() else {
+            return false;
+        };
+        let Some((
+            clip_idx,
+            total_policy_steps,
+            blend_steps,
+            target_is_sit,
+            target_is_elbow,
+            wheel_virtual_kp,
+            wheel_kd,
+            blend_target_pose,
+        )) = self.policies.get_mut(&policy_name).and_then(|pkg| {
+            let manifest = pkg.graph.manifest();
+            let pt = manifest.capabilities.posture_transitions.as_ref()?;
+            let clip_idx = pt.clip_index(clip_name)?;
+            let clip = pt.clips.get(clip_name)?;
+            if clip.total_policy_steps == 0 || clip.ref_joint_pos.is_empty() {
+                return None;
+            }
+            let wheel_kd: [f64; 4] = std::array::from_fn(|w| {
+                let v = manifest.gains.infer_kd[WHEEL_START_INDEX + w];
+                if v.is_finite() && v > 0.1 {
+                    v.clamp(0.5, 5.0)
+                } else {
+                    4.0
+                }
+            });
+            let mut end_can = [0.0_f64; NUM_JOINTS];
+            if let Some(last_pol) = clip.ref_joint_pos.last() {
+                for (pol_i, &can_i) in manifest.kinematics.joint_map.iter().enumerate() {
+                    if can_i < WHEEL_START_INDEX {
+                        end_can[can_i] = last_pol[pol_i];
+                    }
+                }
+            }
+            let out = (
+                clip_idx,
+                clip.total_policy_steps,
+                clip.blend_steps,
+                clip.target_is_sit,
+                clip.target_is_elbow,
+                pt.wheel_virtual_kp,
+                wheel_kd,
+                JointVec16(end_can).discard_wheels(),
+            );
+            pkg.reset();
+            Some(out)
+        }) else {
+            return false;
+        };
+
+        let now_us = self.latest_proprio.monotonic_us;
+        let prev_wheel_dq: [f64; 4] = std::array::from_fn(|w| {
+            let dq = self.latest_proprio.joints[WHEEL_START_INDEX + w].dq;
+            if dq.is_finite() {
+                dq
+            } else {
+                0.0
+            }
+        });
+        let init_pg = self.latest_proprio.imu.projected_gravity;
+        let init_gyro_gravity = if init_pg.iter().all(|v| v.is_finite()) {
+            let n2 =
+                init_pg[0] * init_pg[0] + init_pg[1] * init_pg[1] + init_pg[2] * init_pg[2];
+            if n2 > 1e-12 {
+                let inv = 1.0 / n2.sqrt();
+                [init_pg[0] * inv, init_pg[1] * inv, init_pg[2] * inv]
+            } else {
+                [0.0, 0.0, -1.0]
+            }
+        } else {
+            [0.0, 0.0, -1.0]
+        };
+        let init_gyro_rad_s: [f64; 3] = std::array::from_fn(|k| {
+            let v = self.latest_proprio.imu.gyro_rad_s[k];
+            if v.is_finite() {
+                v
+            } else {
+                0.0
+            }
+        });
+
+        self.walk_cmd = WalkCommand::default();
+        self.ramped_walk_cmd = WalkCommand::default();
+        self.walk_vx_zero_pause_ticks = 0;
+        self.walk_vx_entered_high_reversal = false;
+        self.handstand_cmd = false;
+        self.handstand_ramped_yaw = 0.0;
+        self.cancel_broadjump("rl_posture");
+        self.clear_rl_standing_state();
+        self.force_wheel_stop = false;
+        self.grounded_hold_pose = None;
+        self.trace_tick_counter = 0;
+        self.fsm = FsmState::Transitioning;
+        self.transition_task = Some(TransitionTask::RlPosture {
+            policy_name: policy_name.clone(),
+            clip_name: clip_name.to_string(),
+            clip_idx,
+            step: 0,
+            total_policy_steps,
+            target_is_sit,
+            target_is_elbow,
+            target_profile,
+            pending_chain_clip,
+            pending_sit_down,
+            in_blend: false,
+            blend_step: 0,
+            blend_total: blend_steps,
+            blend_entry_pose: self.last_commanded_pose.discard_wheels(),
+            blend_entry_kp: JointVec16::zero(),
+            blend_entry_kd: JointVec16::zero(),
+            blend_target_pose,
+            wheel_q_rel: [0.0; 4],
+            prev_wheel_dq,
+            wheel_q_des: [0.0; 4],
+            wheel_virtual_kp,
+            wheel_kd,
+            infer_err_streak: 0,
+            last_tick_us: now_us,
+            last_imu_ts_us: self.latest_proprio.imu.timestamp_us,
+            gyro_gravity: init_gyro_gravity,
+            prev_gyro_rad_s: init_gyro_rad_s,
+            gyro_low_rate_hold_s: 0.25,
+        });
+        tracing::info!(
+            policy = %policy_name,
+            clip = clip_name,
+            clip_idx,
+            total_steps = total_policy_steps,
+            blend_steps,
+            target_is_sit,
+            target_is_elbow,
+            wheel_virtual_kp,
+            "RL Posture transition started (4-wheel-locked)"
+        );
+        true
+    }
+
+    pub(super) fn select_rl_eco_stand_clip(q: &[f64]) -> &'static str {
+        if is_all_elbow_pose(q) {
+            "10_stand_elbow_eco"
+        } else {
+            "09_stand_x_eco"
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_enter_rl_standing_from_live(
+        &mut self,
+        proprio: &ProprioFrame,
+        clip_name: &str,
+        reset_policy: bool,
+        wheel_q_rel: [f64; 4],
+        prev_wheel_dq: [f64; 4],
+        gyro_gravity: [f64; 3],
+        prev_gyro_rad_s: [f64; 3],
+        gyro_low_rate_hold_s: f64,
+    ) -> bool {
+        if self.height.supported
+            || self.controlled_fault_sit
+            || self.pending_disable_after_sit
+            || !self.safety.motor_output_enabled()
+        {
+            return false;
+        }
+        let uc = -proprio.imu.projected_gravity[2];
+        if proprio.online_mask() != 0xFFFF
+            || !proprio.imu.online
+            || !uc.is_finite()
+            || uc < RL_STANDING_MIN_UPRIGHT_COS
+        {
+            return false;
+        }
+        let Some(policy_name) = self.posture_policy_name() else {
+            return false;
+        };
+        let Some((clip_idx, hold_frame, wheel_virtual_kp, wheel_kd)) =
+            self.policies.get_mut(&policy_name).and_then(|pkg| {
+                let manifest = pkg.graph.manifest();
+                let pt = manifest.capabilities.posture_transitions.as_ref()?;
+                let clip_idx = pt.clip_index(clip_name)?;
+                let clip = pt.clips.get(clip_name)?;
+                if clip.total_policy_steps == 0 || clip.ref_joint_pos.is_empty() {
+                    return None;
+                }
+                let hold_frame = RL_STANDING_HOLD_FRAME.min(clip.total_policy_steps - 1);
+                let wheel_virtual_kp = pt.wheel_virtual_kp;
+                let wheel_kd: [f64; 4] = std::array::from_fn(|w| {
+                    let v = manifest.gains.infer_kd[WHEEL_START_INDEX + w];
+                    if v.is_finite() && v > 0.1 {
+                        v.clamp(0.5, 5.0)
+                    } else {
+                        4.0
+                    }
+                });
+                if reset_policy {
+                    pkg.reset();
+                }
+                Some((clip_idx, hold_frame, wheel_virtual_kp, wheel_kd))
+            })
+        else {
+            return false;
+        };
+        self.clear_standing_eco_state();
+        self.rl_standing = Some(RlStandingState {
+            policy_name: policy_name.clone(),
+            clip_name: clip_name.to_string(),
+            clip_idx,
+            step: 0,
+            hold_frame,
+            wheel_q_rel,
+            prev_wheel_dq,
+            wheel_q_des: wheel_q_rel,
+            wheel_virtual_kp,
+            wheel_kd,
+            infer_err_streak: 0,
+            last_tick_us: proprio.monotonic_us,
+            last_imu_ts_us: proprio.imu.timestamp_us,
+            gyro_gravity,
+            prev_gyro_rad_s,
+            gyro_low_rate_hold_s,
+        });
+        tracing::info!(
+            policy = %policy_name,
+            clip = clip_name,
+            hold_frame,
+            reset_policy,
+            "Entered continuous closed-loop RL eco-standing"
+        );
+        true
+    }
+
+    pub(super) fn try_enter_rl_standing(&mut self, proprio: &ProprioFrame) -> bool {
+        if !self.has_proprio {
+            return false;
+        }
+        let clip_name = Self::select_rl_eco_stand_clip(&proprio.positions().0);
+        let prev_wheel_dq: [f64; 4] = std::array::from_fn(|w| {
+            let dq = proprio.joints[WHEEL_START_INDEX + w].dq;
+            if dq.is_finite() { dq } else { 0.0 }
+        });
+        let pg = proprio.imu.projected_gravity;
+        let gg = if pg.iter().all(|v| v.is_finite()) {
+            let n2 = pg[0] * pg[0] + pg[1] * pg[1] + pg[2] * pg[2];
+            if n2 > 1e-12 {
+                let inv = 1.0 / n2.sqrt();
+                [pg[0] * inv, pg[1] * inv, pg[2] * inv]
+            } else {
+                [0.0, 0.0, -1.0]
+            }
+        } else {
+            [0.0, 0.0, -1.0]
+        };
+        let gyro: [f64; 3] = std::array::from_fn(|k| {
+            let v = proprio.imu.gyro_rad_s[k];
+            if v.is_finite() { v } else { 0.0 }
+        });
+        self.try_enter_rl_standing_from_live(
+            proprio,
+            clip_name,
+            true,
+            [0.0; 4],
+            prev_wheel_dq,
+            gg,
+            gyro,
+            0.25,
+        )
+    }
+
     pub(super) fn is_walking_high_speed_for_openloop(&self, proprio: &ProprioFrame) -> bool {
         let max_wheel_dq = proprio.joints[WHEEL_START_INDEX..NUM_JOINTS]
             .iter()
@@ -128,12 +476,31 @@ impl BrainEngine {
         let target_elbow = is_all_elbow_pose(&target.0);
 
         if from_grounded && has_any_elbow_rear_calf(&start.0) {
+            if is_all_elbow_pose(&start.0) {
+                let chain = if target_elbow {
+                    None
+                } else {
+                    Some("06_elbow_to_x_we".to_string())
+                };
+                if self.try_begin_rl_posture("08_sit_to_elbow", active_name.clone(), chain, false)
+                {
+                    return Ok(());
+                }
+            }
             bail!(
                 "StandUp refused: rear calves are on All-Elbow branch while Grounded (RR_calf={:.2}, RL_calf={:.2}); disable motors and return rear legs to X-zero before standing",
                 start.0[8],
                 start.0[11]
             );
         } else if from_grounded && target_elbow {
+            if self.try_begin_rl_posture(
+                "01_sit_to_x",
+                active_name.clone(),
+                Some("04_x_to_elbow_wsit".to_string()),
+                false,
+            ) {
+                return Ok(());
+            }
             self.begin_stand_up_chained(
                 start,
                 leg12_to_joint16(&X_POSE),
@@ -141,6 +508,11 @@ impl BrainEngine {
                 false,
                 Some(active_name),
             );
+        } else if from_grounded {
+            if self.try_begin_rl_posture("01_sit_to_x", active_name.clone(), None, false) {
+                return Ok(());
+            }
+            self.begin_stand_up_from(start, target, counts, false);
         } else if crosses_rear_knee_branch(&start.0, &target.0) {
             let (stand_kp, stand_kd) = self.active_stand_gains();
             let entry_kp = if self.last_commanded_kp.0[0] > 0.0 {
@@ -184,14 +556,14 @@ impl BrainEngine {
         pending_stance_flip_to: Option<String>,
     ) {
         let (stand_kp, stand_kd) = self.active_stand_gains();
-        let entry_kp = if self.fsm == FsmState::Grounded {
+        let entry_kp = if self.fsm == FsmState::Grounded && self.grounded_eco_blend == 0.0 {
             stand_kp
         } else if self.last_commanded_kp.0[0] > 0.0 {
             self.last_commanded_kp
         } else {
             stand_kp
         };
-        let entry_kd = if self.fsm == FsmState::Grounded {
+        let entry_kd = if self.fsm == FsmState::Grounded && self.grounded_eco_blend == 0.0 {
             stand_kd
         } else if self.last_commanded_kd.0[0] > 0.0 {
             self.last_commanded_kd
@@ -253,6 +625,18 @@ impl BrainEngine {
         entry_kd: JointVec16,
         pending_sit_down: bool,
     ) {
+        let q12_meas_rl: [f64; 12] = if self.has_proprio {
+            std::array::from_fn(|k| self.latest_proprio.joints[k].q)
+        } else {
+            std::array::from_fn(|k| entry_pose.0[k])
+        };
+        let rl_clip = match direction {
+            StanceDirection::XToElbow => Self::select_rl_x_to_elbow_clip(&q12_meas_rl),
+            StanceDirection::ElbowToX => Self::select_rl_elbow_to_x_clip(&q12_meas_rl),
+        };
+        if self.try_begin_rl_posture(rl_clip, target_profile.clone(), None, pending_sit_down) {
+            return;
+        }
         self.walk_cmd = WalkCommand::default();
         self.ramped_walk_cmd = WalkCommand::default();
         self.walk_vx_zero_pause_ticks = 0;
@@ -434,6 +818,14 @@ impl BrainEngine {
                         pending_sit_down: true,
                         ..
                     })
+                    | Some(TransitionTask::RlPosture {
+                        target_is_sit: true,
+                        ..
+                    })
+                    | Some(TransitionTask::RlPosture {
+                        pending_sit_down: true,
+                        ..
+                    })
             ) {
                 // Already recovering/sitting down; ignore duplicate L2/SitDown.
                 return Ok(());
@@ -451,6 +843,17 @@ impl BrainEngine {
             {
                 *pending_sit_down = true;
                 tracing::info!("SitDown queued after active StanceFlip completes");
+                return Ok(());
+            }
+            if let Some(TransitionTask::RlPosture {
+                pending_sit_down,
+                pending_chain_clip,
+                ..
+            }) = &mut self.transition_task
+            {
+                *pending_sit_down = true;
+                *pending_chain_clip = None;
+                tracing::info!("SitDown queued after active RlPosture completes");
                 return Ok(());
             }
         }
@@ -574,8 +977,14 @@ impl BrainEngine {
                 true,
             );
         } else if has_any_elbow_rear_calf(&start.0) {
-            // Safe All-Elbow SitDown: ALWAYS flip back to X (><) on all 4 wheels first,
-            // then fold cleanly into canonical X-zero [0;12] (never folds to -6.18!).
+            let active_name = self.policies.active_name().to_string();
+            if is_all_elbow_pose(&start.0)
+                && self.try_begin_rl_posture("07_elbow_to_sit", active_name.clone(), None, false)
+            {
+                return Ok(());
+            }
+            // Fallback All-Elbow SitDown when no RL posture policy is loaded:
+            // flip back to X (><) on all 4 wheels first, then fold cleanly into canonical X-zero [0;12].
             let (stand_kp, stand_kd) = self.active_stand_gains();
             let entry_kp = if self.last_commanded_kp.0[0] > 0.0 {
                 self.last_commanded_kp
@@ -592,7 +1001,6 @@ impl BrainEngine {
             } else {
                 start
             };
-            let active_name = self.policies.active_name().to_string();
             self.begin_stance_flip(
                 active_name,
                 StanceDirection::ElbowToX,
@@ -602,6 +1010,11 @@ impl BrainEngine {
                 true,
             );
         } else {
+            let active_name = self.policies.active_name().to_string();
+            let rl_sit_clip = Self::select_rl_x_to_sit_clip(&start.0);
+            if self.try_begin_rl_posture(rl_sit_clip, active_name, None, false) {
+                return Ok(());
+            }
             let sitting_target = JointVec16(kinematics.sitting_pose).discard_wheels();
             self.begin_sit_down_from(start, sitting_target, kinematics.sit_down_counts);
         }
@@ -838,6 +1251,14 @@ impl BrainEngine {
                     | TransitionTask::StanceFlip {
                         pending_sit_down: true,
                         ..
+                    }
+                    | TransitionTask::RlPosture {
+                        target_is_sit: true,
+                        ..
+                    }
+                    | TransitionTask::RlPosture {
+                        pending_sit_down: true,
+                        ..
                     },
                 ) => {
                     self.arbiter.force_revoke();
@@ -849,6 +1270,25 @@ impl BrainEngine {
                     tracing::info!(
                         reason,
                         "SitDown already active; queued automatic motor disable upon Grounded"
+                    );
+                    return Ok(());
+                }
+                Some(TransitionTask::RlPosture {
+                    pending_sit_down,
+                    pending_chain_clip,
+                    ..
+                }) => {
+                    *pending_sit_down = true;
+                    *pending_chain_clip = None;
+                    self.arbiter.force_revoke();
+                    self.pending_disable_after_sit = true;
+                    if self.pending_disable_started_us.is_none() {
+                        self.pending_disable_started_us = Some(now_us);
+                        self.pending_disable_defer_warned = false;
+                    }
+                    tracing::info!(
+                        reason,
+                        "RlPosture active; chained SitDown and motor disable upon completion"
                     );
                     return Ok(());
                 }
@@ -1455,7 +1895,7 @@ impl BrainEngine {
         }
         self.transition_task = Some(TransitionTask::Gesture(GesturePlayer::start(
             clip,
-            self.last_commanded_pose.discard_wheels(),
+            self.standing_handover_pose(),
         )));
         Ok(())
     }

@@ -40,6 +40,7 @@ impl BrainEngine {
     ) -> Result<(PolicyLoadReport, Option<LoadedPolicyPackage>)> {
         let kind = pkg.graph.manifest().kind;
         let has_jump = pkg.graph.manifest().capabilities.motion_jump.is_some();
+        let has_posture = pkg.graph.manifest().capabilities.posture_transitions.is_some();
         let (report, prev) = self.policies.register_returning_prev(pkg);
         if kind == doso_policy::PolicyKind::Recovery {
             self.recovery.set_policy(report.name.clone(), true);
@@ -48,6 +49,8 @@ impl BrainEngine {
             self.policies.bind_slot(s, &report.name)?;
         } else if has_jump {
             self.policies.bind_slot("backflip", &report.name)?;
+        } else if has_posture {
+            self.policies.bind_slot("posture", &report.name)?;
         }
         self.sync_height_spec();
         Ok((report, prev))
@@ -332,9 +335,10 @@ impl BrainEngine {
             || self.recovery.selected()
             || self.external.active
             || self.is_jump_active()
+            || self.is_rl_posture_active()
         {
             bail!(
-                "Policy rollback refused during shutdown, Recovery, ExternalControl, or MotionJump"
+                "Policy rollback refused during shutdown, Recovery, ExternalControl, MotionJump, or RlPosture"
             );
         }
         let affects_active = slot == "recovery"

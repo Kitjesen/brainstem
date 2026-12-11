@@ -564,10 +564,15 @@ fn push_touches_active_runtime(
         && (pkg.graph.manifest().capabilities.motion_jump.is_some()
             || matches!(slot, Some("backflip" | "jump"))
             || guard.jump_policy_name().as_deref() == Some(pkg.report.name.as_str()));
+    let touches_active_posture = guard.is_rl_posture_active()
+        && (pkg.graph.manifest().capabilities.posture_transitions.is_some()
+            || slot == Some("posture")
+            || guard.posture_policy_name().as_deref() == Some(pkg.report.name.as_str()));
     activate
         || guard.policies.active_name() == pkg.report.name
         || touches_recovery
         || touches_active_jump
+        || touches_active_posture
 }
 
 /// Hard physical-motion safety interlock required before hot-activating a new policy over HTTP.

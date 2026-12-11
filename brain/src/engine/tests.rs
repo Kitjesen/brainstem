@@ -7136,4 +7136,797 @@ command_limits:
             .unwrap();
         assert!((engine.walk_command().vx - 1.1).abs() < 1e-6);
     }
+
+    #[test]
+    fn rl_posture_multi_clip_handles_direct_elbow_sit_stand_wheelbase_and_200hz_wheel_lock() {
+        use crate::stance_transition::{is_all_elbow_pose, E_POSE, X_POSE, X_SIT_POSE};
+
+        const E_SIT_POSE: [f64; 12] = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.88, -6.19, 0.0, -2.88, 6.19,
+        ];
+        // Standing X pose at W_SIT=0.629m (exact terminal pose of 01_sit_to_x.npz)
+        const X_NARROW_POSE: [f64; 12] = [
+            0.0, -0.9215, 2.1438, 0.0, 0.9215, -2.1438, 0.0, 0.9215, -2.1438, 0.0, -0.9215, 2.1438,
+        ];
+
+        fn leg12_to_mj16(q12: &[f64; 12]) -> [f64; 16] {
+            [
+                q12[0], q12[1], q12[2], 0.0, q12[3], q12[4], q12[5], 0.0, q12[6], q12[7], q12[8],
+                0.0, q12[9], q12[10], q12[11], 0.0,
+            ]
+        }
+
+        fn clip_yaml(
+            name: &str,
+            start: &[f64; 12],
+            end: &[f64; 12],
+            steps: usize,
+            is_sit: bool,
+            is_elbow: bool,
+        ) -> String {
+            let s = leg12_to_mj16(start);
+            let e = leg12_to_mj16(end);
+            let mut pos_lines = String::new();
+            let mut vel_lines = String::new();
+            for k in 0..steps {
+                let u = k as f64 / (steps - 1).max(1) as f64;
+                let frame: Vec<String> = (0..16)
+                    .map(|i| format!("{:.4}", s[i] + u * (e[i] - s[i])))
+                    .collect();
+                pos_lines.push_str(&format!("          - [{}]\n", frame.join(", ")));
+                vel_lines.push_str(
+                    "          - [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]\n",
+                );
+            }
+            format!(
+                "      {name}:\n        total_policy_steps: {steps}\n        blend_steps: 5\n        target_is_sit: {is_sit}\n        target_is_elbow: {is_elbow}\n        ref_joint_pos:\n{pos_lines}        ref_joint_vel:\n{vel_lines}"
+            )
+        }
+
+        let clips_yaml = [
+            clip_yaml("01_sit_to_x", &X_SIT_POSE, &X_NARROW_POSE, 10, false, false),
+            clip_yaml("02a_x_to_sit_wx", &X_POSE, &X_SIT_POSE, 10, true, false),
+            clip_yaml("02b_x_to_sit_wsit", &X_NARROW_POSE, &X_SIT_POSE, 10, true, false),
+            clip_yaml("03_x_to_elbow_wx", &X_POSE, &E_POSE, 10, false, true),
+            clip_yaml("04_x_to_elbow_wsit", &X_NARROW_POSE, &E_POSE, 10, false, true),
+            clip_yaml("05_elbow_to_x_wx", &E_POSE, &X_POSE, 10, false, false),
+            clip_yaml("06_elbow_to_x_we", &E_POSE, &X_NARROW_POSE, 10, false, false),
+            clip_yaml("07_elbow_to_sit", &E_POSE, &E_SIT_POSE, 10, true, true),
+            clip_yaml("08_sit_to_elbow", &E_SIT_POSE, &E_POSE, 10, false, true),
+        ]
+        .join("");
+
+        let posture_yaml = format!(
+            r#"
+schema_version: 2
+name: thunder_posture_mock_v1
+description: mock 9-clip posture RL policy
+kind: custom
+robot: thunder_v4
+joint_order:
+  - fr_hip_joint
+  - fr_thigh_joint
+  - fr_calf_joint
+  - fr_foot_joint
+  - fl_hip_joint
+  - fl_thigh_joint
+  - fl_calf_joint
+  - fl_foot_joint
+  - rr_hip_joint
+  - rr_thigh_joint
+  - rr_calf_joint
+  - rr_foot_joint
+  - rl_hip_joint
+  - rl_thigh_joint
+  - rl_calf_joint
+  - rl_foot_joint
+model:
+  file: mock.onnx
+  step_dt_s: 0.02
+kinematics:
+  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
+inputs:
+  - tensor: obs
+    history:
+      length: 5
+      layout: term_major
+      order: oldest_first
+      padding: repeat_first
+    obs:
+      - gyro_gravity
+      - source: gyro_rad_s
+        scale: 1.0
+      - source: joint_pos_rel
+        subset: all16
+        scale: 1.0
+      - source: joint_vel
+        scale_per_group: [1.0, 1.0, 1.0, 1.0]
+      - last_action
+    tail_obs:
+      - motion_goal_window
+outputs:
+  action_tensor: actions
+action_decode:
+  scale_per_group: [0.4, 0.8, 1.0, 1.0]
+  lower_limits: [-0.39, -2.95, 0.0, -0.39, 0.0, -3.12, -0.39, 0.0, -6.22, -0.39, -2.95, 0.0, -6.0, -6.0, -6.0, -6.0]
+  upper_limits: [0.39, 0.0, 3.12, 0.39, 2.95, 0.0, 0.39, 2.95, 0.0, 0.39, 0.0, 6.22, 6.0, 6.0, 6.0, 6.0]
+  max_abs_raw_guard: 25.0
+gains:
+  kp:
+    hip: 120.0
+    thigh: 120.0
+    calf: 120.0
+  kd:
+    hip: 8.0
+    thigh: 8.0
+    calf: 8.0
+    wheel: 4.0
+capabilities:
+  posture_transitions:
+    num_goal_frames: 10
+    goal_frame_stride: 5
+    wheel_virtual_kp: 35.0
+    clips:
+{clips_yaml}"#
+        );
+
+        let posture_pkg = LoadedPolicyPackage::load_and_verify(
+            &posture_yaml,
+            b"mock-posture",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine
+            .register_policy(make_mock_locomotion_pkg("mock_x", &X_POSE), Some("stairs"))
+            .unwrap();
+        engine
+            .register_policy(
+                make_mock_locomotion_pkg("mock_elbow", &E_POSE),
+                Some("elbow"),
+            )
+            .unwrap();
+        // Auto-binds "posture" slot when slot == None and cannot be switched as locomotion
+        engine.register_policy(posture_pkg, None).unwrap();
+        assert_eq!(
+            engine.posture_policy_name().as_deref(),
+            Some("thunder_posture_mock_v1")
+        );
+        assert!(engine.switch_profile("posture").is_err());
+
+        // 1. Adaptive wheelbase selection check
+        assert_eq!(BrainEngine::select_rl_x_to_sit_clip(&X_POSE), "02a_x_to_sit_wx");
+        assert_eq!(
+            BrainEngine::select_rl_x_to_sit_clip(&X_NARROW_POSE),
+            "02b_x_to_sit_wsit"
+        );
+        assert_eq!(
+            BrainEngine::select_rl_x_to_elbow_clip(&X_POSE),
+            "03_x_to_elbow_wx"
+        );
+        assert_eq!(
+            BrainEngine::select_rl_x_to_elbow_clip(&X_NARROW_POSE),
+            "04_x_to_elbow_wsit"
+        );
+        assert_eq!(
+            BrainEngine::select_rl_elbow_to_x_clip(&E_POSE),
+            "06_elbow_to_x_we"
+        );
+
+        // 2. Grounded in E_SIT (after HAL boot circle unwrap) + active elbow -> direct 08_sit_to_elbow!
+        engine.switch_profile("elbow").unwrap();
+        let mut now_us = 1_000_000u64;
+        engine.step_with_inputs(
+            pose_proprio(now_us, &E_SIT_POSE),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.enable_motors().unwrap();
+        engine.stand_up().unwrap();
+        assert!(engine.is_rl_posture_active());
+        assert_eq!(
+            engine.status_snapshot(now_us).gesture_name,
+            "08_sit_to_elbow"
+        );
+
+        // Step with slight simulated wheel drift (+0.5 rad/s on FR wheel) to verify 200Hz virtual-kp opposes it with kp==0
+        let mut saw_opposing_wheel_vel = false;
+        for _ in 0..200 {
+            now_us += 5_000;
+            let is_50 = (now_us / 5_000).is_multiple_of(4);
+            let mut p = pose_proprio(now_us, &E_POSE);
+            p.joints[12].dq = 0.5;
+            engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, is_50);
+            assert!(engine.safety.latched_fault().is_none());
+            if let Some((cmd, _)) = engine.last_active_mit {
+                assert_eq!(cmd.0[12].kp, 0.0, "RS02 wheels must ALWAYS keep kp == 0.0");
+                if cmd.0[12].dq < -0.05 {
+                    saw_opposing_wheel_vel = true;
+                }
+            }
+            if engine.fsm != FsmState::Transitioning {
+                break;
+            }
+        }
+        assert!(
+            saw_opposing_wheel_vel,
+            "200Hz wheel_virtual_kp loop must actively oppose wheel drift"
+        );
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert!(is_all_elbow_pose(&engine.last_commanded_pose.0));
+
+        // 3. Standing in All-Elbow -> sit_down() directly runs 07_elbow_to_sit (zero X-flip!) -> Grounded(E_SIT)
+        engine.sit_down().unwrap();
+        assert_eq!(
+            engine.status_snapshot(now_us).gesture_name,
+            "07_elbow_to_sit"
+        );
+        for _ in 0..200 {
+            now_us += 5_000;
+            let is_50 = (now_us / 5_000).is_multiple_of(4);
+            engine.step_with_inputs(
+                pose_proprio(now_us, &E_SIT_POSE),
+                doso_core::RemotePadState::default(),
+                now_us,
+                is_50,
+            );
+            assert!(engine.safety.latched_fault().is_none());
+            if engine.fsm != FsmState::Transitioning {
+                break;
+            }
+        }
+        assert_eq!(engine.fsm, FsmState::Grounded);
+        let hold = engine.grounded_hold_pose.expect("parked at E_SIT");
+        assert!(
+            (hold.0[8] - (-6.19)).abs() < 1e-3 && (hold.0[11] - 6.19).abs() < 1e-3,
+            "Direct All-Elbow sit must park cleanly at E_SIT (±6.19), got RR={}, RL={}",
+            hold.0[8],
+            hold.0[11]
+        );
+
+        // 4. Grounded at X_SIT with elbow active -> chains 01_sit_to_x -> 04_x_to_elbow_wsit!
+        now_us += 20_000;
+        engine.step_with_inputs(
+            pose_proprio(now_us, &X_SIT_POSE),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.stand_up().unwrap();
+        assert_eq!(engine.status_snapshot(now_us).gesture_name, "01_sit_to_x");
+        let mut saw_chained_x2e = false;
+        for _ in 0..400 {
+            now_us += 5_000;
+            let is_50 = (now_us / 5_000).is_multiple_of(4);
+            engine.step_with_inputs(
+                pose_proprio(now_us, &X_NARROW_POSE),
+                doso_core::RemotePadState::default(),
+                now_us,
+                is_50,
+            );
+            assert!(engine.safety.latched_fault().is_none());
+            if engine.status_snapshot(now_us).gesture_name == "04_x_to_elbow_wsit" {
+                saw_chained_x2e = true;
+            }
+            if engine.fsm != FsmState::Transitioning {
+                break;
+            }
+        }
+        assert!(
+            saw_chained_x2e,
+            "X_SIT -> elbow stand_up must seamlessly chain 01_sit_to_x -> 04_x_to_elbow_wsit"
+        );
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert!(is_all_elbow_pose(&engine.last_commanded_pose.0));
+    }
+
+    #[test]
+    fn standing_eco_hold_engages_sagittal_ff_and_wakes_instantly_on_disturbance() {
+        use super::types::STANDING_ECO_KP_MIN_ELBOW;
+        use crate::stance_transition::{leg12_to_joint16, E_POSE};
+
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine
+            .register_policy(
+                make_mock_locomotion_pkg("mock_elbow", &E_POSE),
+                Some("elbow"),
+            )
+            .unwrap();
+        engine.switch_profile("elbow").unwrap();
+
+        let mut now_us = 1_000_000u64;
+        let mut settled = pose_proprio(now_us, &E_POSE);
+        settled.joints[0].q = E_POSE[0] + 0.02; // slight hip lateral settle
+        engine.step_with_inputs(settled, doso_core::RemotePadState::default(), now_us, true);
+        engine.enable_motors().unwrap();
+        engine.fsm = FsmState::Standing;
+        engine.last_commanded_pose = leg12_to_joint16(&E_POSE);
+
+        let (stand_kp, _) = engine.active_stand_gains();
+        assert!(stand_kp.0[8] >= 199.0, "stand_kp calf expected >= 200");
+
+        // First 24 ticks (0.48s) remain at full stand_kp with zero jump.
+        for _ in 0..24 {
+            now_us += 20_000;
+            settled.monotonic_us = now_us;
+            settled.imu.timestamp_us = now_us;
+            for j in &mut settled.joints {
+                j.last_seen_us = now_us;
+            }
+            engine.step_with_inputs(settled, doso_core::RemotePadState::default(), now_us, true);
+            assert!(
+                (engine.last_commanded_kp.0[8] - stand_kp.0[8]).abs() < 1e-6,
+                "Must stay at full stand_kp before idle delay expires"
+            );
+        }
+
+        // After 45 more stationary ticks (total 1.38s), eco-hold is fully engaged:
+        // softened leg Kp, positive sagittal gravity FF on rear calf, relaxed hip, zero wheel Kp.
+        for _ in 0..45 {
+            now_us += 20_000;
+            settled.monotonic_us = now_us;
+            settled.imu.timestamp_us = now_us;
+            for j in &mut settled.joints {
+                j.last_seen_us = now_us;
+            }
+            engine.step_with_inputs(settled, doso_core::RemotePadState::default(), now_us, true);
+        }
+        assert!(
+            engine.last_commanded_kp.0[8] < stand_kp.0[8] * 0.80,
+            "Eco-hold must soften calf Kp (got {} vs stand {})",
+            engine.last_commanded_kp.0[8],
+            stand_kp.0[8]
+        );
+        assert!(
+            engine.last_commanded_kp.0[8] >= STANDING_ECO_KP_MIN_ELBOW - 1e-6,
+            "Eco-hold calf Kp must stay >= floor (got {})",
+            engine.last_commanded_kp.0[8]
+        );
+        assert!(
+            engine.last_commanded_pose.0[8] > E_POSE[8] + 0.10,
+            "Eco-hold must apply positive sagittal gravity FF to All-Elbow RR calf (got {} vs nominal {})",
+            engine.last_commanded_pose.0[8],
+            E_POSE[8]
+        );
+        assert!(
+            (engine.last_commanded_pose.0[0] - (E_POSE[0] + 0.02)).abs() < 1e-3,
+            "Eco-hold must relax hip toward settled tire footprint without lateral-squeeze FF (got {})",
+            engine.last_commanded_pose.0[0]
+        );
+
+        // 1-tick push disturbance immediately wakes full stand_kp!
+        now_us += 20_000;
+        let mut pushed = settled;
+        pushed.monotonic_us = now_us;
+        pushed.imu.timestamp_us = now_us;
+        for j in &mut pushed.joints {
+            j.last_seen_us = now_us;
+        }
+        pushed.imu.gyro_rad_s = [0.0, 0.55, 0.0];
+        engine.step_with_inputs(pushed, doso_core::RemotePadState::default(), now_us, true);
+        assert!(
+            (engine.last_commanded_kp.0[8] - stand_kp.0[8]).abs() < 1e-6,
+            "Push disturbance must restore full stand_kp in 1 tick (got {})",
+            engine.last_commanded_kp.0[8]
+        );
+    }
+
+    #[test]
+    fn grounded_idle_unloads_to_low_kp_and_stands_up_smoothly() {
+        use super::types::{GROUNDED_IDLE_LEG_KD, GROUNDED_IDLE_LEG_KP, GROUNDED_IDLE_WHEEL_KD};
+        use crate::stance_transition::{X_POSE, X_SIT_POSE};
+
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine
+            .register_policy(make_mock_locomotion_pkg("mock_x", &X_POSE), Some("stairs"))
+            .unwrap();
+        engine.switch_profile("stairs").unwrap();
+
+        let mut now_us = 1_000_000u64;
+        let mut rest = pose_proprio(now_us, &X_SIT_POSE);
+        engine.step_with_inputs(rest, doso_core::RemotePadState::default(), now_us, true);
+        engine.enable_motors().unwrap();
+
+        // Latch Grounded hold at [0; 12] on tick 1.
+        now_us += 20_000;
+        rest.monotonic_us = now_us;
+        rest.imu.timestamp_us = now_us;
+        for j in &mut rest.joints {
+            j.last_seen_us = now_us;
+        }
+        engine.step_with_inputs(rest, doso_core::RemotePadState::default(), now_us, true);
+        let (stand_kp, _) = engine.active_stand_gains();
+        assert!((engine.last_commanded_kp.0[0] - stand_kp.0[0]).abs() < 1e-6);
+
+        // Simulate slight uneven floor sag (+0.03 rad on thighs) while stationary.
+        rest.joints[1].q = 0.03;
+        rest.joints[4].q = -0.03;
+        for _ in 0..60 {
+            now_us += 20_000;
+            rest.monotonic_us = now_us;
+            rest.imu.timestamp_us = now_us;
+            for j in &mut rest.joints {
+                j.last_seen_us = now_us;
+            }
+            engine.step_with_inputs(rest, doso_core::RemotePadState::default(), now_us, true);
+        }
+
+        assert!(
+            (engine.last_commanded_kp.0[1] - GROUNDED_IDLE_LEG_KP).abs() < 1e-6,
+            "Grounded idle must unload leg Kp to 15.0 (got {})",
+            engine.last_commanded_kp.0[1]
+        );
+        assert!(
+            (engine.last_commanded_kd.0[1] - GROUNDED_IDLE_LEG_KD).abs() < 1e-6,
+            "Grounded idle must unload leg Kd to 3.0 (got {})",
+            engine.last_commanded_kd.0[1]
+        );
+        assert!(
+            (engine.last_commanded_kd.0[WHEEL_START_INDEX] - GROUNDED_IDLE_WHEEL_KD).abs() < 1e-6,
+            "Grounded idle must set wheel Kd to 2.0 (got {})",
+            engine.last_commanded_kd.0[WHEEL_START_INDEX]
+        );
+        assert!(
+            (engine.last_commanded_pose.0[1] - 0.03).abs() < 1e-6,
+            "Grounded idle must track settled floor pose to eliminate fighting torque"
+        );
+        assert!(
+            engine.grounded_hold_pose.expect("hold preserved").0[1].abs() < 1e-6,
+            "Latched grounded_hold_pose anchor must remain unchanged"
+        );
+
+        // StandUp from unloaded Grounded must succeed immediately and ramp smoothly from kp=15!
+        engine.stand_up().unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        now_us += 20_000;
+        rest.monotonic_us = now_us;
+        rest.imu.timestamp_us = now_us;
+        for j in &mut rest.joints {
+            j.last_seen_us = now_us;
+        }
+        engine.step_with_inputs(rest, doso_core::RemotePadState::default(), now_us, true);
+        assert!(
+            engine.last_commanded_kp.0[1] < 40.0,
+            "StandUp from unloaded Grounded must ramp smoothly from low idle Kp (got {})",
+            engine.last_commanded_kp.0[1]
+        );
+    }
+
+    #[test]
+    fn full_rl_standing_and_walking_zero_idle_use_eco_stand_clips_with_1_tick_walk_wake() {
+        use super::types::{RL_STANDING_HOLD_FRAME, WALKING_ECO_IDLE_TICKS};
+        use crate::stance_transition::{X_POSE, X_SIT_POSE};
+        use doso_core::WalkCommand;
+        use doso_policy::LoadedPolicyPackage;
+
+        let x_pol = "[-0.12, -0.93, 1.96, 0.0, 0.12, 0.93, -1.96, 0.0, 0.12, 0.93, -1.96, 0.0, -0.12, -0.93, 1.96, 0.0]";
+        let e_pol = "[-0.12, -0.89, 1.76, 0.0, 0.12, 0.89, -1.76, 0.0, 0.12, 1.92, -4.44, 0.0, -0.12, -1.92, 4.44, 0.0]";
+        let zeros = "[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]";
+        let make_frames = |row: &str, n: usize| -> String {
+            (0..n)
+                .map(|_| format!("          - {row}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let x10 = make_frames(x_pol, 10);
+        let z10 = make_frames(zeros, 10);
+        let x40 = make_frames(x_pol, 40);
+        let e40 = make_frames(e_pol, 40);
+        let z40 = make_frames(zeros, 40);
+        let posture_yaml = format!(
+            r#"schema_version: 2
+name: thunder_posture_mock_11
+kind: custom
+robot: thunder_v4
+joint_order:
+  - fr_hip_joint
+  - fr_thigh_joint
+  - fr_calf_joint
+  - fr_foot_joint
+  - fl_hip_joint
+  - fl_thigh_joint
+  - fl_calf_joint
+  - fl_foot_joint
+  - rr_hip_joint
+  - rr_thigh_joint
+  - rr_calf_joint
+  - rr_foot_joint
+  - rl_hip_joint
+  - rl_thigh_joint
+  - rl_calf_joint
+  - rl_foot_joint
+model:
+  file: mock.onnx
+  step_dt_s: 0.02
+kinematics:
+  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
+inputs:
+  - tensor: obs
+    history:
+      length: 5
+      layout: term_major
+      order: oldest_first
+      padding: repeat_first
+    obs:
+      - gyro_gravity
+      - source: gyro_rad_s
+        scale: 1.0
+      - source: joint_pos_rel
+        subset: all16
+        scale: 1.0
+      - source: joint_vel
+        scale_per_group: [1.0, 1.0, 1.0, 1.0]
+      - last_action
+    tail_obs:
+      - motion_goal_window
+outputs:
+  action_tensor: actions
+action_decode:
+  scale_per_group: [0.4, 0.8, 1.0, 1.0]
+  lower_limits: [-0.39, -2.95, 0.0, -0.39, 0.0, -3.12, -0.39, 0.0, -6.22, -0.39, -2.95, 0.0, -6.0, -6.0, -6.0, -6.0]
+  upper_limits: [0.39, 0.0, 3.12, 0.39, 2.95, 0.0, 0.39, 2.95, 0.0, 0.39, 0.0, 6.22, 6.0, 6.0, 6.0, 6.0]
+  max_abs_raw_guard: 25.0
+gains:
+  kp:
+    hip: 120.0
+    thigh: 120.0
+    calf: 120.0
+  kd:
+    hip: 8.0
+    thigh: 8.0
+    calf: 8.0
+    wheel: 4.0
+capabilities:
+  posture_transitions:
+    num_goal_frames: 10
+    goal_frame_stride: 5
+    wheel_virtual_kp: 35.0
+    clips:
+      01_sit_to_x:
+        total_policy_steps: 10
+        blend_steps: 5
+        target_is_sit: false
+        target_is_elbow: false
+        ref_joint_pos:
+{x10}
+        ref_joint_vel:
+{z10}
+      09_stand_x_eco:
+        total_policy_steps: 40
+        blend_steps: 5
+        target_is_sit: false
+        target_is_elbow: false
+        ref_joint_pos:
+{x40}
+        ref_joint_vel:
+{z40}
+      10_stand_elbow_eco:
+        total_policy_steps: 40
+        blend_steps: 5
+        target_is_sit: false
+        target_is_elbow: true
+        ref_joint_pos:
+{e40}
+        ref_joint_vel:
+{z40}
+"#
+        );
+
+        let posture_pkg = LoadedPolicyPackage::load_and_verify(
+            &posture_yaml,
+            b"mock-posture-11",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine
+            .register_policy(make_mock_locomotion_pkg("mock_x", &X_POSE), Some("stairs"))
+            .unwrap();
+        engine.register_policy(posture_pkg, None).unwrap();
+        engine.switch_profile("stairs").unwrap();
+
+        let mut now_us = 1_000_000u64;
+        let p_sit = pose_proprio(now_us, &X_SIT_POSE);
+        engine.step_with_inputs(p_sit, doso_core::RemotePadState::default(), now_us, true);
+        engine.enable_motors().unwrap();
+
+        // 1. StandUp runs 01_sit_to_x -> hands STRAIGHT into continuous RL eco-standing (zero PD hop)!
+        engine.stand_up().unwrap();
+        assert_eq!(engine.status_snapshot(now_us).gesture_name, "01_sit_to_x");
+        for _ in 0..80 {
+            now_us += 5_000;
+            let is_50 = (now_us / 5_000).is_multiple_of(4);
+            engine.step_with_inputs(
+                pose_proprio(now_us, &X_POSE),
+                doso_core::RemotePadState::default(),
+                now_us,
+                is_50,
+            );
+            if engine.fsm == FsmState::Standing {
+                break;
+            }
+        }
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert!(
+            engine.is_rl_standing_active(),
+            "Standing must immediately run continuous RL eco-standing (09_stand_x_eco)"
+        );
+
+        // Run 40 more 50Hz ticks -> step pins cleanly at RL_STANDING_HOLD_FRAME (25) with wheel kp == 0!
+        for _ in 0..40 {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                pose_proprio(now_us, &X_POSE),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+        }
+        assert!(engine.is_rl_standing_active());
+        assert_eq!(
+            engine.rl_standing.as_ref().unwrap().step,
+            RL_STANDING_HOLD_FRAME
+        );
+        assert!((engine.last_commanded_kp.0[0] - 120.0).abs() < 1e-6);
+        assert_eq!(engine.last_commanded_kp.0[WHEEL_START_INDEX], 0.0);
+
+        // 2. StartWalk wakes Walking immediately (clears rl_standing on tick 1).
+        engine
+            .set_walk_velocity(WalkCommand {
+                vx: 0.5,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        now_us += 20_000;
+        engine.step_with_inputs(
+            pose_proprio(now_us, &X_POSE),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        assert_eq!(engine.fsm, FsmState::Walking);
+        assert!(!engine.is_rl_standing_active());
+
+        // 3. Release stick to (0,0,0): after ramped_walk_cmd zeroes + WALKING_ECO_IDLE_TICKS (1.5s),
+        //    Walking auto-delegates to RL eco-standing without changing FSM state!
+        engine.set_walk_velocity(WalkCommand::default()).unwrap();
+        for _ in 0..(WALKING_ECO_IDLE_TICKS + 40) {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                pose_proprio(now_us, &X_POSE),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+        }
+        assert_eq!(engine.fsm, FsmState::Walking);
+        assert!(
+            engine.is_rl_standing_active(),
+            "Walking at (0,0,0) stationary for 1.5s must auto-engage RL eco-standing"
+        );
+
+        // 4. Touch stick -> wakes locomotion RL in 1 tick!
+        engine
+            .set_walk_velocity(WalkCommand {
+                vx: 0.4,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        now_us += 20_000;
+        engine.step_with_inputs(
+            pose_proprio(now_us, &X_POSE),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        assert_eq!(engine.fsm, FsmState::Walking);
+        assert!(
+            !engine.is_rl_standing_active(),
+            "Any non-zero walk command must wake locomotion RL in 1 tick"
+        );
+    }
+
+    #[test]
+    fn recovery_one_tap_enters_from_grounded_enabled_or_fallen_grpc_and_refuses_upright_or_yunzhuo() {
+        use crate::stance_transition::{X_POSE, X_SIT_POSE};
+
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine
+            .register_policy(make_mock_locomotion_pkg("mock_x", &X_POSE), Some("stairs"))
+            .unwrap();
+        engine.switch_profile("stairs").unwrap();
+        let rec_pkg = LoadedPolicyPackage::load_from_dir(
+            repo_root().join("models/packages/thunder_recovery_v0_0_13"),
+        )
+        .unwrap();
+        engine.register_policy(rec_pkg, Some("recovery")).unwrap();
+
+        let mut now_us = 1_000_000u64;
+        let sit_proprio = pose_proprio(now_us, &X_SIT_POSE);
+        engine.step_with_inputs(sit_proprio, doso_core::RemotePadState::default(), now_us, true);
+
+        // 1. Grounded + motors enabled + App gRPC lease -> one-tap recovery is available & auto-cleans.
+        engine.enable_motors().unwrap();
+        engine.arbiter.acquire_grpc("app-user", now_us).unwrap();
+        assert_eq!(engine.fsm, FsmState::Grounded);
+        assert!(engine.safety.motor_output_enabled());
+        assert_eq!(engine.arbiter.owner(), doso_core::ControlOwner::Grpc);
+        assert_eq!(engine.recovery_status().availability, 2);
+
+        let token = engine.recovery_enter("op-grounded-enabled", now_us).unwrap();
+        assert_eq!(engine.arbiter.owner(), doso_core::ControlOwner::None);
+        assert!(!engine.safety.motor_output_enabled());
+        engine.recovery_exit(&token).unwrap();
+
+        // 2. Upright Standing refuses recovery_enter.
+        now_us += 20_000;
+        engine.step_with_inputs(
+            pose_proprio(now_us, &X_POSE),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.enable_motors().unwrap();
+        engine.fsm = FsmState::Standing;
+        assert_eq!(engine.recovery_status().availability, 1);
+        assert!(engine.recovery_enter("op-upright", now_us).is_err());
+
+        // 3. Fallen while Standing + App gRPC lease -> available & one-tap enter succeeds.
+        engine.arbiter.acquire_grpc("app-user", now_us).unwrap();
+        now_us += 20_000;
+        let mut fallen = pose_proprio(now_us, &X_POSE);
+        fallen.imu.projected_gravity = [0.0, 0.95, -0.30]; // upright_cos = 0.30 < 0.65
+        engine.step_with_inputs(fallen, doso_core::RemotePadState::default(), now_us, true);
+        assert_eq!(engine.recovery_status().availability, 2);
+        let token2 = engine.recovery_enter("op-fallen", now_us).unwrap();
+        assert_eq!(engine.arbiter.owner(), doso_core::ControlOwner::None);
+        assert!(!engine.safety.motor_output_enabled());
+        engine.recovery_exit(&token2).unwrap();
+
+        // 4. Yunzhuo remote owner still blocks recovery_enter even when Grounded/fallen.
+        now_us += 20_000;
+        let mut fallen_yz = pose_proprio(now_us, &X_SIT_POSE);
+        fallen_yz.imu.projected_gravity = [0.0, 0.95, -0.30];
+        engine.step_with_inputs(fallen_yz, doso_core::RemotePadState::default(), now_us, true);
+        engine.arbiter.preempt_yunzhuo(now_us);
+        assert_eq!(engine.recovery_status().availability, 1);
+        assert!(engine.recovery_enter("op-yunzhuo", now_us).is_err());
+    }
 }

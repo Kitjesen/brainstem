@@ -111,6 +111,14 @@ impl BrainEngine {
             }
         }
         let grounded_free = self.recovery_status().availability == 2 && !self.recovery.selected();
+        if grounded_free {
+            if self.arbiter.owner() != doso_core::ControlOwner::None {
+                self.arbiter.force_revoke();
+            }
+            if self.safety.motor_output_enabled() || self.fsm != FsmState::Grounded {
+                let _ = self.disable_motors(false);
+            }
+        }
         self.recovery.enter(op_id, grounded_free, now_us)
     }
 
@@ -179,6 +187,8 @@ impl BrainEngine {
                     "Recovery exited cleanly from Standing -> chaining XToElbow StanceFlip for active All-Elbow profile"
                 );
             } else {
+                self.clear_rl_standing_state();
+                self.clear_standing_eco_state();
                 if self.height.supported {
                     self.height.anchor_height(self.height.max_m);
                     self.height.start_handover(hold_pose, stand_kp, stand_kd);

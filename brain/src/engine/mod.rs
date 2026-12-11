@@ -72,6 +72,14 @@ pub struct BrainEngine {
     /// Cached `(cmd, dispatch_mode)` re-dispatched on 200Hz non-policy ticks.
     last_active_mit: Option<(MitCmd16, MitDispatchMode)>,
     grounded_hold_pose: Option<JointVec16>,
+    grounded_idle_ticks: usize,
+    grounded_eco_blend: f64,
+    standing_entry_pose: Option<JointVec16>,
+    standing_nominal_pose: Option<JointVec16>,
+    standing_eco_idle_ticks: usize,
+    standing_eco_blend: f64,
+    rl_standing: Option<RlStandingState>,
+    walking_eco_idle_ticks: usize,
     trace_tick_counter: u64,
     latest_proprio: ProprioFrame,
     has_proprio: bool,
@@ -155,6 +163,14 @@ impl BrainEngine {
             last_commanded_kd: JointVec16::zero(),
             last_active_mit: None,
             grounded_hold_pose: None,
+            grounded_idle_ticks: 0,
+            grounded_eco_blend: 0.0,
+            standing_entry_pose: None,
+            standing_nominal_pose: None,
+            standing_eco_idle_ticks: 0,
+            standing_eco_blend: 0.0,
+            rl_standing: None,
+            walking_eco_idle_ticks: 0,
             trace_tick_counter: 0,
             latest_proprio: ProprioFrame::default(),
             has_proprio: false,
@@ -210,6 +226,40 @@ impl BrainEngine {
 
     pub fn controlled_fault_sit(&self) -> bool {
         self.controlled_fault_sit
+    }
+
+    pub fn is_rl_posture_active(&self) -> bool {
+        matches!(self.transition_task, Some(TransitionTask::RlPosture { .. }))
+    }
+
+    pub fn is_rl_standing_active(&self) -> bool {
+        self.rl_standing.is_some()
+    }
+
+    pub(super) fn clear_standing_eco_state(&mut self) {
+        self.standing_entry_pose = None;
+        self.standing_nominal_pose = None;
+        self.standing_eco_idle_ticks = 0;
+        self.standing_eco_blend = 0.0;
+    }
+
+    pub(super) fn clear_rl_standing_state(&mut self) {
+        self.rl_standing = None;
+        self.walking_eco_idle_ticks = 0;
+    }
+
+    pub(super) fn clear_grounded_eco_state(&mut self) {
+        self.grounded_idle_ticks = 0;
+        self.grounded_eco_blend = 0.0;
+    }
+
+    pub(super) fn standing_handover_pose(&self) -> JointVec16 {
+        if self.rl_standing.is_some() && self.has_proprio {
+            return self.latest_proprio.positions().discard_wheels();
+        }
+        self.standing_nominal_pose
+            .unwrap_or(self.last_commanded_pose)
+            .discard_wheels()
     }
 
     pub fn rt_shm_flags(&self) -> (FsmState, ControlOwner, bool, bool) {
@@ -323,10 +373,14 @@ impl BrainEngine {
     }
 
     pub fn recovery_status(&self) -> RecoverySnapshot {
+        let is_fallen = self.has_proprio
+            && self.latest_proprio.imu.online
+            && self.latest_proprio.imu.projected_gravity[2].is_finite()
+            && (-self.latest_proprio.imu.projected_gravity[2]) < 0.65;
+        let grounded_or_fallen = self.fsm == FsmState::Grounded || is_fallen;
         let grounded_free = !self.shutting_down
-            && self.fsm == FsmState::Grounded
-            && !self.safety.motor_output_enabled()
-            && self.arbiter.owner() == ControlOwner::None
+            && grounded_or_fallen
+            && self.arbiter.owner() != ControlOwner::Yunzhuo
             && !self.external.active;
         self.recovery.snapshot(grounded_free)
     }
@@ -358,6 +412,20 @@ impl BrainEngine {
             Some(TransitionTask::Gesture(g)) => (BodyTransitionKind::Gesture, g.name().to_string()),
             Some(TransitionTask::MotionJump { policy_name, .. }) => {
                 (BodyTransitionKind::Gesture, policy_name.clone())
+            }
+            Some(TransitionTask::RlPosture {
+                clip_name,
+                target_is_sit,
+                pending_sit_down,
+                ..
+            }) => {
+                if *target_is_sit || *pending_sit_down {
+                    (BodyTransitionKind::SitDown, clip_name.clone())
+                } else if clip_name.contains("sit_to_") {
+                    (BodyTransitionKind::StandUp, clip_name.clone())
+                } else {
+                    (BodyTransitionKind::Gesture, clip_name.clone())
+                }
             }
             _ => (BodyTransitionKind::None, String::new()),
         };

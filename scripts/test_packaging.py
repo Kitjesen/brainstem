@@ -131,6 +131,7 @@ class TestBrainstemPackagers(unittest.TestCase):
                 "doso-policy-thunder_elbow_v0_6_5-v0.0.99.tar.gz",
                 "doso-policy-thunder_height_v1_0_0-v0.0.99.tar.gz",
                 "doso-policy-thunder_backflip_v5_1_0-v0.0.99.tar.gz",
+                "doso-policy-thunder_posture_v1_0_0-v0.0.99.tar.gz",
                 "doso-policy-thunder_recovery_v0_0_13-v0.0.99.tar.gz",
             ):
                 self.assertTrue((dist_dir / fname).is_file(), f"missing {fname}")

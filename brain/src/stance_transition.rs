@@ -548,6 +548,18 @@ pub fn solve_vertical_support_forces(
     f
 }
 
+#[inline]
+fn vdot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Exact upright sagittal gravity-compensation torques `[hip=0, thigh, calf]` combining:
+/// 1. Vertical ground reaction force balance `-J_foot[2, :] * fz[leg]`
+/// 2. Link self-weight gravitational bias (`thigh`, `calf`, `foot` CoMs)
+///
+/// Hip feedforward is intentionally zeroed because rubber tires on ground resist lateral slip
+/// via tire friction `F_y`; injecting vertical-only `-J_foot[2, hip] * fz` (~20-26 Nm) forces
+/// opposing hips to squeeze sideways against the floor, nearly doubling static copper heat.
 fn static_gravity_ff_torques(
     q12: &[f64; 12],
     feet: &[[f64; 3]; 4],
@@ -555,15 +567,33 @@ fn static_gravity_ff_torques(
     scale: f64,
 ) -> [f64; 12] {
     let fz = solve_vertical_support_forces(feet, [com[0], com[1]], ROBOT_WEIGHT_N * scale);
+    let g_up = [0.0, 0.0, GRAVITY * scale];
     let mut tau = [0.0; 12];
     for leg in 0..4 {
-        let j = leg_jacobian(leg, [q12[3 * leg], q12[3 * leg + 1], q12[3 * leg + 2]]);
-        // tau = -J^T * [0, 0, fz[leg]] = -J[2, :] * fz[leg]
-        tau[3 * leg] = -j[2][0] * fz[leg];
-        tau[3 * leg + 1] = -j[2][1] * fz[leg];
-        tau[3 * leg + 2] = -j[2][2] * fz[leg];
+        let g = &LEG_GEOM[leg];
+        let q3 = [q12[3 * leg], q12[3 * leg + 1], q12[3 * leg + 2]];
+        let ch = leg_chain(leg, q3);
+        let c1 = vcross(ch.ax1, vsub(ch.p_foot, ch.p1));
+        let c2 = vcross(ch.ax2, vsub(ch.p_foot, ch.p2));
+
+        // Link gravity torque opposing downward weight [0,0,-m*g]: +ax . ((com - p_joint) x [0,0,+m*g])
+        let bias_thigh = vdot(ch.ax1, vcross(vsub(ch.com_thigh, ch.p1), vscale(g_up, g.m_thigh)))
+            + vdot(ch.ax1, vcross(vsub(ch.com_calf, ch.p1), vscale(g_up, g.m_calf)))
+            + vdot(ch.ax1, vcross(vsub(ch.com_foot, ch.p1), vscale(g_up, g.m_foot)));
+        let bias_calf = vdot(ch.ax2, vcross(vsub(ch.com_calf, ch.p2), vscale(g_up, g.m_calf)))
+            + vdot(ch.ax2, vcross(vsub(ch.com_foot, ch.p2), vscale(g_up, g.m_foot)));
+
+        tau[3 * leg] = 0.0;
+        tau[3 * leg + 1] = -c1[2] * fz[leg] + bias_thigh;
+        tau[3 * leg + 2] = -c2[2] * fz[leg] + bias_calf;
     }
     tau
+}
+
+/// Public sagittal gravity-compensation torques `[hip=0, thigh, calf]` for static `Standing` hold.
+pub fn static_sagittal_gravity_ff_torques(q12: &[f64; 12]) -> [f64; 12] {
+    let (feet, com) = fk_feet_and_com(q12);
+    static_gravity_ff_torques(q12, &feet, com, 1.0)
 }
 
 /// Computes the static gravity-compensated standing target `q_stand + tau_ff / stand_kp`
@@ -939,6 +969,18 @@ mod tests {
         assert!(is_all_elbow_pose(&E_POSE));
         assert!(crosses_rear_knee_branch(&X_POSE, &E_POSE));
         assert!(crosses_rear_knee_branch(&E_POSE, &X_POSE));
+
+        // Sagittal gravity FF matches MuJoCo inverse-dynamics bias+GRF and leaves hips free of lateral squeeze.
+        let tx = static_sagittal_gravity_ff_torques(&X_POSE);
+        let te = static_sagittal_gravity_ff_torques(&E_POSE);
+        for leg in 0..4 {
+            assert_eq!(tx[3 * leg], 0.0, "X hip FF must be 0 to avoid lateral squeeze");
+            assert_eq!(te[3 * leg], 0.0, "E hip FF must be 0 to avoid lateral squeeze");
+        }
+        assert!((tx[1] - 6.98).abs() < 0.4, "X FR_thigh FF got {}", tx[1]);
+        assert!((tx[2] - 15.71).abs() < 0.5, "X FR_calf FF got {}", tx[2]);
+        assert!((te[7] - 10.87).abs() < 0.5, "E RR_thigh FF got {}", te[7]);
+        assert!((te[8] - 23.74).abs() < 0.6, "E RR_calf FF got {}", te[8]);
     }
 
     #[test]
