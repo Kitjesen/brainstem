@@ -1,8 +1,8 @@
 schema_version: 2
 name: thunder_posture_v1_0_0
-description: Thunder V5 SuperMimic 11-clip 4-wheel-locked full-RL posture transitions
-  & heavy-perturbation eco-standing (Sit<->X, X<->All-Elbow, All-Elbow<->Sit, X/Elbow
-  Eco-Stand)
+description: Thunder V5 SuperMimic v5d 11-clip full-RL posture transitions & eco-standing
+  (AuxState + 50% L-R Mirror + Gearbox Friction DR; 85/85 100% pass, 0.35deg L-R symmetry,
+  21.1W X / 40.4W Elbow)
 kind: custom
 robot: thunder_v4
 joint_order:
@@ -24,7 +24,7 @@ joint_order:
 - rl_foot_joint
 model:
   file: model.onnx
-  sha256: acb7edf2ef3d4303091069684d2a2118e0dc76f64a7562647e36192ecaafe8e7
+  sha256: e31cc8e11a66b713866f85a5a4cd67cd48e7251af17f5185ff4f5c201cd19161
   step_dt_s: 0.02
 kinematics:
   standing_pose:
