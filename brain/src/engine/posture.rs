@@ -55,6 +55,181 @@ impl BrainEngine {
         }
     }
 
+    pub fn allpose_policy_name(&self) -> Option<String> {
+        if let Some(name) = self.policies.slots().get("allpose") {
+            if self
+                .policies
+                .get(name)
+                .is_some_and(|p| p.graph.manifest().capabilities.all_pose.is_some())
+            {
+                return Some(name.clone());
+            }
+        }
+        for r in self.policies.reports() {
+            if self
+                .policies
+                .get(&r.name)
+                .is_some_and(|p| p.graph.manifest().capabilities.all_pose.is_some())
+            {
+                return Some(r.name);
+            }
+        }
+        None
+    }
+
+    pub(super) fn try_begin_allpose(
+        &mut self,
+        mode: AllPoseMode,
+        target_profile: String,
+    ) -> bool {
+        if self.controlled_fault_sit {
+            return false;
+        }
+        // Time-free 1-tick in-place retargeting when AllPose is already running!
+        if let Some(TransitionTask::AllPose {
+            mode: active_mode,
+            target_profile: active_prof,
+            step,
+            settled_streak,
+            ..
+        }) = &mut self.transition_task
+        {
+            if *active_mode != mode {
+                tracing::info!(
+                    from = active_mode.label(),
+                    to = mode.label(),
+                    "AllPose in-place 1-tick mode retarget"
+                );
+                *active_mode = mode;
+                *step = 0;
+                *settled_streak = 0;
+            }
+            *active_prof = target_profile;
+            return true;
+        }
+        let Some(policy_name) = self.allpose_policy_name() else {
+            return false;
+        };
+        let Some(ap) = self.policies.get_mut(&policy_name).and_then(|pkg| {
+            let ap = pkg.graph.manifest().capabilities.all_pose?;
+            if self.has_proprio && !ap.supports_fall_recovery {
+                let uc = -self.latest_proprio.imu.projected_gravity[2];
+                if !self.latest_proprio.imu.online || !uc.is_finite() || uc < 0.65 {
+                    return None;
+                }
+            }
+            pkg.reset();
+            Some(ap)
+        }) else {
+            return false;
+        };
+        let start_pose = if self.has_proprio {
+            Self::sanitize_joint_vec16(self.latest_proprio.positions(), self.last_commanded_pose)
+        } else {
+            self.last_commanded_pose
+        };
+        let prev_leg_target: [f64; 12] = std::array::from_fn(|k| start_pose.0[k]);
+        self.walk_cmd = WalkCommand::default();
+        self.ramped_walk_cmd = WalkCommand::default();
+        self.walk_vx_zero_pause_ticks = 0;
+        self.walk_vx_entered_high_reversal = false;
+        self.handstand_cmd = false;
+        self.handstand_ramped_yaw = 0.0;
+        self.cancel_broadjump("allpose");
+        self.clear_rl_standing_state();
+        self.force_wheel_stop = false;
+        self.grounded_hold_pose = None;
+        self.trace_tick_counter = 0;
+        self.fsm = FsmState::Transitioning;
+        self.transition_task = Some(TransitionTask::AllPose {
+            policy_name: policy_name.clone(),
+            mode,
+            target_profile,
+            step: 0,
+            timeout_ticks: ap.timeout_ticks,
+            settle_ticks: ap.settle_ticks,
+            settled_streak: 0,
+            prev_leg_target,
+            max_leg_rate_rad_s: ap.max_leg_rate_rad_s,
+            stand_rms_tol_rad: ap.stand_rms_tol_rad,
+            sit_rms_tol_rad: ap.sit_rms_tol_rad,
+            infer_err_streak: 0,
+        });
+        tracing::info!(
+            policy = %policy_name,
+            mode = mode.label(),
+            timeout_ticks = ap.timeout_ticks,
+            "Unified AllPose transition started"
+        );
+        true
+    }
+
+    pub(super) fn try_enter_allpose_standing(
+        &mut self,
+        proprio: &ProprioFrame,
+        mode: AllPoseMode,
+        reset_policy: bool,
+        prev_leg_target: [f64; 12],
+    ) -> bool {
+        if self.height.supported
+            || self.controlled_fault_sit
+            || self.pending_disable_after_sit
+            || !self.safety.motor_output_enabled()
+            || mode.is_sit()
+        {
+            return false;
+        }
+        let uc = -proprio.imu.projected_gravity[2];
+        if proprio.online_mask() != 0xFFFF
+            || !proprio.imu.online
+            || !uc.is_finite()
+            || uc < RL_STANDING_MIN_UPRIGHT_COS
+        {
+            return false;
+        }
+        let Some(policy_name) = self.allpose_policy_name() else {
+            return false;
+        };
+        let Some(max_leg_rate_rad_s) = self.policies.get_mut(&policy_name).and_then(|pkg| {
+            let ap = pkg.graph.manifest().capabilities.all_pose?;
+            if reset_policy {
+                pkg.reset();
+            }
+            Some(ap.max_leg_rate_rad_s)
+        }) else {
+            return false;
+        };
+        self.clear_standing_eco_state();
+        self.rl_standing = Some(RlStandingState {
+            policy_name: policy_name.clone(),
+            clip_name: mode.label().to_string(),
+            clip_idx: 0,
+            allpose_mode: Some(mode),
+            prev_leg_target,
+            max_leg_rate_rad_s,
+            step: 0,
+            hold_frame: 0,
+            wheel_q_rel: [0.0; 4],
+            prev_wheel_dq: [0.0; 4],
+            wheel_q_des: [0.0; 4],
+            wheel_virtual_kp: 0.0,
+            wheel_kd: [4.5; 4],
+            infer_err_streak: 0,
+            last_tick_us: proprio.monotonic_us,
+            last_imu_ts_us: proprio.imu.timestamp_us,
+            gyro_gravity: [0.0, 0.0, -1.0],
+            prev_gyro_rad_s: [0.0; 3],
+            gyro_low_rate_hold_s: 0.25,
+        });
+        tracing::info!(
+            policy = %policy_name,
+            mode = mode.label(),
+            reset_policy,
+            "Entered continuous closed-loop AllPose eco-standing"
+        );
+        true
+    }
+
     pub fn posture_policy_name(&self) -> Option<String> {
         if let Some(name) = self.policies.slots().get("posture") {
             if self
@@ -302,6 +477,9 @@ impl BrainEngine {
             policy_name: policy_name.clone(),
             clip_name: clip_name.to_string(),
             clip_idx,
+            allpose_mode: None,
+            prev_leg_target: [0.0; 12],
+            max_leg_rate_rad_s: 0.0,
             step: 0,
             hold_frame,
             wheel_q_rel,
@@ -329,6 +507,24 @@ impl BrainEngine {
     pub(super) fn try_enter_rl_standing(&mut self, proprio: &ProprioFrame) -> bool {
         if !self.has_proprio {
             return false;
+        }
+        if self.allpose_policy_name().is_some() {
+            let mode = if is_all_elbow_pose(&proprio.positions().0) {
+                AllPoseMode::StandElbow
+            } else {
+                AllPoseMode::StandX
+            };
+            let prev_leg: [f64; 12] = std::array::from_fn(|k| {
+                let q = proprio.joints[k].q;
+                if q.is_finite() {
+                    q
+                } else {
+                    self.last_commanded_pose.0[k]
+                }
+            });
+            if self.try_enter_allpose_standing(proprio, mode, true, prev_leg) {
+                return true;
+            }
         }
         let clip_name = Self::select_rl_eco_stand_clip(&proprio.positions().0);
         let prev_wheel_dq: [f64; 4] = std::array::from_fn(|w| {
@@ -395,9 +591,15 @@ impl BrainEngine {
         }
         let is_gesture = self.fsm == FsmState::Transitioning
             && matches!(self.transition_task, Some(TransitionTask::Gesture(_)));
-        if self.fsm != FsmState::Grounded && self.fsm != FsmState::Walking && !is_gesture {
+        let is_allpose = self.fsm == FsmState::Transitioning
+            && matches!(self.transition_task, Some(TransitionTask::AllPose { .. }));
+        if self.fsm != FsmState::Grounded
+            && self.fsm != FsmState::Walking
+            && !is_gesture
+            && !is_allpose
+        {
             bail!(
-                "StandUp requires Grounded, Walking, or active Gesture state (current={:?})",
+                "StandUp requires Grounded, Walking, or active Gesture/AllPose state (current={:?})",
                 self.fsm
             );
         }
@@ -466,6 +668,15 @@ impl BrainEngine {
         let counts = pkg.graph.manifest().kinematics.stand_up_counts;
         let start = self.latest_proprio.positions().discard_wheels();
         let from_grounded = self.fsm == FsmState::Grounded;
+        let target_elbow = is_all_elbow_pose(&target.0);
+        let allpose_mode = if target_elbow {
+            AllPoseMode::StandElbow
+        } else {
+            AllPoseMode::StandX
+        };
+        if self.try_begin_allpose(allpose_mode, active_name.clone()) {
+            return Ok(());
+        }
         if is_asymmetric_rear_knee_branch(&start.0) {
             bail!(
                 "StandUp refused: asymmetric rear-knee branch (RR_calf={:.2}, RL_calf={:.2})",
@@ -473,7 +684,6 @@ impl BrainEngine {
                 start.0[11]
             );
         }
-        let target_elbow = is_all_elbow_pose(&target.0);
 
         if from_grounded && has_any_elbow_rear_calf(&start.0) {
             if is_all_elbow_pose(&start.0) {
@@ -625,6 +835,17 @@ impl BrainEngine {
         entry_kd: JointVec16,
         pending_sit_down: bool,
     ) {
+        if !pending_sit_down {
+            let ap_mode = match direction {
+                StanceDirection::XToElbow => AllPoseMode::StandElbow,
+                StanceDirection::ElbowToX => AllPoseMode::StandX,
+            };
+            if self.try_begin_allpose(ap_mode, target_profile.clone()) {
+                return;
+            }
+        } else if self.try_begin_allpose(AllPoseMode::Sit, target_profile.clone()) {
+            return;
+        }
         let q12_meas_rl: [f64; 12] = if self.has_proprio {
             std::array::from_fn(|k| self.latest_proprio.joints[k].q)
         } else {
@@ -826,8 +1047,28 @@ impl BrainEngine {
                         pending_sit_down: true,
                         ..
                     })
+                    | Some(TransitionTask::AllPose {
+                        mode: AllPoseMode::Sit,
+                        ..
+                    })
             ) {
                 // Already recovering/sitting down; ignore duplicate L2/SitDown.
+                return Ok(());
+            }
+            if let Some(TransitionTask::AllPose {
+                mode,
+                step,
+                settled_streak,
+                ..
+            }) = &mut self.transition_task
+            {
+                tracing::info!(
+                    from = mode.label(),
+                    "SitDown retargeted active AllPose to Sit in-place (1-tick interrupt)"
+                );
+                *mode = AllPoseMode::Sit;
+                *step = 0;
+                *settled_streak = 0;
                 return Ok(());
             }
             if let Some(TransitionTask::WalkBrakeThen { target_after, .. }) =
@@ -961,6 +1202,10 @@ impl BrainEngine {
                     true,
                 );
             }
+        } else if !self.controlled_fault_sit
+            && self.try_begin_allpose(AllPoseMode::Sit, self.policies.active_name().to_string())
+        {
+            return Ok(());
         } else if self.fsm == FsmState::Walking || is_gesture {
             // Recover smoothly back to upright standing on the SAME rear-knee branch before sitting down.
             let standing_target = if is_all_elbow_pose(&start.0) {
@@ -1259,6 +1504,10 @@ impl BrainEngine {
                     | TransitionTask::RlPosture {
                         pending_sit_down: true,
                         ..
+                    }
+                    | TransitionTask::AllPose {
+                        mode: AllPoseMode::Sit,
+                        ..
                     },
                 ) => {
                     self.arbiter.force_revoke();
@@ -1270,6 +1519,27 @@ impl BrainEngine {
                     tracing::info!(
                         reason,
                         "SitDown already active; queued automatic motor disable upon Grounded"
+                    );
+                    return Ok(());
+                }
+                Some(TransitionTask::AllPose {
+                    mode,
+                    step,
+                    settled_streak,
+                    ..
+                }) => {
+                    *mode = AllPoseMode::Sit;
+                    *step = 0;
+                    *settled_streak = 0;
+                    self.arbiter.force_revoke();
+                    self.pending_disable_after_sit = true;
+                    if self.pending_disable_started_us.is_none() {
+                        self.pending_disable_started_us = Some(now_us);
+                        self.pending_disable_defer_warned = false;
+                    }
+                    tracing::info!(
+                        reason,
+                        "AllPose active; switched directly to Sit and queued motor disable"
                     );
                     return Ok(());
                 }

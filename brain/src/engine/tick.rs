@@ -564,7 +564,7 @@ impl BrainEngine {
                     }
                 }
                 if let Some(st) = &self.rl_standing {
-                    if st.step > 0 {
+                    if st.allpose_mode.is_none() && st.step > 0 {
                         if let Some((mut cmd, mode)) = self.last_active_mit {
                             let wheel_q_rel = st.wheel_q_rel;
                             let wheel_q_des = st.wheel_q_des;
@@ -1065,20 +1065,24 @@ impl BrainEngine {
         let Some(mut st) = self.rl_standing.take() else {
             return false;
         };
-        let mut proprio_for_policy = *proprio;
-        for (w, val) in st.wheel_q_rel.iter().enumerate() {
-            proprio_for_policy.joints[WHEEL_START_INDEX + w].q = *val;
-        }
-        let frame_idx = st.step.min(st.hold_frame) as u64;
-        let ctx = PolicyEvalContext::from_proprio(
-            &proprio_for_policy,
-            WalkCommand::default(),
-            0.0,
-            false,
-        )
-        .with_gyro_gravity(st.gyro_gravity)
-        .with_motion_frame(frame_idx)
-        .with_motion_clip_idx(st.clip_idx);
+        let ctx = if let Some(ap_mode) = st.allpose_mode {
+            PolicyEvalContext::from_proprio(proprio, ap_mode.to_walk_cmd(), 0.0, false)
+        } else {
+            let mut proprio_for_policy = *proprio;
+            for (w, val) in st.wheel_q_rel.iter().enumerate() {
+                proprio_for_policy.joints[WHEEL_START_INDEX + w].q = *val;
+            }
+            let frame_idx = st.step.min(st.hold_frame) as u64;
+            PolicyEvalContext::from_proprio(
+                &proprio_for_policy,
+                WalkCommand::default(),
+                0.0,
+                false,
+            )
+            .with_gyro_gravity(st.gyro_gravity)
+            .with_motion_frame(frame_idx)
+            .with_motion_clip_idx(st.clip_idx)
+        };
 
         type StandStepData = anyhow::Result<(
             JointVec16,
@@ -1106,16 +1110,33 @@ impl BrainEngine {
             Some(Ok((target_action, post_kp, post_kd, bounds, obs_vec))) => {
                 st.infer_err_streak = 0;
                 let mut cmd = MitCmd16::default();
-                for i in 0..WHEEL_START_INDEX {
-                    cmd.0[i] = MitTarget::leg_pd(target_action.0[i], post_kp.0[i], post_kd.0[i]);
-                }
-                for w in 0..4 {
-                    let q_des = target_action.0[WHEEL_START_INDEX + w];
-                    st.wheel_q_des[w] = q_des;
-                    let kd_w = st.wheel_kd[w].max(1e-3);
-                    let dq_cmd = (st.wheel_virtual_kp * (q_des - st.wheel_q_rel[w]) / kd_w)
-                        .clamp(-44.0, 44.0);
-                    cmd.0[WHEEL_START_INDEX + w] = MitTarget::wheel_vel(dq_cmd, st.wheel_kd[w]);
+                if st.allpose_mode.is_some() {
+                    let max_step = (st.max_leg_rate_rad_s.max(0.5) * 0.02).clamp(0.01, 1.0);
+                    for i in 0..WHEEL_START_INDEX {
+                        let clamped = st.prev_leg_target[i]
+                            + (target_action.0[i] - st.prev_leg_target[i])
+                                .clamp(-max_step, max_step);
+                        st.prev_leg_target[i] = clamped;
+                        cmd.0[i] = MitTarget::leg_pd(clamped, post_kp.0[i], post_kd.0[i]);
+                    }
+                    for w in 0..4 {
+                        let dq_cmd = target_action.0[WHEEL_START_INDEX + w].clamp(-10.0, 10.0);
+                        let kd_w = post_kd.0[WHEEL_START_INDEX + w].clamp(0.5, 5.0);
+                        cmd.0[WHEEL_START_INDEX + w] = MitTarget::wheel_vel(dq_cmd, kd_w);
+                    }
+                } else {
+                    for i in 0..WHEEL_START_INDEX {
+                        cmd.0[i] =
+                            MitTarget::leg_pd(target_action.0[i], post_kp.0[i], post_kd.0[i]);
+                    }
+                    for w in 0..4 {
+                        let q_des = target_action.0[WHEEL_START_INDEX + w];
+                        st.wheel_q_des[w] = q_des;
+                        let kd_w = st.wheel_kd[w].max(1e-3);
+                        let dq_cmd = (st.wheel_virtual_kp * (q_des - st.wheel_q_rel[w]) / kd_w)
+                            .clamp(-44.0, 44.0);
+                        cmd.0[WHEEL_START_INDEX + w] = MitTarget::wheel_vel(dq_cmd, st.wheel_kd[w]);
+                    }
                 }
                 let (pose_vec, kp_vec, kd_vec) = Self::extract_cmd_vectors(&cmd);
                 self.last_commanded_pose = pose_vec;
@@ -1128,7 +1149,11 @@ impl BrainEngine {
                     )
                     .is_ok()
                 {
-                    st.step = st.step.saturating_add(1).min(st.hold_frame);
+                    if st.allpose_mode.is_none() {
+                        st.step = st.step.saturating_add(1).min(st.hold_frame);
+                    } else {
+                        st.step = st.step.saturating_add(1);
+                    }
                     self.rl_standing = Some(st);
                 }
                 self.record_history(
@@ -1222,7 +1247,7 @@ impl BrainEngine {
             && !self.is_broadjump_active()
             && !self.height.supported
             && !self.force_wheel_stop
-            && self.posture_policy_name().is_some();
+            && (self.allpose_policy_name().is_some() || self.posture_policy_name().is_some());
         let uc_walk = -proprio.imu.projected_gravity[2];
         let max_whl_dq = proprio.joints[WHEEL_START_INDEX..NUM_JOINTS]
             .iter()

@@ -295,7 +295,10 @@ impl BrainEngine {
                     }
                 } else if self.fsm == FsmState::Grounded
                     || (self.fsm == FsmState::Transitioning
-                        && matches!(self.transition_task, Some(TransitionTask::Gesture(_))))
+                        && matches!(
+                            self.transition_task,
+                            Some(TransitionTask::Gesture(_) | TransitionTask::AllPose { .. })
+                        ))
                 {
                     if let Err(err) = self.stand_up() {
                         tracing::warn!(error = %err, fsm = ?self.fsm, button, "YunZhuo stand_up refused");
@@ -313,6 +316,7 @@ impl BrainEngine {
                                     | TransitionTask::Gesture(_)
                                     | TransitionTask::StanceFlip { .. }
                                     | TransitionTask::RlPosture { .. }
+                                    | TransitionTask::AllPose { .. }
                             )
                         )))
             {

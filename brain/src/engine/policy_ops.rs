@@ -25,8 +25,16 @@ impl BrainEngine {
         pkg: LoadedPolicyPackage,
     ) -> (PolicyLoadReport, Option<LoadedPolicyPackage>) {
         let kind = pkg.graph.manifest().kind;
+        let allpose_rec = pkg
+            .graph
+            .manifest()
+            .capabilities
+            .all_pose
+            .is_some_and(|ap| ap.supports_fall_recovery);
         let (report, prev) = self.policies.register_returning_prev(pkg);
-        if kind == doso_policy::PolicyKind::Recovery {
+        if kind == doso_policy::PolicyKind::Recovery
+            || (allpose_rec && self.recovery.policy_name().is_none())
+        {
             self.recovery.set_policy(report.name.clone(), true);
         }
         self.sync_height_spec();
@@ -41,12 +49,18 @@ impl BrainEngine {
         let kind = pkg.graph.manifest().kind;
         let has_jump = pkg.graph.manifest().capabilities.motion_jump.is_some();
         let has_posture = pkg.graph.manifest().capabilities.posture_transitions.is_some();
+        let allpose_spec = pkg.graph.manifest().capabilities.all_pose;
         let (report, prev) = self.policies.register_returning_prev(pkg);
-        if kind == doso_policy::PolicyKind::Recovery {
+        if kind == doso_policy::PolicyKind::Recovery
+            || (allpose_spec.is_some_and(|ap| ap.supports_fall_recovery)
+                && self.recovery.policy_name().is_none())
+        {
             self.recovery.set_policy(report.name.clone(), true);
         }
         if let Some(s) = slot {
             self.policies.bind_slot(s, &report.name)?;
+        } else if allpose_spec.is_some() {
+            self.policies.bind_slot("allpose", &report.name)?;
         } else if has_jump {
             self.policies.bind_slot("backflip", &report.name)?;
         } else if has_posture {

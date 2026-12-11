@@ -129,13 +129,24 @@ impl BrainEngine {
         self.recovery.authorize_for_enable(token, now_us)?;
         self.validate_enable_proprio_at(Some(now_us))?;
         let pos = self.latest_proprio.positions();
-        if has_any_elbow_rear_calf(&pos.0) {
+        let rec_supports_allpose = self
+            .recovery
+            .policy_name()
+            .and_then(|n| self.policies.get(n))
+            .is_some_and(|p| p.graph.manifest().capabilities.all_pose.is_some());
+        if has_any_elbow_rear_calf(&pos.0) && !rec_supports_allpose {
             bail!(
                 "Recovery.Enable refused: rear calves are on All-Elbow branch (RR_calf={:.2}, RL_calf={:.2}); disable motors and return rear legs to X-zero before recovery",
                 pos.0[8],
                 pos.0[11]
             );
         }
+        let active_is_elbow = self
+            .policies
+            .active()
+            .is_some_and(|p| is_all_elbow_pose(&p.graph.manifest().kinematics.standing_pose));
+        self.recovery
+            .set_target_elbow(rec_supports_allpose && (active_is_elbow || is_all_elbow_pose(&pos.0)));
         self.safety.enable_motors(self.hal.as_mut())?;
         if let Err(err) = self.recovery.enable(token, pos, now_us) {
             let _ = self.safety.disable_motors(self.hal.as_mut(), false);
@@ -173,18 +184,25 @@ impl BrainEngine {
                 .policies
                 .active()
                 .is_some_and(|p| is_all_elbow_pose(&p.graph.manifest().kinematics.standing_pose));
-            if target_elbow {
+            let already_elbow = is_all_elbow_pose(&hold_pose.0);
+            if target_elbow != already_elbow {
                 let active_name = self.policies.active_name().to_string();
+                let dir = if target_elbow {
+                    StanceDirection::XToElbow
+                } else {
+                    StanceDirection::ElbowToX
+                };
                 self.begin_stance_flip(
                     active_name,
-                    StanceDirection::XToElbow,
+                    dir,
                     hold_pose,
                     stand_kp,
                     stand_kd,
                     false,
                 );
                 tracing::info!(
-                    "Recovery exited cleanly from Standing -> chaining XToElbow StanceFlip for active All-Elbow profile"
+                    direction = dir.label(),
+                    "Recovery exited cleanly from Standing -> chaining StanceFlip to match active profile"
                 );
             } else {
                 self.clear_rl_standing_state();
@@ -194,7 +212,10 @@ impl BrainEngine {
                     self.height.start_handover(hold_pose, stand_kp, stand_kd);
                 }
                 self.fsm = FsmState::Standing;
-                tracing::info!("Recovery exited cleanly from Standing -> handed over to Standing");
+                tracing::info!(
+                    already_elbow,
+                    "Recovery exited cleanly from Standing -> handed over directly to Standing"
+                );
             }
         } else if matches!(
             phase,

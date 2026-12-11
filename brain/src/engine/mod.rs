@@ -13,7 +13,7 @@ pub mod types;
 mod tests;
 
 pub use types::{
-    BatteryAlertLevel, BodyHeightState, BrainStatusSnapshot, BroadjumpStatusSnapshot,
+    AllPoseMode, BatteryAlertLevel, BodyHeightState, BrainStatusSnapshot, BroadjumpStatusSnapshot,
     DeferredOvervoltageSnapshot, ExternalSessionState, HistoryFrameSnapshot, JumpStatusSnapshot,
     LowVoltageConfig, RemoteStickSnapshot, SpeedLimitSnapshot, SpeedMode,
     DEFAULT_LOW_VOLTAGE_CRITICAL_V, DEFAULT_LOW_VOLTAGE_LOCKOUT_RELEASE_V,
@@ -229,7 +229,10 @@ impl BrainEngine {
     }
 
     pub fn is_rl_posture_active(&self) -> bool {
-        matches!(self.transition_task, Some(TransitionTask::RlPosture { .. }))
+        matches!(
+            self.transition_task,
+            Some(TransitionTask::RlPosture { .. } | TransitionTask::AllPose { .. })
+        )
     }
 
     pub fn is_rl_standing_active(&self) -> bool {
@@ -427,6 +430,12 @@ impl BrainEngine {
                     (BodyTransitionKind::Gesture, clip_name.clone())
                 }
             }
+            Some(TransitionTask::AllPose { mode, .. }) => match mode {
+                AllPoseMode::Sit => (BodyTransitionKind::SitDown, mode.label().to_string()),
+                AllPoseMode::StandX | AllPoseMode::StandElbow => {
+                    (BodyTransitionKind::StandUp, mode.label().to_string())
+                }
+            },
             _ => (BodyTransitionKind::None, String::new()),
         };
         let (acc, rej) = self.arbiter.counts();

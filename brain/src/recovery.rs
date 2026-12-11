@@ -6,6 +6,8 @@ use doso_core::{JointVec16, MitCmd16, ProprioFrame, WalkCommand};
 use doso_policy::{LoadedPolicyPackage, PolicyEvalContext};
 use serde::{Deserialize, Serialize};
 
+use crate::stance_transition::{is_all_elbow_pose, leg12_to_joint16, E_POSE};
+
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn splitmix64(mut x: u64) -> u64 {
@@ -89,6 +91,8 @@ pub struct RecoveryRuntime {
     phase_ticks: usize,
     motor_disable_confirmed: bool,
     failed_since_us: Option<u64>,
+    allpose_target_elbow: bool,
+    allpose_prev_leg_target: [f64; 12],
 }
 
 impl Default for RecoveryRuntime {
@@ -127,7 +131,17 @@ impl RecoveryRuntime {
             phase_ticks: 0,
             motor_disable_confirmed: true,
             failed_since_us: None,
+            allpose_target_elbow: false,
+            allpose_prev_leg_target: [0.0; 12],
         }
+    }
+
+    pub fn set_target_elbow(&mut self, target_elbow: bool) {
+        self.allpose_target_elbow = target_elbow;
+    }
+
+    pub fn target_elbow(&self) -> bool {
+        self.allpose_target_elbow
     }
 
     pub fn set_policy(&mut self, policy_name: String, verified: bool) {
@@ -262,6 +276,14 @@ impl RecoveryRuntime {
         self.operation_id = op_id.to_string();
         pkg.reset();
         pkg.seed_previous_target(self.hold_pose);
+        for k in 0..12 {
+            self.allpose_prev_leg_target[k] = self.hold_pose.0[k];
+        }
+        if pkg.graph.manifest().capabilities.all_pose.is_some()
+            && is_all_elbow_pose(&self.hold_pose.0)
+        {
+            self.allpose_target_elbow = true;
+        }
         self.phase = RecoveryPhase::Recovering;
         self.upright_ticks = 0;
         self.recovering_ticks = 0;
@@ -367,7 +389,12 @@ impl RecoveryRuntime {
         let stand_kp = JointVec16(manifest.gains.stand_kp).discard_wheels();
         let stand_kd = JointVec16(manifest.gains.stand_kd);
         let sitting_pose = JointVec16(manifest.kinematics.sitting_pose).discard_wheels();
-        let standing_pose = JointVec16(manifest.kinematics.standing_pose).discard_wheels();
+        let standing_pose = if manifest.capabilities.all_pose.is_some() && self.allpose_target_elbow
+        {
+            leg12_to_joint16(&E_POSE)
+        } else {
+            JointVec16(manifest.kinematics.standing_pose).discard_wheels()
+        };
 
         match self.phase {
             RecoveryPhase::Unknown
@@ -391,13 +418,30 @@ impl RecoveryRuntime {
                     );
                 }
 
-                let zero_wheels = manifest.action_decode.force_zero_wheel_on_stop;
-                let ctx = PolicyEvalContext::from_proprio(
-                    proprio,
-                    WalkCommand::default(),
-                    0.0,
-                    zero_wheels,
-                );
+                let allpose_spec = manifest.capabilities.all_pose;
+                let zero_wheels = if allpose_spec.is_some() {
+                    false
+                } else {
+                    manifest.action_decode.force_zero_wheel_on_stop
+                };
+                let cmd_vel = if allpose_spec.is_some() {
+                    if self.allpose_target_elbow {
+                        WalkCommand {
+                            vx: 0.0,
+                            vy: 1.0,
+                            yaw: 0.0,
+                        }
+                    } else {
+                        WalkCommand {
+                            vx: 1.0,
+                            vy: 0.0,
+                            yaw: 0.0,
+                        }
+                    }
+                } else {
+                    WalkCommand::default()
+                };
+                let ctx = PolicyEvalContext::from_proprio(proprio, cmd_vel, 0.0, zero_wheels);
                 let step_out = match pkg.step(&ctx) {
                     Ok(out) => out,
                     Err(e) => {
@@ -405,11 +449,21 @@ impl RecoveryRuntime {
                         return Err(e);
                     }
                 };
-                let target = if zero_wheels {
+                let mut target = if zero_wheels {
                     step_out.target_action.discard_wheels()
                 } else {
                     step_out.target_action
                 };
+                if let Some(ap) = allpose_spec {
+                    let max_step = (ap.max_leg_rate_rad_s.max(0.5) * 0.02).clamp(0.01, 1.0);
+                    for k in 0..12 {
+                        let clamped = self.allpose_prev_leg_target[k]
+                            + (target.0[k] - self.allpose_prev_leg_target[k])
+                                .clamp(-max_step, max_step);
+                        self.allpose_prev_leg_target[k] = clamped;
+                        target.0[k] = clamped;
+                    }
+                }
                 self.hold_pose = target.discard_wheels();
                 self.recovering_ticks += 1;
 
