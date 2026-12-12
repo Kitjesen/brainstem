@@ -7929,4 +7929,360 @@ capabilities:
         assert_eq!(engine.recovery_status().availability, 1);
         assert!(engine.recovery_enter("op-yunzhuo", now_us).is_err());
     }
+
+    #[test]
+    fn allpose_unified_stand_interrupt_sit_eco_stand_and_elbow_360_recovery() {
+        use super::types::{AllPoseMode, TransitionTask};
+        use crate::stance_transition::{E_POSE, X_POSE, X_SIT_POSE};
+        use doso_policy::AnalyticalMockBackend;
+
+        let allpose_yaml = r#"
+schema_version: 2
+name: thunder_allpose_mock
+kind: custom
+robot: thunder_v4
+joint_order: thunder_leg_major
+model:
+  file: policy.onnx
+  step_dt_s: 0.02
+inputs:
+  - tensor: obs
+    history:
+      length: 10
+      layout: frame_major
+      order: oldest_first
+      padding: repeat_first
+    clip: [-100.0, 100.0]
+    obs:
+      - ang_vel
+      - gravity
+      - cmd_vel
+      - dof_pos_12
+      - dof_vel_16
+      - last_action
+outputs:
+  action_tensor: actions
+action_decode:
+  scale_per_group: [0.30, 1.25, 1.00, 3.0]
+  scale_per_joint: [0.30, 1.25, 1.00, 0.30, 1.25, 1.00, 0.30, 1.25, 1.65, 0.30, 1.25, 1.65, 3.0, 3.0, 3.0, 3.0]
+  lower_limits: [-0.39, -2.70, 0.0, -0.39, 0.0, -2.55, -0.39, 0.0, -5.55, -0.39, -2.70, 0.0, -10.0, -10.0, -10.0, -10.0]
+  upper_limits: [0.39, 0.0, 2.55, 0.39, 2.70, 0.0, 0.39, 2.70, 0.0, 0.39, 0.0, 5.55, 10.0, 10.0, 10.0, 10.0]
+gains:
+  kp: { hip: 85.0, thigh: 85.0, calf: 85.0, wheel: 0.0 }
+  kd: { hip: 6.5, thigh: 6.5, calf: 6.5, wheel: 4.5 }
+  stand_kp: { hip: 200.0, thigh: 200.0, calf: 200.0, wheel: 0.0 }
+  stand_kd: { hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 4.5 }
+capabilities:
+  all_pose:
+    timeout_ticks: 200
+    settle_ticks: 5
+    max_leg_rate_rad_s: 7.2
+    stand_rms_tol_rad: 0.32
+    sit_rms_tol_rad: 0.40
+    supports_fall_recovery: true
+"#;
+        let allpose_pkg = LoadedPolicyPackage::load_and_verify(
+            allpose_yaml,
+            b"mock-allpose-onnx",
+            None,
+            Some(Box::new(AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine
+            .register_policy(make_mock_locomotion_pkg("mock_x", &X_POSE), Some("stairs"))
+            .unwrap();
+        engine
+            .register_policy(make_mock_locomotion_pkg("mock_elbow", &E_POSE), Some("elbow"))
+            .unwrap();
+        engine.switch_profile("stairs").unwrap();
+        engine.register_policy(allpose_pkg, None).unwrap();
+
+        // Auto-bound to both "allpose" slot AND recovery!
+        assert_eq!(
+            engine.allpose_policy_name().as_deref(),
+            Some("thunder_allpose_mock")
+        );
+        assert_eq!(engine.recovery.policy_name(), Some("thunder_allpose_mock"));
+
+        let mut now_us = 1_000_000u64;
+        engine.step_with_inputs(
+            pose_proprio(now_us, &X_SIT_POSE),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.enable_motors().unwrap();
+
+        // 1. StandUp routes to TransitionTask::AllPose(StandX) and settles directly into AllPose eco-standing!
+        engine.stand_up().unwrap();
+        assert!(engine.is_rl_posture_active());
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        for _ in 0..8 {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                pose_proprio(now_us, &X_POSE),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+        }
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert!(
+            engine.is_rl_standing_active(),
+            "Settled AllPose StandX must hand straight into continuous AllPose eco-standing"
+        );
+        // Verify strict wheel kp == 0.0 SafetyGate invariant during eco-standing
+        let (last_cmd, _) = engine.last_active_mit.expect("active mit command");
+        for w in 12..16 {
+            assert_eq!(last_cmd.0[w].kp, 0.0, "wheel kp must be strictly 0.0");
+        }
+
+        // 2. SitDown -> StandUp mid-flight interrupt -> SitDown in-place 1-tick retarget -> Grounded!
+        engine.sit_down().unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        assert!(matches!(
+            engine.transition_task,
+            Some(TransitionTask::AllPose {
+                mode: AllPoseMode::Sit,
+                ..
+            })
+        ));
+        // Mid-sit interrupt back to StandUp in 1 tick!
+        engine.stand_up().unwrap();
+        assert!(matches!(
+            engine.transition_task,
+            Some(TransitionTask::AllPose {
+                mode: AllPoseMode::StandX,
+                ..
+            })
+        ));
+        // Mid-stand interrupt back to Sit in 1 tick!
+        engine.sit_down().unwrap();
+        assert!(matches!(
+            engine.transition_task,
+            Some(TransitionTask::AllPose {
+                mode: AllPoseMode::Sit,
+                ..
+            })
+        ));
+        for _ in 0..8 {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                pose_proprio(now_us, &X_SIT_POSE),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+        }
+        assert_eq!(engine.fsm, FsmState::Grounded);
+
+        // 3. One-tap 360-deg ALL-ELBOW fall recovery (allows All-Elbow rear calves & exits straight to Standing!)
+        engine.disable_motors(false).unwrap();
+        engine.switch_profile("elbow").unwrap();
+        let mut elbow_fallen = pose_proprio(now_us, &E_POSE);
+        elbow_fallen.imu.projected_gravity = [0.0, 0.10, 0.99]; // upside-down 180 deg!
+        now_us += 20_000;
+        engine.step_with_inputs(
+            elbow_fallen,
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        let tok = engine.recovery_enter("op-elbow-360", now_us).unwrap();
+        // Previously refused All-Elbow rear calves; AllPose recovery MUST allow it!
+        engine.recovery_enable_motors(&tok, now_us).unwrap();
+        assert!(engine.recovery.target_elbow());
+        {
+            let pkg = engine.policies.get_mut("thunder_allpose_mock").unwrap();
+            engine
+                .recovery
+                .start(&tok, "op-elbow-360", pkg, now_us)
+                .unwrap();
+        }
+        // Feed upright E_POSE proprio until Recovery reaches Standing (15 upright + 15 balanced + 40 standup = 70 ticks)
+        for _ in 0..80 {
+            now_us += 20_000;
+            let _ = engine.recovery.heartbeat(&tok, now_us);
+            engine.step_with_inputs(
+                pose_proprio(now_us, &E_POSE),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+        }
+        assert_eq!(engine.recovery.phase(), crate::recovery::RecoveryPhase::Standing);
+        // Exit recovery -> since hold_pose is ALREADY E_POSE and active profile is elbow, hands straight to Standing!
+        engine.recovery_exit(&tok).unwrap();
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert!(engine.transition_task.is_none());
+    }
+
+    #[test]
+    fn specialist_micro_models_route_posture_x_elbow_switch_and_handover() {
+        use super::types::{AllPoseMode, TransitionTask};
+        use crate::stance_transition::{E_POSE, X_POSE, X_SIT_POSE};
+        use doso_policy::{AllPoseRole, AnalyticalMockBackend};
+
+        let make_specialist = |name: &str, role: &str, rear_calf_scale: f64, rear_lo: f64, rear_hi: f64| {
+            let yaml = format!(
+                r#"
+schema_version: 2
+name: {name}
+kind: custom
+robot: thunder_v4
+joint_order: thunder_leg_major
+model:
+  file: policy.onnx
+  step_dt_s: 0.02
+inputs:
+  - tensor: obs
+    history:
+      length: 10
+      layout: frame_major
+      order: oldest_first
+      padding: repeat_first
+    clip: [-100.0, 100.0]
+    obs: [ang_vel, gravity, cmd_vel, dof_pos_12, dof_vel_16, last_action]
+outputs:
+  action_tensor: actions
+action_decode:
+  scale_per_group: [0.30, 1.25, 1.00, 3.0]
+  scale_per_joint: [0.30, 1.25, 1.00, 0.30, 1.25, 1.00, 0.30, 1.25, {rear_calf_scale}, 0.30, 1.25, {rear_calf_scale}, 3.0, 3.0, 3.0, 3.0]
+  lower_limits: [-0.39, -2.70, 0.0, -0.39, 0.0, -2.55, -0.39, 0.0, {rear_lo}, -0.39, -2.70, 0.0, -10.0, -10.0, -10.0, -10.0]
+  upper_limits: [0.39, 0.0, 2.55, 0.39, 2.70, 0.0, 0.39, 2.70, 0.0, 0.39, 0.0, {rear_hi}, 10.0, 10.0, 10.0, 10.0]
+gains:
+  kp: {{ hip: 85.0, thigh: 85.0, calf: 85.0, wheel: 0.0 }}
+  kd: {{ hip: 6.5, thigh: 6.5, calf: 6.5, wheel: 4.5 }}
+  stand_kp: {{ hip: 200.0, thigh: 200.0, calf: 200.0, wheel: 0.0 }}
+  stand_kd: {{ hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 4.5 }}
+capabilities:
+  all_pose:
+    role: {role}
+    timeout_ticks: 200
+    settle_ticks: 4
+    max_leg_rate_rad_s: 7.2
+    stand_rms_tol_rad: 0.32
+    sit_rms_tol_rad: 0.40
+    supports_fall_recovery: false
+"#
+            );
+            LoadedPolicyPackage::load_and_verify(
+                &yaml,
+                b"mock-specialist-onnx",
+                None,
+                Some(Box::new(AnalyticalMockBackend::default())),
+            )
+            .unwrap()
+        };
+
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine
+            .register_policy(make_mock_locomotion_pkg("mock_x", &X_POSE), Some("stairs"))
+            .unwrap();
+        engine
+            .register_policy(make_mock_locomotion_pkg("mock_elbow", &E_POSE), Some("elbow"))
+            .unwrap();
+        engine.switch_profile("stairs").unwrap();
+
+        // Auto-bind all 3 lightweight specialist slots without touching recovery!
+        engine
+            .register_policy(make_specialist("posture_x_micro", "posture_x", 1.00, -2.55, 2.55), None)
+            .unwrap();
+        engine
+            .register_policy(make_specialist("posture_elbow_micro", "posture_elbow", 1.65, -5.55, 5.55), None)
+            .unwrap();
+        engine
+            .register_policy(make_specialist("stance_switch_micro", "stance_switch", 1.65, -5.55, 5.55), None)
+            .unwrap();
+
+        assert_eq!(engine.allpose_policy_for_role(AllPoseRole::PostureX).as_deref(), Some("posture_x_micro"));
+        assert_eq!(engine.allpose_policy_for_role(AllPoseRole::PostureElbow).as_deref(), Some("posture_elbow_micro"));
+        assert_eq!(engine.allpose_policy_for_role(AllPoseRole::StanceSwitch).as_deref(), Some("stance_switch_micro"));
+        assert!(engine.recovery.policy_name().is_none(), "posture specialists must NOT hijack dedicated recovery slot");
+
+        let mut now_us = 1_000_000u64;
+        engine.step_with_inputs(pose_proprio(now_us, &X_SIT_POSE), doso_core::RemotePadState::default(), now_us, true);
+        engine.enable_motors().unwrap();
+
+        // 1. StandUp on X profile -> posture_x_micro -> settles into posture_x_micro eco-standing!
+        engine.stand_up().unwrap();
+        assert!(matches!(
+            &engine.transition_task,
+            Some(TransitionTask::AllPose { policy_name, mode: AllPoseMode::StandX, .. }) if policy_name == "posture_x_micro"
+        ));
+        for _ in 0..8 {
+            now_us += 20_000;
+            engine.step_with_inputs(pose_proprio(now_us, &X_POSE), doso_core::RemotePadState::default(), now_us, true);
+        }
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert_eq!(engine.rl_standing.as_ref().map(|s| s.policy_name.as_str()), Some("posture_x_micro"));
+
+        // 2. Switch profile X -> Elbow -> routes to stance_switch_micro -> settles and hands off to posture_elbow_micro eco-standing!
+        engine.switch_profile("elbow").unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        assert!(matches!(
+            &engine.transition_task,
+            Some(TransitionTask::AllPose { policy_name, mode: AllPoseMode::StandElbow, .. }) if policy_name == "stance_switch_micro"
+        ));
+        for _ in 0..8 {
+            now_us += 20_000;
+            engine.step_with_inputs(pose_proprio(now_us, &E_POSE), doso_core::RemotePadState::default(), now_us, true);
+        }
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert_eq!(
+            engine.rl_standing.as_ref().map(|s| s.policy_name.as_str()),
+            Some("posture_elbow_micro"),
+            "StanceSwitch completion must hand over cleanly to PostureElbow eco-stand specialist"
+        );
+
+        // 3. SitDown from Elbow standing -> routes to posture_elbow_micro(Sit) -> Grounded at safe zero!
+        engine.sit_down().unwrap();
+        assert!(matches!(
+            &engine.transition_task,
+            Some(TransitionTask::AllPose { policy_name, mode: AllPoseMode::Sit, .. }) if policy_name == "posture_elbow_micro"
+        ));
+        for _ in 0..8 {
+            now_us += 20_000;
+            engine.step_with_inputs(pose_proprio(now_us, &X_SIT_POSE), doso_core::RemotePadState::default(), now_us, true);
+        }
+        assert_eq!(engine.fsm, FsmState::Grounded);
+
+        // 4. Mid-flip SitDown interrupt while stance_switch_micro is running -> swaps safely to posture_x_micro(Sit)!
+        engine.stand_up().unwrap();
+        assert!(matches!(
+            &engine.transition_task,
+            Some(TransitionTask::AllPose { policy_name, mode: AllPoseMode::StandElbow, .. }) if policy_name == "posture_elbow_micro"
+        ));
+        for _ in 0..8 {
+            now_us += 20_000;
+            engine.step_with_inputs(pose_proprio(now_us, &E_POSE), doso_core::RemotePadState::default(), now_us, true);
+        }
+        engine.switch_profile("stairs").unwrap();
+        assert!(matches!(
+            &engine.transition_task,
+            Some(TransitionTask::AllPose { policy_name, mode: AllPoseMode::StandX, .. }) if policy_name == "stance_switch_micro"
+        ));
+        // Feed X-side proprio during flip and hit SitDown -> must swap out of stance_switch_micro into posture_x_micro(Sit)!
+        now_us += 20_000;
+        engine.step_with_inputs(pose_proprio(now_us, &X_POSE), doso_core::RemotePadState::default(), now_us, true);
+        engine.sit_down().unwrap();
+        assert!(matches!(
+            &engine.transition_task,
+            Some(TransitionTask::AllPose { policy_name, mode: AllPoseMode::Sit, .. }) if policy_name == "posture_x_micro"
+        ));
+    }
 }

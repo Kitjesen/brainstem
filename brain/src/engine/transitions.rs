@@ -3,7 +3,7 @@ use doso_core::{
     FsmState, JointVec16, MitCmd16, MitTarget, ProprioFrame, WalkCommand, NUM_JOINTS,
     WHEEL_START_INDEX,
 };
-use doso_policy::PolicyEvalContext;
+use doso_policy::{AllPoseRole, PolicyEvalContext};
 
 use super::types::*;
 use super::BrainEngine;
@@ -1878,6 +1878,286 @@ impl BrainEngine {
                             kd,
                             Vec::new(),
                         );
+                    }
+                }
+                TransitionTask::AllPose {
+                    policy_name,
+                    mode,
+                    target_profile,
+                    step,
+                    timeout_ticks,
+                    settle_ticks,
+                    settled_streak,
+                    prev_leg_target,
+                    max_leg_rate_rad_s,
+                    stand_rms_tol_rad,
+                    sit_rms_tol_rad,
+                    infer_err_streak,
+                } => {
+                    type AllPoseStepData = Result<(
+                        JointVec16,
+                        JointVec16,
+                        JointVec16,
+                        JointBounds,
+                        Vec<f64>,
+                    )>;
+                    let ctx = PolicyEvalContext::from_proprio(
+                        proprio,
+                        mode.to_walk_cmd(),
+                        0.0,
+                        false,
+                    );
+                    let step_data: Option<AllPoseStepData> =
+                        self.policies.get_mut(policy_name.as_str()).map(|pkg| {
+                            let manifest = pkg.graph.manifest();
+                            let post_kp = JointVec16(manifest.gains.infer_kp).discard_wheels();
+                            let post_kd = JointVec16(manifest.gains.infer_kd);
+                            let bounds = (
+                                manifest.action_decode.lower_limits,
+                                manifest.action_decode.upper_limits,
+                            );
+                            pkg.step(&ctx).map(|out| {
+                                let obs = pkg.graph.packed_input_f64(0).to_vec();
+                                (out.target_action, post_kp, post_kd, bounds, obs)
+                            })
+                        });
+                    match step_data {
+                        Some(Ok((target_action, post_kp, post_kd, bounds, obs_vec))) => {
+                            *infer_err_streak = 0;
+                            let max_step = ((*max_leg_rate_rad_s).max(0.5) * 0.02).clamp(0.01, 1.0);
+                            let mut cmd = MitCmd16::default();
+                            for i in 0..WHEEL_START_INDEX {
+                                let clamped = prev_leg_target[i]
+                                    + (target_action.0[i] - prev_leg_target[i])
+                                        .clamp(-max_step, max_step);
+                                prev_leg_target[i] = clamped;
+                                cmd.0[i] = MitTarget::leg_pd(clamped, post_kp.0[i], post_kd.0[i]);
+                            }
+                            for w in 0..4 {
+                                let dq_cmd = target_action.0[WHEEL_START_INDEX + w]
+                                    .clamp(-10.0, 10.0);
+                                let kd_w = post_kd.0[WHEEL_START_INDEX + w].clamp(0.5, 5.0);
+                                cmd.0[WHEEL_START_INDEX + w] = MitTarget::wheel_vel(dq_cmd, kd_w);
+                            }
+                            let (pose_vec, kp_vec, kd_vec) = Self::extract_cmd_vectors(&cmd);
+                            self.last_commanded_pose = pose_vec;
+                            if self
+                                .dispatch_mit_checked(
+                                    proprio,
+                                    now_us,
+                                    Some((&bounds.0, &bounds.1)),
+                                    &cmd,
+                                )
+                                .is_ok()
+                            {
+                                self.maybe_log_trace10(proprio, &pose_vec, &kp_vec, &kd_vec);
+                                *step = step.saturating_add(1);
+
+                                let uc = -proprio.imu.projected_gravity[2];
+                                let gyro_norm_sq: f64 =
+                                    proprio.imu.gyro_rad_s.iter().map(|w| w * w).sum();
+                                let q_target_12: [f64; 12] = match mode {
+                                    AllPoseMode::StandX => X_POSE,
+                                    AllPoseMode::StandElbow => E_POSE,
+                                    AllPoseMode::Sit => X_SIT_POSE,
+                                };
+                                let leg_rms = ((0..12)
+                                    .map(|k| {
+                                        let e = proprio.joints[k].q - q_target_12[k];
+                                        e * e
+                                    })
+                                    .sum::<f64>()
+                                    / 12.0)
+                                    .sqrt();
+                                let max_leg_dq = proprio.joints[..WHEEL_START_INDEX]
+                                    .iter()
+                                    .map(|j| if j.dq.is_finite() { j.dq.abs() } else { 99.0 })
+                                    .fold(0.0_f64, f64::max);
+
+                                let goal_ok = match mode {
+                                    AllPoseMode::StandX | AllPoseMode::StandElbow => {
+                                        uc.is_finite()
+                                            && uc >= 0.90
+                                            && gyro_norm_sq <= 0.45
+                                            && leg_rms <= *stand_rms_tol_rad
+                                    }
+                                    AllPoseMode::Sit => {
+                                        uc.is_finite()
+                                            && uc >= 0.85
+                                            && gyro_norm_sq <= 0.36
+                                            && leg_rms <= *sit_rms_tol_rad
+                                            && max_leg_dq <= 0.45
+                                    }
+                                };
+                                if goal_ok {
+                                    *settled_streak = settled_streak.saturating_add(1);
+                                } else {
+                                    *settled_streak = 0;
+                                }
+
+                                if *settled_streak >= (*settle_ticks).max(1) {
+                                    let done_mode = *mode;
+                                    let done_profile = target_profile.clone();
+                                    let done_prev_leg = *prev_leg_target;
+                                    if done_mode.is_sit() {
+                                        self.fsm = FsmState::Grounded;
+                                        self.grounded_hold_pose = Some(pose_vec.discard_wheels());
+                                        if self.pending_disable_after_sit {
+                                            tracing::info!(
+                                                policy = %policy_name,
+                                                "AllPose Sit completed; disabling motors safely on floor"
+                                            );
+                                            let _ = self.disable_motors(false);
+                                            self.arm_grounded_overvoltage_clear_if_needed(
+                                                proprio, now_us,
+                                            );
+                                        } else {
+                                            tracing::info!(
+                                                policy = %policy_name,
+                                                "AllPose Sit completed; FSM entered Grounded"
+                                            );
+                                        }
+                                    } else {
+                                        self.walk_cmd = WalkCommand::default();
+                                        self.handstand_cmd = false;
+                                        if let Some(pkg) = self.policies.active_mut() {
+                                            pkg.reset();
+                                        }
+                                        let stand_role = match done_mode {
+                                            AllPoseMode::StandElbow => AllPoseRole::PostureElbow,
+                                            _ => AllPoseRole::PostureX,
+                                        };
+                                        let same_standing_policy = self
+                                            .allpose_policy_for_role(stand_role)
+                                            .as_deref()
+                                            == Some(policy_name.as_str());
+                                        let handed = !self.height.supported
+                                            && self.try_enter_allpose_standing(
+                                                proprio,
+                                                done_mode,
+                                                !same_standing_policy,
+                                                done_prev_leg,
+                                            );
+                                        self.fsm = FsmState::Standing;
+                                        if self.height.supported {
+                                            self.height.anchor_height(self.height.max_m);
+                                            self.height.start_handover(
+                                                pose_vec.discard_wheels(),
+                                                stand_kp,
+                                                stand_kd,
+                                            );
+                                        }
+                                        tracing::info!(
+                                            policy = %policy_name,
+                                            mode = done_mode.label(),
+                                            profile = %done_profile,
+                                            eco_standing = handed,
+                                            "AllPose transition settled -> FSM entered Standing"
+                                        );
+                                    }
+                                } else if *step >= *timeout_ticks {
+                                    tracing::warn!(
+                                        policy = %policy_name,
+                                        mode = mode.label(),
+                                        step = *step,
+                                        "AllPose transition timed out; falling back smoothly"
+                                    );
+                                    self.analytic_smooth_sit_and_disable(
+                                        proprio,
+                                        now_us,
+                                        "allpose_timeout",
+                                    );
+                                } else {
+                                    self.transition_task = Some(task);
+                                }
+                            }
+                            self.record_history(
+                                now_us,
+                                proprio,
+                                prev_action,
+                                pose_vec,
+                                kp_vec,
+                                kd_vec,
+                                obs_vec,
+                            );
+                        }
+                        Some(Err(err)) => {
+                            *infer_err_streak = infer_err_streak.saturating_add(1);
+                            if *infer_err_streak < WALKING_INFER_ERR_STREAK_LIMIT {
+                                tracing::warn!(
+                                    policy = %policy_name,
+                                    mode = mode.label(),
+                                    error = %err,
+                                    streak = *infer_err_streak,
+                                    "Transient AllPose inference failed; holding last pose"
+                                );
+                                let hold_pose = self.last_commanded_pose.discard_wheels();
+                                let hold_kp = if self.last_commanded_kp.0[0] > 0.0 {
+                                    self.last_commanded_kp.discard_wheels()
+                                } else {
+                                    stand_kp
+                                };
+                                let hold_kd = if self.last_commanded_kd.0[0] > 0.0 {
+                                    self.last_commanded_kd
+                                } else {
+                                    stand_kd
+                                };
+                                let hold_cmd =
+                                    MitCmd16::from_action_and_gains(&hold_pose, &hold_kp, &hold_kd);
+                                if self
+                                    .dispatch_mit_checked(proprio, now_us, None, &hold_cmd)
+                                    .is_ok()
+                                {
+                                    self.transition_task = Some(task);
+                                }
+                                self.record_history(
+                                    now_us,
+                                    proprio,
+                                    prev_action,
+                                    hold_pose,
+                                    hold_kp,
+                                    hold_kd,
+                                    Vec::new(),
+                                );
+                            } else {
+                                tracing::warn!(
+                                    policy = %policy_name,
+                                    mode = mode.label(),
+                                    error = %err,
+                                    "Sustained AllPose inference failure; smoothly falling back"
+                                );
+                                self.analytic_smooth_sit_and_disable(
+                                    proprio,
+                                    now_us,
+                                    "allpose_inference_error",
+                                );
+                                self.record_history(
+                                    now_us,
+                                    proprio,
+                                    prev_action,
+                                    self.last_commanded_pose,
+                                    self.last_commanded_kp,
+                                    self.last_commanded_kd,
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                        None => {
+                            self.analytic_smooth_sit_and_disable(
+                                proprio,
+                                now_us,
+                                "allpose_policy_missing",
+                            );
+                            self.record_history(
+                                now_us,
+                                proprio,
+                                prev_action,
+                                self.last_commanded_pose,
+                                self.last_commanded_kp,
+                                self.last_commanded_kd,
+                                Vec::new(),
+                            );
+                        }
                     }
                 }
             }

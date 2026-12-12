@@ -808,7 +808,11 @@ impl CompiledPolicyGraph {
                 *v = v.clamp(lo, hi);
             }
         }
-        let scaled = clipped_raw.scale_by_role(dec.scale_per_group);
+        let scaled = if let Some(per_joint) = dec.scale_per_joint {
+            JointVec16(std::array::from_fn(|i| clipped_raw.0[i] * per_joint[i]))
+        } else {
+            clipped_raw.scale_by_role(dec.scale_per_group)
+        };
         let mut clipped_count = 0usize;
         let mut target: [f64; NUM_JOINTS] = std::array::from_fn(|i| {
             let req = scaled.0[i] + standing[i];

@@ -496,6 +496,58 @@ pub(super) enum WalkBrakeTarget {
 }
 
 #[allow(clippy::large_enum_variant)]
+/// Target goal mode for the unified time-free `Thunder-AllPose-v0` controller.
+/// Encoded as a 3-D one-hot vector in BrainStem's native `cmd_vel` observation slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllPoseMode {
+    StandX,
+    StandElbow,
+    Sit,
+}
+
+impl AllPoseMode {
+    #[inline]
+    pub const fn to_walk_cmd(self) -> WalkCommand {
+        match self {
+            Self::StandX => WalkCommand {
+                vx: 1.0,
+                vy: 0.0,
+                yaw: 0.0,
+            },
+            Self::StandElbow => WalkCommand {
+                vx: 0.0,
+                vy: 1.0,
+                yaw: 0.0,
+            },
+            Self::Sit => WalkCommand {
+                vx: 0.0,
+                vy: 0.0,
+                yaw: 1.0,
+            },
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StandX => "allpose_stand_x",
+            Self::StandElbow => "allpose_stand_elbow",
+            Self::Sit => "allpose_sit",
+        }
+    }
+
+    #[inline]
+    pub const fn is_sit(self) -> bool {
+        matches!(self, Self::Sit)
+    }
+
+    #[inline]
+    pub const fn is_elbow(self) -> bool {
+        matches!(self, Self::StandElbow)
+    }
+}
+
 pub(super) enum TransitionTask {
     WalkBrakeThen {
         target_after: WalkBrakeTarget,
@@ -621,14 +673,31 @@ pub(super) enum TransitionTask {
         prev_gyro_rad_s: [f64; 3],
         gyro_low_rate_hold_s: f64,
     },
+    AllPose {
+        policy_name: String,
+        mode: AllPoseMode,
+        target_profile: String,
+        step: usize,
+        timeout_ticks: usize,
+        settle_ticks: usize,
+        settled_streak: usize,
+        prev_leg_target: [f64; 12],
+        max_leg_rate_rad_s: f64,
+        stand_rms_tol_rad: f64,
+        sit_rms_tol_rad: f64,
+        infer_err_streak: u8,
+    },
 }
 
-/// Active continuous closed-loop RL eco-standing session (`09_stand_x_eco` / `10_stand_elbow_eco`).
+/// Active continuous closed-loop RL eco-standing session (`v5d` clips OR unified `AllPose`).
 #[derive(Debug, Clone)]
 pub(super) struct RlStandingState {
     pub(super) policy_name: String,
     pub(super) clip_name: String,
     pub(super) clip_idx: usize,
+    pub(super) allpose_mode: Option<AllPoseMode>,
+    pub(super) prev_leg_target: [f64; 12],
+    pub(super) max_leg_rate_rad_s: f64,
     pub(super) step: usize,
     pub(super) hold_frame: usize,
     pub(super) wheel_q_rel: [f64; 4],
