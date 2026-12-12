@@ -59,8 +59,8 @@ impl BrainEngine {
         }
         if let Some(s) = slot {
             self.policies.bind_slot(s, &report.name)?;
-        } else if allpose_spec.is_some() {
-            self.policies.bind_slot("allpose", &report.name)?;
+        } else if let Some(ap) = allpose_spec {
+            self.policies.bind_slot(ap.role.default_slot(), &report.name)?;
         } else if has_jump {
             self.policies.bind_slot("backflip", &report.name)?;
         } else if has_posture {

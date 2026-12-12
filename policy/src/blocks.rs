@@ -1545,11 +1545,40 @@ fn default_true() -> bool {
     true
 }
 
-/// Unified time-free, goal-conditioned whole-body posture, X<->Elbow flip, eco-standing,
-/// and 360-deg dual-branch fall-recovery capability (`Thunder-AllPose-v0`, native 530-D ABI).
+/// Functional role of an `AllPose` (530-D goal-conditioned) policy package.
+/// Enables clean separation into lightweight (<1 MB) specialist micro-models while staying
+/// 100% backward-compatible with a unified AllPose package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllPoseRole {
+    /// Unified single model covering X, All-Elbow, Sit (and optional 360 recovery).
+    #[default]
+    Unified,
+    /// Specialist micro-model #1: X-stance Stand-Up / Sit-Down / Eco-Stand (`STAND_X` + `SIT`).
+    PostureX,
+    /// Specialist micro-model #2: All-Elbow Stand-Up / Sit-Down / Eco-Stand (`STAND_ELBOW` + `SIT`).
+    PostureElbow,
+    /// Specialist micro-model #3: Bidirectional `X <-> All-Elbow` stance switch (`STAND_X` <-> `STAND_ELBOW`).
+    StanceSwitch,
+}
+
+impl AllPoseRole {
+    pub fn default_slot(self) -> &'static str {
+        match self {
+            Self::Unified => "allpose",
+            Self::PostureX => "posture_x",
+            Self::PostureElbow => "posture_elbow",
+            Self::StanceSwitch => "stance_switch",
+        }
+    }
+}
+
+/// Goal-conditioned posture, X<->Elbow switch, eco-standing, or unified AllPose capability (native 530-D ABI).
 /// Mode one-hot rides in the standard `cmd_vel` slot: `[1,0,0]=STAND_X`, `[0,1,0]=STAND_ELBOW`, `[0,0,1]=SIT`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AllPoseSpec {
+    #[serde(default)]
+    pub role: AllPoseRole,
     #[serde(default = "default_allpose_timeout_ticks")]
     pub timeout_ticks: usize,
     #[serde(default = "default_allpose_settle_ticks")]
@@ -1567,6 +1596,7 @@ pub struct AllPoseSpec {
 impl Default for AllPoseSpec {
     fn default() -> Self {
         Self {
+            role: AllPoseRole::Unified,
             timeout_ticks: default_allpose_timeout_ticks(),
             settle_ticks: default_allpose_settle_ticks(),
             max_leg_rate_rad_s: default_allpose_leg_rate_rad_s(),

@@ -567,7 +567,10 @@ fn push_touches_active_runtime(
     let touches_active_posture = guard.is_rl_posture_active()
         && (pkg.graph.manifest().capabilities.posture_transitions.is_some()
             || pkg.graph.manifest().capabilities.all_pose.is_some()
-            || matches!(slot, Some("posture" | "allpose"))
+            || matches!(
+                slot,
+                Some("posture" | "allpose" | "posture_x" | "posture_elbow" | "stance_switch")
+            )
             || guard.posture_policy_name().as_deref() == Some(pkg.report.name.as_str())
             || guard.allpose_policy_name().as_deref() == Some(pkg.report.name.as_str()));
     activate

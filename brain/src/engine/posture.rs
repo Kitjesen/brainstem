@@ -3,6 +3,7 @@ use doso_core::{
     ControlOwner, FsmState, JointVec16, MitCmd16, ProprioFrame, WalkCommand, NUM_JOINTS,
     WHEEL_START_INDEX,
 };
+use doso_policy::AllPoseRole;
 
 use super::types::*;
 use super::BrainEngine;
@@ -56,25 +57,65 @@ impl BrainEngine {
     }
 
     pub fn allpose_policy_name(&self) -> Option<String> {
-        if let Some(name) = self.policies.slots().get("allpose") {
-            if self
-                .policies
-                .get(name)
-                .is_some_and(|p| p.graph.manifest().capabilities.all_pose.is_some())
-            {
-                return Some(name.clone());
-            }
-        }
-        for r in self.policies.reports() {
-            if self
-                .policies
+        self.allpose_policy_for_role(AllPoseRole::Unified)
+    }
+
+    pub fn has_any_allpose_policy(&self) -> bool {
+        self.policies.reports().iter().any(|r| {
+            self.policies
                 .get(&r.name)
                 .is_some_and(|p| p.graph.manifest().capabilities.all_pose.is_some())
-            {
-                return Some(r.name);
+        })
+    }
+
+    /// Resolves the best specialist micro-model for `role` (`posture_x`, `posture_elbow`, `stance_switch`),
+    /// falling back transparently to a `Unified` `allpose` package if loaded.
+    pub fn allpose_policy_for_role(&self, role: AllPoseRole) -> Option<String> {
+        let find_exact = |target: AllPoseRole| -> Option<String> {
+            if let Some(name) = self.policies.slots().get(target.default_slot()) {
+                if self.policies.get(name).is_some_and(|p| {
+                    p.graph
+                        .manifest()
+                        .capabilities
+                        .all_pose
+                        .is_some_and(|ap| ap.role == target)
+                }) {
+                    return Some(name.clone());
+                }
             }
+            for r in self.policies.reports() {
+                if self.policies.get(&r.name).is_some_and(|p| {
+                    p.graph
+                        .manifest()
+                        .capabilities
+                        .all_pose
+                        .is_some_and(|ap| ap.role == target)
+                }) {
+                    return Some(r.name);
+                }
+            }
+            None
+        };
+        if let Some(name) = find_exact(role) {
+            return Some(name);
+        }
+        if role != AllPoseRole::Unified {
+            return find_exact(AllPoseRole::Unified);
         }
         None
+    }
+
+    pub(super) fn sit_role_for_current_pose(&self) -> AllPoseRole {
+        let q = if self.has_proprio {
+            self.latest_proprio.positions().0
+        } else {
+            self.last_commanded_pose.0
+        };
+        if is_all_elbow_pose(&q) {
+            AllPoseRole::PostureElbow
+        } else {
+            AllPoseRole::PostureX
+        }
     }
 
     pub(super) fn try_begin_allpose(
@@ -82,11 +123,29 @@ impl BrainEngine {
         mode: AllPoseMode,
         target_profile: String,
     ) -> bool {
+        let role = match mode {
+            AllPoseMode::StandX => AllPoseRole::PostureX,
+            AllPoseMode::StandElbow => AllPoseRole::PostureElbow,
+            AllPoseMode::Sit => self.sit_role_for_current_pose(),
+        };
+        self.try_begin_allpose_with_role(role, mode, target_profile)
+    }
+
+    pub(super) fn try_begin_allpose_with_role(
+        &mut self,
+        role: AllPoseRole,
+        mode: AllPoseMode,
+        target_profile: String,
+    ) -> bool {
         if self.controlled_fault_sit {
             return false;
         }
-        // Time-free 1-tick in-place retargeting when AllPose is already running!
+        let Some(policy_name) = self.allpose_policy_for_role(role) else {
+            return false;
+        };
+        // Time-free 1-tick in-place retargeting when the SAME specialist policy is already running!
         if let Some(TransitionTask::AllPose {
+            policy_name: active_policy,
             mode: active_mode,
             target_profile: active_prof,
             step,
@@ -94,21 +153,28 @@ impl BrainEngine {
             ..
         }) = &mut self.transition_task
         {
-            if *active_mode != mode {
-                tracing::info!(
-                    from = active_mode.label(),
-                    to = mode.label(),
-                    "AllPose in-place 1-tick mode retarget"
-                );
-                *active_mode = mode;
-                *step = 0;
-                *settled_streak = 0;
+            if *active_policy == policy_name {
+                if *active_mode != mode {
+                    tracing::info!(
+                        policy = %policy_name,
+                        from = active_mode.label(),
+                        to = mode.label(),
+                        "Specialist AllPose in-place 1-tick mode retarget"
+                    );
+                    *active_mode = mode;
+                    *step = 0;
+                    *settled_streak = 0;
+                }
+                *active_prof = target_profile;
+                return true;
             }
-            *active_prof = target_profile;
-            return true;
         }
-        let Some(policy_name) = self.allpose_policy_name() else {
-            return false;
+        // Carry forward prev_leg_target smoothly if swapping between specialist micro-models mid-transition!
+        let carried_prev_leg = match &self.transition_task {
+            Some(TransitionTask::AllPose {
+                prev_leg_target, ..
+            }) => Some(*prev_leg_target),
+            _ => None,
         };
         let Some(ap) = self.policies.get_mut(&policy_name).and_then(|pkg| {
             let ap = pkg.graph.manifest().capabilities.all_pose?;
@@ -123,12 +189,14 @@ impl BrainEngine {
         }) else {
             return false;
         };
-        let start_pose = if self.has_proprio {
-            Self::sanitize_joint_vec16(self.latest_proprio.positions(), self.last_commanded_pose)
-        } else {
-            self.last_commanded_pose
-        };
-        let prev_leg_target: [f64; 12] = std::array::from_fn(|k| start_pose.0[k]);
+        let prev_leg_target: [f64; 12] = carried_prev_leg.unwrap_or_else(|| {
+            let start_pose = if self.has_proprio {
+                Self::sanitize_joint_vec16(self.latest_proprio.positions(), self.last_commanded_pose)
+            } else {
+                self.last_commanded_pose
+            };
+            std::array::from_fn(|k| start_pose.0[k])
+        });
         self.walk_cmd = WalkCommand::default();
         self.ramped_walk_cmd = WalkCommand::default();
         self.walk_vx_zero_pause_ticks = 0;
@@ -157,9 +225,10 @@ impl BrainEngine {
         });
         tracing::info!(
             policy = %policy_name,
+            ?role,
             mode = mode.label(),
             timeout_ticks = ap.timeout_ticks,
-            "Unified AllPose transition started"
+            "Specialist AllPose transition started"
         );
         true
     }
@@ -187,7 +256,12 @@ impl BrainEngine {
         {
             return false;
         }
-        let Some(policy_name) = self.allpose_policy_name() else {
+        let stand_role = match mode {
+            AllPoseMode::StandX => AllPoseRole::PostureX,
+            AllPoseMode::StandElbow => AllPoseRole::PostureElbow,
+            AllPoseMode::Sit => return false,
+        };
+        let Some(policy_name) = self.allpose_policy_for_role(stand_role) else {
             return false;
         };
         let Some(max_leg_rate_rad_s) = self.policies.get_mut(&policy_name).and_then(|pkg| {
@@ -508,7 +582,7 @@ impl BrainEngine {
         if !self.has_proprio {
             return false;
         }
-        if self.allpose_policy_name().is_some() {
+        if self.has_any_allpose_policy() {
             let mode = if is_all_elbow_pose(&proprio.positions().0) {
                 AllPoseMode::StandElbow
             } else {
@@ -840,7 +914,11 @@ impl BrainEngine {
                 StanceDirection::XToElbow => AllPoseMode::StandElbow,
                 StanceDirection::ElbowToX => AllPoseMode::StandX,
             };
-            if self.try_begin_allpose(ap_mode, target_profile.clone()) {
+            if self.try_begin_allpose_with_role(
+                AllPoseRole::StanceSwitch,
+                ap_mode,
+                target_profile.clone(),
+            ) {
                 return;
             }
         } else if self.try_begin_allpose(AllPoseMode::Sit, target_profile.clone()) {
@@ -1055,21 +1133,11 @@ impl BrainEngine {
                 // Already recovering/sitting down; ignore duplicate L2/SitDown.
                 return Ok(());
             }
-            if let Some(TransitionTask::AllPose {
-                mode,
-                step,
-                settled_streak,
-                ..
-            }) = &mut self.transition_task
-            {
-                tracing::info!(
-                    from = mode.label(),
-                    "SitDown retargeted active AllPose to Sit in-place (1-tick interrupt)"
-                );
-                *mode = AllPoseMode::Sit;
-                *step = 0;
-                *settled_streak = 0;
-                return Ok(());
+            if matches!(self.transition_task, Some(TransitionTask::AllPose { .. })) {
+                let active_name = self.policies.active_name().to_string();
+                if self.try_begin_allpose(AllPoseMode::Sit, active_name) {
+                    return Ok(());
+                }
             }
             if let Some(TransitionTask::WalkBrakeThen { target_after, .. }) =
                 &mut self.transition_task
@@ -1522,25 +1590,23 @@ impl BrainEngine {
                     );
                     return Ok(());
                 }
-                Some(TransitionTask::AllPose {
-                    mode,
-                    step,
-                    settled_streak,
-                    ..
-                }) => {
-                    *mode = AllPoseMode::Sit;
-                    *step = 0;
-                    *settled_streak = 0;
-                    self.arbiter.force_revoke();
-                    self.pending_disable_after_sit = true;
-                    if self.pending_disable_started_us.is_none() {
-                        self.pending_disable_started_us = Some(now_us);
-                        self.pending_disable_defer_warned = false;
+                Some(TransitionTask::AllPose { .. }) => {
+                    let active_name = self.policies.active_name().to_string();
+                    if self.try_begin_allpose(AllPoseMode::Sit, active_name) {
+                        self.arbiter.force_revoke();
+                        self.pending_disable_after_sit = true;
+                        if self.pending_disable_started_us.is_none() {
+                            self.pending_disable_started_us = Some(now_us);
+                            self.pending_disable_defer_warned = false;
+                        }
+                        tracing::info!(
+                            reason,
+                            "AllPose active; switched directly to Sit specialist and queued motor disable"
+                        );
+                        return Ok(());
                     }
-                    tracing::info!(
-                        reason,
-                        "AllPose active; switched directly to Sit and queued motor disable"
-                    );
+                    self.enter_damp();
+                    let _ = self.disable_motors(false);
                     return Ok(());
                 }
                 Some(TransitionTask::RlPosture {

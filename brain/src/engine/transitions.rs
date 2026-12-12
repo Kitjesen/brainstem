@@ -3,7 +3,7 @@ use doso_core::{
     FsmState, JointVec16, MitCmd16, MitTarget, ProprioFrame, WalkCommand, NUM_JOINTS,
     WHEEL_START_INDEX,
 };
-use doso_policy::PolicyEvalContext;
+use doso_policy::{AllPoseRole, PolicyEvalContext};
 
 use super::types::*;
 use super::BrainEngine;
@@ -1959,20 +1959,7 @@ impl BrainEngine {
                                 let q_target_12: [f64; 12] = match mode {
                                     AllPoseMode::StandX => X_POSE,
                                     AllPoseMode::StandElbow => E_POSE,
-                                    AllPoseMode::Sit => {
-                                        let on_eb = 0.5
-                                            * (proprio.joints[8].q.abs()
-                                                + proprio.joints[11].q.abs())
-                                            > 3.20;
-                                        if on_eb {
-                                            [
-                                                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.65, -5.50,
-                                                0.0, -2.65, 5.50,
-                                            ]
-                                        } else {
-                                            X_SIT_POSE
-                                        }
-                                    }
+                                    AllPoseMode::Sit => X_SIT_POSE,
                                 };
                                 let leg_rms = ((0..12)
                                     .map(|k| {
@@ -2036,11 +2023,19 @@ impl BrainEngine {
                                         if let Some(pkg) = self.policies.active_mut() {
                                             pkg.reset();
                                         }
+                                        let stand_role = match done_mode {
+                                            AllPoseMode::StandElbow => AllPoseRole::PostureElbow,
+                                            _ => AllPoseRole::PostureX,
+                                        };
+                                        let same_standing_policy = self
+                                            .allpose_policy_for_role(stand_role)
+                                            .as_deref()
+                                            == Some(policy_name.as_str());
                                         let handed = !self.height.supported
                                             && self.try_enter_allpose_standing(
                                                 proprio,
                                                 done_mode,
-                                                false,
+                                                !same_standing_policy,
                                                 done_prev_leg,
                                             );
                                         self.fsm = FsmState::Standing;

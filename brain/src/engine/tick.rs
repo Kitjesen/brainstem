@@ -1247,7 +1247,7 @@ impl BrainEngine {
             && !self.is_broadjump_active()
             && !self.height.supported
             && !self.force_wheel_stop
-            && (self.allpose_policy_name().is_some() || self.posture_policy_name().is_some());
+            && (self.has_any_allpose_policy() || self.posture_policy_name().is_some());
         let uc_walk = -proprio.imu.projected_gravity[2];
         let max_whl_dq = proprio.joints[WHEEL_START_INDEX..NUM_JOINTS]
             .iter()
