@@ -22,8 +22,9 @@ pub const JOINT_STALE_TIMEOUT_US: u64 = 1_000_000;
 /// while staying well under the 150ms bus-voltage debounce window.
 pub const TYPE21_FAULT_HOLD_US: u64 = 80_000;
 const DISABLE_PENDING_TIMEOUT_US: u64 = 300_000;
-/// RS02/RS04 hardware trips overVoltage immediately at >= 60.0V; gate online re-enable strictly below 59.5V.
-pub const OV_REENABLE_VBUS_GATE_V: f32 = 59.5;
+/// Patched RS02 (0.2.3.36) / RS04 (0.4.1.38) firmware trips overVoltage at > 64.5V (15ms debounce);
+/// gate online re-enable strictly below 62.5V (2.0V hysteresis, clear of 60.0V brake chopper clamp).
+pub const OV_REENABLE_VBUS_GATE_V: f32 = 62.5;
 /// Maximum age for `vbus_updated_us` to count as fresh real-time bus telemetry during OV gating.
 pub const OV_FRESH_VBUS_MAX_AGE_US: u64 = 50_000;
 /// Tighten fresh post-clear Vbus telemetry window during online OV recovery.
@@ -36,10 +37,13 @@ const OV_IN_FLIGHT_ABSORB_US: u64 = 2_000;
 /// Interval between `Type-3(enable)` confirmation retries if motor still reports `status_code == 0`.
 const OV_ENABLE_CONFIRM_RETRY_US: u64 = 10_000;
 /// Maximum total time for single-joint online OV recovery to confirm `status_code == 2` before escalating.
-const OV_RECOVERY_TIMEOUT_US: u64 = 55_000;
-/// Maximum duration of sustained fresh `Vbus >= 59.5V` while waiting to re-enable before aborting online recovery.
-const OV_SUSTAINED_HIGH_VBUS_ABORT_US: u64 = 30_000;
+pub const OV_RECOVERY_TIMEOUT_US: u64 = 220_000;
+/// Maximum duration of sustained fresh `Vbus >= OV_REENABLE_VBUS_GATE_V` (62.5V) while waiting to re-enable before aborting online recovery.
+pub const OV_SUSTAINED_HIGH_VBUS_ABORT_US: u64 = 150_000;
 const OV_MAX_ENABLE_RETRIES: u8 = 3;
+/// Bound per-leg (per 1 Mbps CAN bus) OV clear/enable sequences emitted in a single 5ms tick:
+/// 2 per leg = 8 motors/tick across the 4 independent buses -> all 16 motors recover within 2 ticks (10ms) without starving any bus.
+const OV_MAX_ACTIONS_PER_LEG_PER_TICK: usize = 2;
 /// Periodic Vbus sweep cadence at idle/normal control (once at boot, then every 2s, or 200ms below 46V / >= 53V).
 pub const VBUS_POLL_INTERVAL_US: u64 = 2_000_000;
 pub const VBUS_LOW_POLL_INTERVAL_US: u64 = 200_000;
@@ -49,8 +53,9 @@ pub const VBUS_LOW_POLL_THRESHOLD_V: f32 = 46.0;
 pub const VBUS_HIGH_POLL_THRESHOLD_V: f32 = 53.0;
 pub const MOTORS_PER_LEG: usize = 4;
 pub const RX_MMSG_BATCH: usize = 16;
-/// Worst-case per-tick maintenance TX count: up to 16 disable retries, OR 4 parallel `get_vbus` + up to 3 offline init/report frames + up to 4 single-joint OV re-enable sequences.
-pub const MAX_MAINTENANCE_FRAMES_PER_TICK: usize = NUM_JOINTS + 8;
+/// Worst-case per-tick maintenance TX count: up to 16 disable retries OR concurrent 16-motor OV recovery
+/// (4 parallel `get_vbus` + offline init/report + up to 4 legs * 2 motors/leg * 3-frame Phase-2 sequences) without heap allocation.
+pub const MAX_MAINTENANCE_FRAMES_PER_TICK: usize = NUM_JOINTS * 4 + 8;
 
 /// Stack-allocated 4-frame CAN batch for a single leg (`can_id = 1..=4` in order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,6 +303,7 @@ pub struct SocketCanCore {
     ov_in_flight_absorb_until_us: [u64; NUM_JOINTS],
     ov_is_silent_drop: [bool; NUM_JOINTS],
     ov_failed_mask: u16,
+    ov_action_cursor: usize,
     seq: u64,
     imu: ImuState,
     joints: [JointFeedback; NUM_JOINTS],
@@ -335,6 +341,7 @@ impl SocketCanCore {
             ov_in_flight_absorb_until_us: [0; NUM_JOINTS],
             ov_is_silent_drop: [false; NUM_JOINTS],
             ov_failed_mask: 0,
+            ov_action_cursor: 0,
             seq: 0,
             imu: ImuState::default(),
             joints: [JointFeedback::default(); NUM_JOINTS],
@@ -481,6 +488,7 @@ impl SocketCanCore {
         self.ov_in_flight_absorb_until_us = [0; NUM_JOINTS];
         self.ov_is_silent_drop = [false; NUM_JOINTS];
         self.ov_failed_mask = 0;
+        self.ov_action_cursor = 0;
     }
 
     pub fn ov_recovery_active_mask(&self) -> u16 {
@@ -599,7 +607,7 @@ impl SocketCanCore {
 
     /// Starts non-blocking single-joint online `overVoltage` recovery: immediately emits
     /// `Type-4(clear_errors=1)` + `get_vbus` for ONLY `(leg, can_id)` and schedules Phase 2
-    /// (`set_run_mode(Control)` + `Type-3(enable)`) once fresh Vbus is below 59.5V without touching the other 15 joints.
+    /// (`set_run_mode(Control)` + `Type-3(enable)`) once fresh Vbus is below 62.5V without touching the other 15 joints.
     pub fn begin_overvoltage_recovery(
         &mut self,
         flat_idx: usize,
@@ -909,6 +917,7 @@ impl SocketCanCore {
                     }
                 }
             } else {
+                let mut leg_vbus_polled = [false; 4];
                 if self.vbus_high_rate {
                     // 4 independent CAN buses (FR/FL/RR/RL): poll 1 motor per leg each tick -> all 16 refreshed in 20ms.
                     let can_id = (self.vbus_parallel_can_cursor % 4) + 1;
@@ -916,6 +925,11 @@ impl SocketCanCore {
                     for leg in LegId::ALL {
                         if let Ok(frame) = RsEvent::get_vbus(can_id).encode() {
                             on_tx(CanBusFrame { leg, frame });
+                            if leg_can_to_flat_index(leg, can_id)
+                                .is_some_and(|fi| self.joints[fi].online)
+                            {
+                                leg_vbus_polled[leg as usize] = true;
+                            }
                         }
                     }
                     self.vbus_sweep_remaining = 0;
@@ -984,12 +998,16 @@ impl SocketCanCore {
                     }
                 }
                 if self.motors_enabled {
-                    let mut ov_reenables_emitted = 0usize;
-                    for idx in 0..NUM_JOINTS {
+                    let mut leg_ov_actions = [0usize; 4];
+                    let mut any_ov_active = false;
+                    let start = self.ov_action_cursor % NUM_JOINTS;
+                    for offset in 0..NUM_JOINTS {
+                        let idx = (start + offset) % NUM_JOINTS;
                         let phase = self.ov_phase[idx];
                         if phase == OvJointPhase::Idle {
                             continue;
                         }
+                        any_ov_active = true;
                         let j_online = self.joints[idx].online;
                         let j_fault_bits = self.joints[idx].fault_bits;
                         let j_error_bits = self.joints[idx].error_bits;
@@ -1005,6 +1023,7 @@ impl SocketCanCore {
                             continue;
                         }
                         let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+                        let leg_idx = leg as usize;
                         match phase {
                             OvJointPhase::Idle => {}
                             OvJointPhase::WaitingVbusClear {
@@ -1054,10 +1073,13 @@ impl SocketCanCore {
                                         }
                                         continue;
                                     }
-                                    if now_us.saturating_sub(last_vbus_poll_us) >= 5_000 {
+                                    if now_us.saturating_sub(last_vbus_poll_us) >= 5_000
+                                        && !leg_vbus_polled[leg_idx]
+                                    {
                                         if let Ok(frame) = RsEvent::get_vbus(can_id).encode() {
                                             on_tx(CanBusFrame { leg, frame });
                                         }
+                                        leg_vbus_polled[leg_idx] = true;
                                         last_vbus_poll_us = now_us;
                                     }
                                     self.ov_phase[idx] = OvJointPhase::WaitingVbusClear {
@@ -1072,10 +1094,13 @@ impl SocketCanCore {
                                 } else if post_clear_vbus.is_none() {
                                     // Fail closed: require a fresh post-clear Vbus telemetry reading
                                     // strictly newer than `vbus_epoch_us` within 15ms before re-enabling.
-                                    if now_us.saturating_sub(last_vbus_poll_us) >= 5_000 {
+                                    if now_us.saturating_sub(last_vbus_poll_us) >= 5_000
+                                        && !leg_vbus_polled[leg_idx]
+                                    {
                                         if let Ok(frame) = RsEvent::get_vbus(can_id).encode() {
                                             on_tx(CanBusFrame { leg, frame });
                                         }
+                                        leg_vbus_polled[leg_idx] = true;
                                         last_vbus_poll_us = now_us;
                                     }
                                     self.ov_phase[idx] = OvJointPhase::WaitingVbusClear {
@@ -1089,8 +1114,10 @@ impl SocketCanCore {
                                     };
                                 } else {
                                     high_vbus_since_us = None;
-                                    if now_us >= ready_us && ov_reenables_emitted < 4 {
-                                        ov_reenables_emitted += 1;
+                                    if now_us >= ready_us
+                                        && leg_ov_actions[leg_idx] < OV_MAX_ACTIONS_PER_LEG_PER_TICK
+                                    {
+                                        leg_ov_actions[leg_idx] += 1;
                                         if needs_re_clear {
                                             if let Ok(frame) =
                                                 RsEvent::disable(can_id, true).encode()
@@ -1099,6 +1126,7 @@ impl SocketCanCore {
                                             }
                                             if let Ok(frame) = RsEvent::get_vbus(can_id).encode() {
                                                 on_tx(CanBusFrame { leg, frame });
+                                                leg_vbus_polled[leg_idx] = true;
                                             }
                                             self.joints[idx].fault_bits &=
                                                 !ROBSTRIDE_FAULT_OVERVOLTAGE;
@@ -1191,7 +1219,9 @@ impl SocketCanCore {
                                     }
                                     continue;
                                 }
-                                if now_us >= next_retry_us && ov_reenables_emitted < 4 {
+                                if now_us >= next_retry_us
+                                    && leg_ov_actions[leg_idx] < OV_MAX_ACTIONS_PER_LEG_PER_TICK
+                                {
                                     let post_clear_vbus = self.fresh_bus_vbus_since_bounded(
                                         now_us,
                                         started_us,
@@ -1199,8 +1229,10 @@ impl SocketCanCore {
                                     );
                                     if post_clear_vbus.is_none_or(|v| v >= OV_REENABLE_VBUS_GATE_V)
                                     {
+                                        leg_ov_actions[leg_idx] += 1;
                                         if let Ok(frame) = RsEvent::get_vbus(can_id).encode() {
                                             on_tx(CanBusFrame { leg, frame });
+                                            leg_vbus_polled[leg_idx] = true;
                                         }
                                         let high_now = post_clear_vbus
                                             .is_some_and(|v| v >= OV_REENABLE_VBUS_GATE_V);
@@ -1214,8 +1246,10 @@ impl SocketCanCore {
                                             re_cleared_once,
                                         };
                                     } else if !re_cleared_once && j_status_code == 0 {
+                                        leg_ov_actions[leg_idx] += 1;
                                         if let Ok(frame) = RsEvent::get_vbus(can_id).encode() {
                                             on_tx(CanBusFrame { leg, frame });
+                                            leg_vbus_polled[leg_idx] = true;
                                         }
                                         self.ov_phase[idx] = OvJointPhase::WaitingVbusClear {
                                             started_us,
@@ -1227,7 +1261,7 @@ impl SocketCanCore {
                                             re_cleared_once: true,
                                         };
                                     } else if retries_left > 0 {
-                                        ov_reenables_emitted += 1;
+                                        leg_ov_actions[leg_idx] += 1;
                                         retries_left -= 1;
                                         next_retry_us =
                                             now_us.saturating_add(OV_ENABLE_CONFIRM_RETRY_US);
@@ -1256,6 +1290,9 @@ impl SocketCanCore {
                                 }
                             }
                         }
+                    }
+                    if any_ov_active {
+                        self.ov_action_cursor = (start + 1) % NUM_JOINTS;
                     }
                 } else {
                     for idx in 0..NUM_JOINTS {
@@ -1734,7 +1771,10 @@ mod linux_hal {
     use crate::serial_imu::{resolve_imu_baud_from_env, SerialImuReader, DEFAULT_IMU_BAUD};
     use crate::traits::{CanBusFrame, HalBackend, HalDiagnostics};
 
-    use super::{MaintenanceFrameBuf, SocketCanCore, MOTORS_PER_LEG, RX_MMSG_BATCH};
+    use super::{
+        MaintenanceFrameBuf, SocketCanCore, MAX_MAINTENANCE_FRAMES_PER_TICK, MOTORS_PER_LEG,
+        RX_MMSG_BATCH,
+    };
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -2512,7 +2552,13 @@ mod linux_hal {
             }
             let mut maintenance = MaintenanceFrameBuf::new();
             let frame = self.core.sample_proprio_step(now_us, |cb| {
-                let _ = maintenance.push(cb);
+                if !maintenance.push(cb) {
+                    tracing::warn!(
+                        leg = ?cb.leg,
+                        cap = MAX_MAINTENANCE_FRAMES_PER_TICK,
+                        "SocketCAN MaintenanceFrameBuf overflowed; dropping maintenance frame"
+                    );
+                }
             });
             for item in maintenance.as_slice() {
                 if !self.send_raw_rt_nonblocking(item.leg, item.frame, 2) {
@@ -3074,7 +3120,7 @@ mod tests {
         core.ingest_rx_frame(LegId::Rl, ov_frame, 22_000);
         assert_eq!(core.joints()[rl_thigh_idx].fault_bits, 0);
 
-        // Post-clear Vbus reply (< 59.5V) arrives in response to Phase 1 get_vbus(2).
+        // Post-clear Vbus reply (< 62.5V) arrives in response to Phase 1 get_vbus(2).
         let mut vbus_bytes = [0u8; 8];
         vbus_bytes[0..2].copy_from_slice(&(RsKey::Vbus as u16).to_le_bytes());
         vbus_bytes[4..8].copy_from_slice(&54.0_f32.to_le_bytes());
@@ -3160,7 +3206,7 @@ mod tests {
         });
         assert_eq!(at_200ms.len(), 1);
 
-        // Enable motors and test WaitingVbusClear >= 59.5V blocking Enable + re-clear on drop.
+        // Enable motors and test WaitingVbusClear >= 62.5V blocking Enable + re-clear on drop.
         let _ = core.enable_motors().unwrap();
         for idx in 0..NUM_JOINTS {
             let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
@@ -3177,27 +3223,27 @@ mod tests {
         }
         .to_can_frame();
         core.ingest_rx_frame(LegId::Rl, ov_frame, 305_000);
-        core.ingest_rx_frame(LegId::Rl, make_vbus(2, 60.2), 305_000);
+        core.ingest_rx_frame(LegId::Rl, make_vbus(2, 63.2), 305_000);
         let _ = core
             .begin_overvoltage_recovery(rl_thigh_idx, 305_000)
             .unwrap();
         assert_eq!(core.ov_recovery_active_mask(), 1u16 << rl_thigh_idx);
 
-        // At +5ms and +15ms with Vbus >= 59.5V (even if Vbus goes temporarily un-updated), Enable MUST NOT be emitted!
+        // At +5ms and +15ms with Vbus >= 62.5V (even if Vbus goes temporarily un-updated), Enable MUST NOT be emitted!
         let exp_en = RsEvent::enable(2).encode().unwrap();
         let exp_clear = RsEvent::disable(2, true).encode().unwrap();
         let mut tx1 = Vec::new();
         core.sample_proprio_step(310_000, |f| tx1.push(f));
         assert!(!tx1.iter().any(|f| f.frame == exp_en));
 
-        // Now Vbus drops below 59.5V -> first emits re-clear Type-4(clear=1), advancing vbus_epoch_us!
+        // Now Vbus drops below 62.5V -> first emits re-clear Type-4(clear=1), advancing vbus_epoch_us!
         core.ingest_rx_frame(LegId::Rl, make_vbus(2, 57.5), 315_000);
         let mut tx2 = Vec::new();
         core.sample_proprio_step(315_000, |f| tx2.push(f));
         assert!(
             tx2.iter()
                 .any(|f| f.leg == LegId::Rl && f.frame == exp_clear),
-            "dropping below 59.5V after high-Vbus hold must re-issue Type-4(clear=1)"
+            "dropping below 62.5V after high-Vbus hold must re-issue Type-4(clear=1)"
         );
         assert!(!tx2.iter().any(|f| f.frame == exp_en));
 
@@ -3209,13 +3255,13 @@ mod tests {
             "must wait for post-re-clear Vbus telemetry strictly newer than re-clear timestamp"
         );
 
-        // Once post-re-clear Vbus < 59.5V arrives, Phase 2 emits Enable and awaits post-enable status_code=2!
+        // Once post-re-clear Vbus < 62.5V arrives, Phase 2 emits Enable and awaits post-enable status_code=2!
         core.ingest_rx_frame(LegId::Rl, make_vbus(2, 57.5), 320_500);
         let mut tx3 = Vec::new();
         core.sample_proprio_step(321_000, |f| tx3.push(f));
         assert!(
             tx3.iter().any(|f| f.leg == LegId::Rl && f.frame == exp_en),
-            "after re-clear settles < 59.5V with fresh Vbus, Phase 2 must emit Enable"
+            "after re-clear settles < 62.5V with fresh Vbus, Phase 2 must emit Enable"
         );
         assert_eq!(core.ov_recovery_active_mask(), 1u16 << rl_thigh_idx);
 
@@ -3224,16 +3270,23 @@ mod tests {
         assert_eq!(core.ov_recovery_active_mask(), 0);
         assert_eq!(core.take_ov_recovery_failed_mask(), 0);
 
-        // Sustained >= 59.5V for 30ms aborts online recovery and sets failed mask + restores OV bits when status_code=0.
+        // Sustained >= 62.5V must NOT abort early at 36ms, and once past OV_SUSTAINED_HIGH_VBUS_ABORT_US
+        // must abort online recovery, set failed mask, and restore OV bits when status_code=0.
         core.ingest_rx_frame(LegId::Rl, ov_frame, 400_000);
         core.ingest_rx_frame(LegId::Rl, make_motion(2, 0), 400_000);
-        core.ingest_rx_frame(LegId::Rl, make_vbus(2, 60.5), 400_000);
+        core.ingest_rx_frame(LegId::Rl, make_vbus(2, 63.5), 400_000);
         let _ = core
             .begin_overvoltage_recovery(rl_thigh_idx, 400_000)
             .unwrap();
         core.sample_proprio_step(405_000, |_| {});
-        core.ingest_rx_frame(LegId::Rl, make_vbus(2, 60.8), 436_000);
+        core.ingest_rx_frame(LegId::Rl, make_vbus(2, 63.8), 436_000);
         core.sample_proprio_step(436_000, |_| {});
+        assert_eq!(core.ov_recovery_active_mask(), 1u16 << rl_thigh_idx);
+        assert_eq!(core.take_ov_recovery_failed_mask(), 0);
+
+        let abort_ts = 400_000 + OV_SUSTAINED_HIGH_VBUS_ABORT_US + 5_000;
+        core.ingest_rx_frame(LegId::Rl, make_vbus(2, 63.8), abort_ts);
+        core.sample_proprio_step(abort_ts, |_| {});
         assert_eq!(core.ov_recovery_active_mask(), 0);
         assert_eq!(core.take_ov_recovery_failed_mask(), 1u16 << rl_thigh_idx);
         assert_ne!(
@@ -3273,7 +3326,7 @@ mod tests {
             core.ingest_rx_frame(leg, make_motion(can_id, 2), 100_000);
             core.ingest_rx_frame(leg, make_vbus(can_id, 58.8), 100_000);
         }
-        // 15 motors at 58.8V fresh + 1 motor with +0.9V ADC bias (59.7V >= 59.5V) AFTER clear:
+        // 15 motors at 58.8V fresh + 1 motor with ADC bias outlier (62.7V >= 62.5V) AFTER clear:
         // post-clear median stays 58.8V so WaitingVbusClear must emit Enable cleanly.
         let rl_thigh_idx = leg_can_to_flat_index(LegId::Rl, 2).unwrap();
         let _ = core
@@ -3281,7 +3334,7 @@ mod tests {
             .unwrap();
         for idx in 0..NUM_JOINTS {
             let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
-            let v = if idx == rl_thigh_idx { 59.7 } else { 58.8 };
+            let v = if idx == rl_thigh_idx { 62.7 } else { 58.8 };
             core.ingest_rx_frame(leg, make_vbus(can_id, v), 107_000);
         }
         let exp_en = RsEvent::enable(2).encode().unwrap();
@@ -3294,10 +3347,10 @@ mod tests {
         core.ingest_rx_frame(LegId::Rl, make_motion(2, 2), 116_000);
         assert_eq!(core.ov_recovery_active_mask(), 0);
 
-        // If >= 3 fresh joints all surge >= 59.8V (true bus spike), WaitingVbusClear MUST block Enable.
-        core.ingest_rx_frame(LegId::Fr, make_vbus(1, 59.9), 200_000);
-        core.ingest_rx_frame(LegId::Fr, make_vbus(2, 60.0), 200_000);
-        core.ingest_rx_frame(LegId::Fr, make_vbus(3, 60.1), 200_000);
+        // If >= 3 fresh joints all surge >= 62.8V (true bus spike), WaitingVbusClear MUST block Enable.
+        core.ingest_rx_frame(LegId::Fr, make_vbus(1, 62.9), 200_000);
+        core.ingest_rx_frame(LegId::Fr, make_vbus(2, 63.0), 200_000);
+        core.ingest_rx_frame(LegId::Fr, make_vbus(3, 63.1), 200_000);
         let fr_hip_idx = leg_can_to_flat_index(LegId::Fr, 1).unwrap();
         let _ = core
             .begin_overvoltage_recovery(fr_hip_idx, 200_000)
@@ -3382,7 +3435,7 @@ mod tests {
             core.ingest_rx_frame(leg, make_vbus(can_id, 58.8), 100_000);
         }
 
-        // P0-4a: 15 pre-clear 58.8V samples + 1 post-clear 62.0V surge MUST NOT be outvoted by pre-clear samples.
+        // P0-4a: 15 pre-clear 58.8V samples + 1 post-clear 63.5V surge MUST NOT be outvoted by pre-clear samples.
         let rl_thigh_idx = leg_can_to_flat_index(LegId::Rl, 2).unwrap();
         let _ = core
             .begin_overvoltage_recovery(rl_thigh_idx, 105_000)
@@ -3404,13 +3457,13 @@ mod tests {
             "WaitingVbusClear must re-poll get_vbus while post-clear Vbus is missing"
         );
 
-        // Single post-clear 62.0V sample arrives -> MUST block Enable despite 15 pre-clear 58.8V readings.
-        core.ingest_rx_frame(LegId::Rl, make_vbus(2, 62.0), 112_000);
+        // Single post-clear 63.5V sample arrives -> MUST block Enable despite 15 pre-clear 58.8V readings.
+        core.ingest_rx_frame(LegId::Rl, make_vbus(2, 63.5), 112_000);
         let mut tx_surge = Vec::new();
         core.sample_proprio_step(115_000, |f| tx_surge.push(f));
         assert!(
             !tx_surge.iter().any(|f| f.frame == exp_en),
-            "15 pre-clear 58.8V samples must not outvote a post-clear 62.0V surge"
+            "15 pre-clear 58.8V samples must not outvote a post-clear 63.5V surge"
         );
 
         // P1-2: While disabled (status_code=0), Type-21 fault_bits must NOT auto-erase past TYPE21_FAULT_HOLD_US,
@@ -3651,5 +3704,199 @@ mod tests {
         assert_eq!(core_x.boot_q_offsets()[8], 0.0);
         assert_eq!(core_x.boot_q_offsets()[11], 0.0);
         assert!((core_x.joints()[8].q - 0.20).abs() < 2e-3);
+    }
+
+    #[test]
+    fn all_16_motors_simultaneous_overvoltage_recover_without_starvation_or_buffer_overflow() {
+        let make_vbus = |can_id: u8, vbus_v: f32| {
+            let mut vbus_bytes = [0u8; 8];
+            vbus_bytes[0..2].copy_from_slice(&(RsKey::Vbus as u16).to_le_bytes());
+            vbus_bytes[4..8].copy_from_slice(&vbus_v.to_le_bytes());
+            RsDataFrame {
+                mode: 0x11,
+                data2: u16::from(can_id),
+                can_id: DEFAULT_HOST_ID,
+                data1: vbus_bytes,
+            }
+            .to_can_frame()
+        };
+        let make_motion = |can_id: u8, status_code: u16| {
+            RsDataFrame {
+                mode: 0x02,
+                data2: (status_code << 14) | u16::from(can_id),
+                can_id: DEFAULT_HOST_ID,
+                data1: [0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x04],
+            }
+            .to_can_frame()
+        };
+        let make_ov = |can_id: u8| {
+            let mut ov_data = [0u8; 8];
+            ov_data[0..4].copy_from_slice(&ROBSTRIDE_FAULT_OVERVOLTAGE.to_le_bytes());
+            RsDataFrame {
+                mode: 0x15,
+                data2: u16::from(can_id),
+                can_id: DEFAULT_HOST_ID,
+                data1: ov_data,
+            }
+            .to_can_frame()
+        };
+
+        let (mut core, _) = SocketCanCore::new(true).unwrap();
+        for idx in 0..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            core.ingest_rx_frame(leg, make_motion(can_id, 0), 10_000);
+            core.ingest_rx_frame(leg, make_vbus(can_id, 54.0), 10_000);
+        }
+        let _ = core.enable_motors().unwrap();
+        for idx in 0..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            core.ingest_rx_frame(leg, make_motion(can_id, 2), 20_000);
+        }
+        core.set_vbus_high_rate(true);
+
+        // Wave 1: All 16 motors trip pure overVoltage simultaneously and settle < 62.5V right after clear.
+        for idx in 0..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            core.ingest_rx_frame(leg, make_motion(can_id, 0), 100_000);
+            core.ingest_rx_frame(leg, make_ov(can_id), 100_000);
+            let tx = core.begin_overvoltage_recovery(idx, 100_000).unwrap();
+            assert_eq!(tx.len(), 2);
+        }
+        assert_eq!(core.ov_recovery_active_mask(), 0xffff);
+        for idx in 0..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            core.ingest_rx_frame(leg, make_vbus(can_id, 57.0), 103_000);
+        }
+
+        // Tick 1 (105ms): 2 motors per leg across all 4 CAN buses (8 motors total) emit Enable with 0 buffer overflow.
+        let mut buf1 = MaintenanceFrameBuf::new();
+        core.sample_proprio_step(105_000, |f| {
+            assert!(
+                buf1.push(f),
+                "MaintenanceFrameBuf overflowed during 16-motor OV Tick 1"
+            );
+        });
+        let mut enabled_mask_1 = 0u16;
+        let mut per_leg_1 = [0usize; 4];
+        for idx in 0..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            let en = RsEvent::enable(can_id).encode().unwrap();
+            if buf1
+                .as_slice()
+                .iter()
+                .any(|f| f.leg == leg && f.frame == en)
+            {
+                enabled_mask_1 |= 1u16 << idx;
+                per_leg_1[leg as usize] += 1;
+            }
+        }
+        assert_eq!(enabled_mask_1.count_ones(), 8);
+        assert_eq!(per_leg_1, [2, 2, 2, 2]);
+
+        // Tick 2 (110ms): remaining 8 motors (including highest indices 10..15) emit Enable in parallel.
+        let mut buf2 = MaintenanceFrameBuf::new();
+        core.sample_proprio_step(110_000, |f| {
+            assert!(
+                buf2.push(f),
+                "MaintenanceFrameBuf overflowed during 16-motor OV Tick 2"
+            );
+        });
+        let mut enabled_mask_2 = 0u16;
+        let mut per_leg_2 = [0usize; 4];
+        for idx in 0..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            let en = RsEvent::enable(can_id).encode().unwrap();
+            if buf2
+                .as_slice()
+                .iter()
+                .any(|f| f.leg == leg && f.frame == en)
+            {
+                enabled_mask_2 |= 1u16 << idx;
+                per_leg_2[leg as usize] += 1;
+            }
+        }
+        assert_eq!(enabled_mask_2.count_ones(), 8);
+        assert_eq!(per_leg_2, [2, 2, 2, 2]);
+        assert_eq!(enabled_mask_1 | enabled_mask_2, 0xffff);
+        assert_eq!(enabled_mask_1 & enabled_mask_2, 0);
+
+        for idx in 0..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            core.ingest_rx_frame(leg, make_motion(can_id, 2), 112_000);
+        }
+        assert_eq!(core.ov_recovery_active_mask(), 0);
+        assert_eq!(core.take_ov_recovery_failed_mask(), 0);
+
+        // Wave 2 (bleeder decay): 16-motor OV with >= 62.5V held for 60ms (< 150ms), then dropping to 57.2V.
+        for idx in 0..NUM_JOINTS {
+            let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+            core.ingest_rx_frame(leg, make_motion(can_id, 0), 200_000);
+            core.ingest_rx_frame(leg, make_vbus(can_id, 63.6), 200_000);
+            core.ingest_rx_frame(leg, make_ov(can_id), 200_000);
+            let _ = core.begin_overvoltage_recovery(idx, 200_000).unwrap();
+        }
+        let all_en_frames: Vec<_> = (1..=4u8)
+            .map(|cid| RsEvent::enable(cid).encode().unwrap())
+            .collect();
+        for step in 1..=12u64 {
+            let t = 200_000 + step * 5_000; // 205ms..260ms
+            if step % 2 == 1 {
+                for idx in 0..NUM_JOINTS {
+                    let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+                    core.ingest_rx_frame(leg, make_vbus(can_id, 63.4), t - 1_000);
+                }
+            }
+            let mut hold_buf = MaintenanceFrameBuf::new();
+            core.sample_proprio_step(t, |f| {
+                assert!(
+                    hold_buf.push(f),
+                    "MaintenanceFrameBuf overflowed during 60ms high-Vbus hold at t={t}"
+                );
+            });
+            assert!(
+                !hold_buf
+                    .as_slice()
+                    .iter()
+                    .any(|f| all_en_frames.contains(&f.frame)),
+                "Enable must never be emitted while Vbus >= 62.5V at t={t}"
+            );
+            assert_eq!(core.ov_recovery_active_mask(), 0xffff);
+            assert_eq!(core.take_ov_recovery_failed_mask(), 0);
+        }
+
+        // Bus voltage drops < 62.5V at 265ms -> all 16 re-clear and re-enable within 30ms.
+        let mut all_reenabled_mask = 0u16;
+        for step in 0..6u64 {
+            let t = 265_000 + step * 5_000;
+            for idx in 0..NUM_JOINTS {
+                let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+                core.ingest_rx_frame(leg, make_vbus(can_id, 57.2), t - 1_000);
+            }
+            let mut rec_buf = MaintenanceFrameBuf::new();
+            core.sample_proprio_step(t, |f| {
+                assert!(
+                    rec_buf.push(f),
+                    "MaintenanceFrameBuf overflowed after Vbus drop at t={t}"
+                );
+            });
+            for idx in 0..NUM_JOINTS {
+                let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+                let en = RsEvent::enable(can_id).encode().unwrap();
+                if rec_buf
+                    .as_slice()
+                    .iter()
+                    .any(|f| f.leg == leg && f.frame == en)
+                {
+                    all_reenabled_mask |= 1u16 << idx;
+                    core.ingest_rx_frame(leg, make_motion(can_id, 2), t + 2_000);
+                }
+            }
+        }
+        assert_eq!(
+            all_reenabled_mask, 0xffff,
+            "all 16 motors must re-clear and re-enable after bleeder decay"
+        );
+        assert_eq!(core.ov_recovery_active_mask(), 0);
+        assert_eq!(core.take_ov_recovery_failed_mask(), 0);
     }
 }

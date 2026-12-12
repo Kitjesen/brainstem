@@ -33,7 +33,12 @@ impl BrainEngine {
 
     pub fn speed_limit_snapshot(&self) -> SpeedLimitSnapshot {
         let lim = self.active_command_limits();
-        let (normal_vx_max, _, _) = lim.effective_limits(false);
+        let (raw_normal_vx_max, _, _) = lim.effective_limits(false);
+        let normal_vx_max = if self.active_policy_is_stairs() {
+            raw_normal_vx_max.min(STAIRS_NORMAL_VX_HARD_CAP_MPS)
+        } else {
+            raw_normal_vx_max
+        };
         let (high_vx_max, _, _) = lim.effective_limits(true);
         let (effective_vx_max, effective_vy_max, effective_yaw_max) =
             self.effective_walk_limits(lim, self.speed_mode, self.handstand_cmd);
@@ -46,6 +51,22 @@ impl BrainEngine {
             effective_vy_max,
             effective_yaw_max,
         }
+    }
+
+    pub(super) fn active_policy_is_stairs(&self) -> bool {
+        let active_name = self.policies.active_name();
+        if active_name.is_empty() {
+            return false;
+        }
+        if active_name.to_ascii_lowercase().contains("stairs") {
+            return true;
+        }
+        self.policies
+            .slots()
+            .iter()
+            .any(|(slot, target)| {
+                target == active_name && slot.to_ascii_lowercase().contains("stairs")
+            })
     }
 
     pub fn set_walk_velocity(&mut self, cmd: WalkCommand) -> Result<()> {
@@ -295,7 +316,12 @@ impl BrainEngine {
         handstand_active: bool,
     ) -> (f64, f64, f64) {
         let scale = self.speed_scale.clamp(MIN_SPEED_SCALE, MAX_SPEED_SCALE);
-        let (vx_base, vy_base, _) = lim.effective_limits(mode == SpeedMode::High);
+        let (raw_vx_base, vy_base, _) = lim.effective_limits(mode == SpeedMode::High);
+        let vx_base = if mode == SpeedMode::Normal && self.active_policy_is_stairs() {
+            raw_vx_base.min(STAIRS_NORMAL_VX_HARD_CAP_MPS)
+        } else {
+            raw_vx_base
+        };
         let yaw_max = self.effective_yaw_limit(lim, mode, handstand_active);
         (vx_base * scale, vy_base * scale, yaw_max)
     }
@@ -306,7 +332,13 @@ impl BrainEngine {
         mode: SpeedMode,
     ) -> f64 {
         let scale = self.speed_scale.clamp(MIN_SPEED_SCALE, MAX_SPEED_SCALE);
-        lim.effective_vx_reverse_max(mode == SpeedMode::High) * scale
+        let raw_rev = lim.effective_vx_reverse_max(mode == SpeedMode::High);
+        let rev_base = if mode == SpeedMode::Normal && self.active_policy_is_stairs() {
+            raw_rev.min(STAIRS_NORMAL_VX_REV_HARD_CAP_MPS)
+        } else {
+            raw_rev
+        };
+        rev_base * scale
     }
 
     pub(super) fn effective_yaw_limit(

@@ -463,6 +463,32 @@ impl BrainEngine {
                 }
             }
         }
+        if self.fsm == FsmState::Standing
+            && self.standing_wheel_lock_active
+            && self.rl_standing.is_none()
+            && !self.height.supported
+        {
+            let dt_s = if self.standing_wheel_last_us > 0 {
+                ((now_us.saturating_sub(self.standing_wheel_last_us)) as f64 * 1e-6)
+                    .clamp(0.0, 0.02)
+            } else {
+                0.0
+            };
+            self.standing_wheel_last_us = now_us;
+            if dt_s > 0.0 {
+                for w in 0..4 {
+                    let dq_raw = proprio.joints[WHEEL_START_INDEX + w].dq;
+                    let dq = if dq_raw.is_finite() { dq_raw } else { 0.0 };
+                    self.standing_wheel_q_rel[w] = (self.standing_wheel_q_rel[w]
+                        + 0.5 * (self.standing_wheel_prev_dq[w] + dq) * dt_s)
+                        .clamp(
+                            -STANDING_WHEEL_LOCK_RELATCH_RAD,
+                            STANDING_WHEEL_LOCK_RELATCH_RAD,
+                        );
+                    self.standing_wheel_prev_dq[w] = dq;
+                }
+            }
+        }
 
         if !is_policy_tick {
             if self.safety.motor_output_enabled() {
@@ -587,6 +613,30 @@ impl BrainEngine {
                         }
                         return;
                     }
+                }
+                if self.fsm == FsmState::Standing
+                    && self.standing_wheel_lock_active
+                    && self.rl_standing.is_none()
+                    && !self.height.supported
+                {
+                    if let Some((mut cmd, mode)) = self.last_active_mit {
+                        for w in 0..4 {
+                            let kd_w = cmd.0[WHEEL_START_INDEX + w].kd.max(1e-3);
+                            let dq_cmd = (-STANDING_WHEEL_LOCK_VIRTUAL_KP
+                                * self.standing_wheel_q_rel[w]
+                                / kd_w)
+                                .clamp(-STANDING_WHEEL_LOCK_MAX_DQ_CMD, STANDING_WHEEL_LOCK_MAX_DQ_CMD);
+                            cmd.0[WHEEL_START_INDEX + w] =
+                                MitTarget::wheel_vel(dq_cmd, cmd.0[WHEEL_START_INDEX + w].kd);
+                        }
+                        let leg_bounds = match mode {
+                            MitDispatchMode::Normal { leg_bounds } => leg_bounds,
+                            _ => None,
+                        };
+                        let b_ref = leg_bounds.as_ref().map(|(lo, hi)| (lo, hi));
+                        let _ = self.dispatch_mit_checked(&proprio, now_us, b_ref, &cmd);
+                    }
+                    return;
                 }
                 if let Some((cmd, mode)) = self.last_active_mit {
                     match mode {
@@ -916,6 +966,7 @@ impl BrainEngine {
         }
         // Full-RL continuous eco-standing (`09_stand_x_eco` / `10_stand_elbow_eco`) when available.
         if self.rl_standing.is_some() || self.try_enter_rl_standing(proprio) {
+            self.clear_standing_wheel_lock();
             if self.step_rl_standing_tick(proprio, now_us, prev_action) {
                 return;
             }
@@ -949,6 +1000,10 @@ impl BrainEngine {
             .iter()
             .map(|j| if j.dq.is_finite() { j.dq.abs() } else { 99.0 })
             .fold(0.0_f64, f64::max);
+        let max_wheel_dq = proprio.joints[WHEEL_START_INDEX..NUM_JOINTS]
+            .iter()
+            .map(|j| if j.dq.is_finite() { j.dq.abs() } else { 99.0 })
+            .fold(0.0_f64, f64::max);
         let max_q_err = (0..WHEEL_START_INDEX)
             .map(|k| {
                 let qm = proprio.joints[k].q;
@@ -970,17 +1025,37 @@ impl BrainEngine {
         if disturbed {
             self.standing_eco_idle_ticks = 0;
             self.standing_eco_blend = 0.0;
-        } else if uc >= STANDING_ECO_IDLE_UPRIGHT_COS
-            && max_gyro <= STANDING_ECO_IDLE_GYRO_MAX
-            && max_leg_dq <= STANDING_ECO_IDLE_LEG_DQ_MAX
-        {
-            self.standing_eco_idle_ticks = self.standing_eco_idle_ticks.saturating_add(1);
-            if self.standing_eco_idle_ticks >= STANDING_ECO_IDLE_TICKS {
-                let step = 1.0 / STANDING_ECO_RAMP_TICKS as f64;
-                self.standing_eco_blend = (self.standing_eco_blend + step).min(1.0);
+            self.clear_standing_wheel_lock();
+        } else {
+            if !self.standing_wheel_lock_active {
+                if max_wheel_dq <= STANDING_WHEEL_LOCK_MAX_DQ_RAD_S {
+                    self.standing_wheel_lock_ticks =
+                        self.standing_wheel_lock_ticks.saturating_add(1);
+                    if self.standing_wheel_lock_ticks >= STANDING_WHEEL_LOCK_IDLE_TICKS {
+                        self.standing_wheel_lock_active = true;
+                        self.standing_wheel_q_rel = [0.0; 4];
+                        self.standing_wheel_prev_dq = std::array::from_fn(|w| {
+                            let dq = proprio.joints[WHEEL_START_INDEX + w].dq;
+                            if dq.is_finite() { dq } else { 0.0 }
+                        });
+                        self.standing_wheel_last_us = now_us;
+                    }
+                } else {
+                    self.standing_wheel_lock_ticks = 0;
+                }
             }
-        } else if self.standing_eco_blend == 0.0 {
-            self.standing_eco_idle_ticks = 0;
+            if uc >= STANDING_ECO_IDLE_UPRIGHT_COS
+                && max_gyro <= STANDING_ECO_IDLE_GYRO_MAX
+                && max_leg_dq <= STANDING_ECO_IDLE_LEG_DQ_MAX
+            {
+                self.standing_eco_idle_ticks = self.standing_eco_idle_ticks.saturating_add(1);
+                if self.standing_eco_idle_ticks >= STANDING_ECO_IDLE_TICKS {
+                    let step = 1.0 / STANDING_ECO_RAMP_TICKS as f64;
+                    self.standing_eco_blend = (self.standing_eco_blend + step).min(1.0);
+                }
+            } else if self.standing_eco_blend == 0.0 {
+                self.standing_eco_idle_ticks = 0;
+            }
         }
 
         let u = self.standing_eco_blend;
@@ -1032,7 +1107,16 @@ impl BrainEngine {
         };
 
         self.last_commanded_pose = pose;
-        let cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
+        let mut cmd = MitCmd16::from_action_and_gains(&pose, &kp, &kd);
+        if self.standing_wheel_lock_active {
+            for w in 0..4 {
+                let kd_w = kd.0[WHEEL_START_INDEX + w].max(1e-3);
+                let dq_cmd = (-STANDING_WHEEL_LOCK_VIRTUAL_KP * self.standing_wheel_q_rel[w] / kd_w)
+                    .clamp(-STANDING_WHEEL_LOCK_MAX_DQ_CMD, STANDING_WHEEL_LOCK_MAX_DQ_CMD);
+                cmd.0[WHEEL_START_INDEX + w] =
+                    MitTarget::wheel_vel(dq_cmd, kd.0[WHEEL_START_INDEX + w]);
+            }
+        }
         let _ = self.dispatch_mit_checked(&proprio, now_us, None, &cmd);
         self.record_history(
             now_us,

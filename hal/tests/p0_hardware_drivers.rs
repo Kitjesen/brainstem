@@ -217,6 +217,7 @@ fn complete_rs04_rs02_protocol_types_and_29_params_encode_decode() {
         decode_fault_bits_32_names(fault_bits),
         vec!["overTemperature", "stallOverload", "phaseAOverCurrent"]
     );
+    assert_eq!(decode_fault_bits_32_names(1 << 17), vec!["drvInitFault"]);
     assert_eq!(
         decode_warning_bits_32_names(warning_bits),
         vec!["overTemperatureWarning"]
@@ -993,8 +994,8 @@ fn socketcan_core_encode_mit_cmd_by_leg_respects_safety_gates() {
 }
 
 #[test]
-fn maintenance_frame_buf_holds_worst_case_24_frames_without_heap_alloc() {
-    assert_eq!(MAX_MAINTENANCE_FRAMES_PER_TICK, NUM_JOINTS + 8);
+fn maintenance_frame_buf_holds_worst_case_16_motor_ov_frames_without_heap_alloc() {
+    assert_eq!(MAX_MAINTENANCE_FRAMES_PER_TICK, NUM_JOINTS * 4 + 8);
     let mut buf = MaintenanceFrameBuf::new();
     assert!(buf.is_empty());
 
@@ -1017,6 +1018,37 @@ fn maintenance_frame_buf_holds_worst_case_24_frames_without_heap_alloc() {
     }
     assert_eq!(buf.len(), MAX_MAINTENANCE_FRAMES_PER_TICK);
     assert!(!buf.push(extra));
+
+    // Confirm worst-case 16-motor concurrent OV Phase-2 + high-rate Vbus sweep fits in MaintenanceFrameBuf.
+    let (mut ov_core, _) = SocketCanCore::new(true).unwrap();
+    let vbus_ok = |can_id: u8| {
+        let mut vbus_bytes = [0u8; 8];
+        vbus_bytes[0..2].copy_from_slice(&(RsKey::Vbus as u16).to_le_bytes());
+        vbus_bytes[4..8].copy_from_slice(&57.0_f32.to_le_bytes());
+        RsDataFrame {
+            mode: 0x11,
+            data2: u16::from(can_id),
+            can_id: DEFAULT_HOST_ID,
+            data1: vbus_bytes,
+        }
+        .to_can_frame()
+    };
+    ov_core.enable_motors().unwrap();
+    ov_core.set_vbus_high_rate(true);
+    for idx in 0..NUM_JOINTS {
+        let (leg, can_id) = flat_index_to_leg_can(idx).unwrap();
+        ov_core.ingest_rx_frame(leg, make_motion_report_frame(can_id, 0, 0), 100_000);
+        let _ = ov_core.begin_overvoltage_recovery(idx, 100_000).unwrap();
+        ov_core.ingest_rx_frame(leg, vbus_ok(can_id), 103_000);
+    }
+    let mut ov_buf = MaintenanceFrameBuf::new();
+    let _ = ov_core.sample_proprio_step(105_000, |cb| {
+        assert!(
+            ov_buf.push(cb),
+            "16-motor concurrent OV recovery frames must fit in MaintenanceFrameBuf"
+        );
+    });
+    assert!(!ov_buf.is_empty());
 }
 
 #[test]
@@ -1289,6 +1321,7 @@ fn fault_bits_to_error_u8_maps_type21_without_colliding_with_compressed_bits() {
     assert_eq!(fault_bits_to_error_u8(1 << 14), 0x10); // stallOverload
     assert_eq!(fault_bits_to_error_u8(1 << 7), 0x20); // uncalibrated
     assert_eq!(fault_bits_to_error_u8(1 << 8), 0x80); // hardwareIdFault -> otherFault
+    assert_eq!(fault_bits_to_error_u8(1 << 17), 0x80); // drvInitFault -> otherFault
     assert_eq!(
         decode_compressed_error_names(0x40 | 0x80),
         vec!["overVoltage", "otherFault"]

@@ -206,7 +206,7 @@ impl BrainEngine {
                 tracing::warn!(
                     vbus_v = known_vbus.unwrap_or(0.0),
                     unknown = vbus_unknown_on_can,
-                    "Deferring grounded overVoltage clear while fresh bus voltage is missing or >= 59.5V"
+                    "Deferring grounded overVoltage clear while fresh bus voltage is missing or >= 62.5V"
                 );
             }
             self.ov_recovery.pending_grounded_clear = true;
@@ -238,7 +238,7 @@ impl BrainEngine {
             tracing::info!(
                 reported_mask = format_args!("0x{:04x}", self.ov_recovery.reported_joint_mask),
                 released_latch = released,
-                "Grounded sustained overVoltage hardware faults cleared (<59.5V)"
+                "Grounded sustained overVoltage hardware faults cleared (<62.5V)"
             );
             return;
         }
@@ -413,7 +413,10 @@ impl BrainEngine {
                 }
             }
             self.safety.set_ov_recovering_mask(active_suppress);
-            if hal_active == 0 {
+            if hal_active == 0
+                || Self::fresh_bus_vbus_v(proprio, now_us)
+                    .is_some_and(|v| v < OV_ONLINE_SUSTAINED_VBUS_ABORT_V)
+            {
                 self.ov_recovery.high_vbus_since_us = 0;
             }
             return;

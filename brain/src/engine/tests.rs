@@ -3521,6 +3521,7 @@ command_limits:
         assert!(obs2[8].abs() < 1e-6);
 
         // 2. High-speed hard brake (-2.8 -> 0.0) uses constant 4.0 m/s^2 regardless of Vbus.
+        engine.set_speed_mode(super::SpeedMode::High);
         engine
             .set_walk_velocity(doso_core::WalkCommand {
                 vx: -2.8,
@@ -5397,10 +5398,10 @@ capabilities:
         assert_eq!(engine.fsm, FsmState::Transitioning);
         assert!(engine.safety.latched_trip_is_pure_overvoltage());
 
-        // Drive SitDown to Grounded while Vbus remains >= 59.5V: auto-clear MUST wait!
+        // Drive SitDown to Grounded while Vbus remains >= 62.5V: auto-clear MUST wait!
         for _ in 0..200 {
             now_us += 20_000;
-            let mut p = standing_proprio(now_us, 60.2, 30.0);
+            let mut p = standing_proprio(now_us, 63.2, 30.0);
             p.joints[10].fault_bits = doso_core::ROBSTRIDE_FAULT_OVERVOLTAGE;
             p.joints[10].error_bits = doso_safety::COMPRESSED_OVERVOLTAGE_BIT;
             engine.step_with_inputs(p, doso_core::RemotePadState::default(), now_us, true);
@@ -5411,9 +5412,9 @@ capabilities:
         assert_eq!(engine.fsm, FsmState::Grounded);
         assert!(!engine.safety.motor_output_enabled());
 
-        // In Grounded with Vbus = 60.2V >= 59.5V: defers Type-4(clear=1), polls Vbus high-rate, blocks enable!
+        // In Grounded with Vbus = 63.2V >= 62.5V: defers Type-4(clear=1), polls Vbus high-rate, blocks enable!
         now_us += 20_000;
-        let mut p_high_grounded = standing_proprio(now_us, 60.2, 30.0);
+        let mut p_high_grounded = standing_proprio(now_us, 63.2, 30.0);
         for j in &mut p_high_grounded.joints {
             j.status_code = 0;
         }
@@ -5429,7 +5430,7 @@ capabilities:
         assert!(*vbus_high_rate.lock().unwrap());
         assert!(engine.enable_motors().is_err());
 
-        // Vbus drops below 59.5V (57.0V): automatically emits Type-4(clear=1), then once clean releases latch!
+        // Vbus drops below 62.5V (57.0V): automatically emits Type-4(clear=1), then once clean releases latch!
         now_us += 20_000;
         let mut p_drop = standing_proprio(now_us, 57.0, 30.0);
         for j in &mut p_drop.joints {
@@ -6054,23 +6055,23 @@ command_limits:
             }
         }
 
-        // 1. Single biased ADC reading (59.6V) among 16 motors at 58.8V must not raise fresh_bus_vbus_v >= 59.5V.
+        // 1. Single biased ADC reading (62.6V) among 16 motors at 58.8V must not raise fresh_bus_vbus_v >= 62.5V.
         let mut p_bias = standing_proprio(1_000_000, 58.8, 30.0);
-        p_bias.joints[15].vbus_v = 59.6;
+        p_bias.joints[15].vbus_v = 62.6;
         let median_v = BrainEngine::fresh_bus_vbus_v(&p_bias, 1_000_000).unwrap();
         assert!(
             (median_v - 58.8).abs() < 1e-3,
             "expected median 58.8V, got {median_v}"
         );
 
-        // With only 2 fresh joints [58.8, 59.6], n <= 2 falls back conservatively to max (59.6V).
+        // With only 2 fresh joints [58.8, 62.6], n <= 2 falls back conservatively to max (62.6V).
         for j in &mut p_bias.joints[..14] {
             j.online = false;
         }
         let pair_v = BrainEngine::fresh_bus_vbus_v(&p_bias, 1_000_000).unwrap();
         assert!(
-            (pair_v - 59.6).abs() < 1e-3,
-            "expected 2-joint fallback 59.6V, got {pair_v}"
+            (pair_v - 62.6).abs() < 1e-3,
+            "expected 2-joint fallback 62.6V, got {pair_v}"
         );
 
         // 2. Setup enabled Standing engine using trackable HAL.
@@ -6142,10 +6143,10 @@ command_limits:
             true,
         );
 
-        // 4. Simultaneous 8-motor OV at 58.8V with 1 biased 59.6V ADC recovers online without Damping.
+        // 4. Simultaneous 8-motor OV at 58.8V with 1 biased 62.6V ADC recovers online without Damping.
         now_us += 20_000;
         let mut p_ov8 = standing_proprio(now_us, 58.8, 30.0);
-        p_ov8.joints[15].vbus_v = 59.6;
+        p_ov8.joints[15].vbus_v = 62.6;
         for j in &mut p_ov8.joints[..8] {
             j.status_code = 0;
             j.fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE;
@@ -7928,5 +7929,523 @@ capabilities:
         engine.arbiter.preempt_yunzhuo(now_us);
         assert_eq!(engine.recovery_status().availability, 1);
         assert!(engine.recovery_enter("op-yunzhuo", now_us).is_err());
+    }
+
+    #[test]
+    fn all_16_motors_simultaneous_overvoltage_waves_and_silent_drops_recover_online() {
+        use std::sync::{
+            atomic::{AtomicU16, Ordering},
+            Arc, Mutex,
+        };
+
+        use doso_core::{WalkCommand, ROBSTRIDE_FAULT_OVERVOLTAGE};
+        use doso_hal::HalBackend;
+        use doso_safety::COMPRESSED_OVERVOLTAGE_BIT;
+
+        struct SocketCan16OvHal {
+            inner: BenchNullHal,
+            ov_joints: Arc<Mutex<Vec<usize>>>,
+            silent_joints: Arc<Mutex<Vec<usize>>>,
+            active_mask: Arc<AtomicU16>,
+            failed_mask: Arc<AtomicU16>,
+        }
+        impl HalBackend for SocketCan16OvHal {
+            fn name(&self) -> &'static str {
+                "socketcan-mock"
+            }
+            fn sample_proprio(&mut self, now_us: u64) -> doso_core::ProprioFrame {
+                self.inner.sample_proprio(now_us)
+            }
+            fn sample_remote(&mut self, now_us: u64) -> doso_core::RemotePadState {
+                self.inner.sample_remote(now_us)
+            }
+            fn set_tx_enabled(&mut self, enabled: bool) {
+                self.inner.set_tx_enabled(enabled);
+            }
+            fn tx_enabled(&self) -> bool {
+                self.inner.tx_enabled()
+            }
+            fn enable_motors(&mut self) -> anyhow::Result<()> {
+                self.inner.enable_motors()
+            }
+            fn disable_motors(&mut self, clear_errors: bool) -> anyhow::Result<()> {
+                self.inner.disable_motors(clear_errors)
+            }
+            fn send_mit_verified(&mut self, cmd: &doso_core::MitCmd16) -> anyhow::Result<()> {
+                self.inner.send_mit_verified(cmd)
+            }
+            fn recover_overvoltage_joint(
+                &mut self,
+                flat_idx: usize,
+                now_us: u64,
+            ) -> anyhow::Result<bool> {
+                self.ov_joints.lock().unwrap().push(flat_idx);
+                self.active_mask
+                    .fetch_or(1u16 << flat_idx, Ordering::AcqRel);
+                self.inner.recover_overvoltage_joint(flat_idx, now_us)
+            }
+            fn recover_silent_disable_joint(
+                &mut self,
+                flat_idx: usize,
+                now_us: u64,
+            ) -> anyhow::Result<bool> {
+                self.silent_joints.lock().unwrap().push(flat_idx);
+                self.active_mask
+                    .fetch_or(1u16 << flat_idx, Ordering::AcqRel);
+                self.inner.recover_overvoltage_joint(flat_idx, now_us)
+            }
+            fn ov_recovery_active_mask(&self) -> u16 {
+                self.active_mask.load(Ordering::Acquire)
+            }
+            fn take_ov_recovery_failed_mask(&mut self) -> u16 {
+                self.failed_mask.swap(0, Ordering::AcqRel)
+            }
+            fn diagnostics(&self) -> doso_hal::HalDiagnostics {
+                self.inner.diagnostics()
+            }
+        }
+
+        let ov_joints = Arc::new(Mutex::new(Vec::new()));
+        let silent_joints = Arc::new(Mutex::new(Vec::new()));
+        let active_mask = Arc::new(AtomicU16::new(0));
+        let failed_mask = Arc::new(AtomicU16::new(0));
+        let mut engine = BrainEngine::new(
+            Box::new(SocketCan16OvHal {
+                inner: BenchNullHal::new(true),
+                ov_joints: ov_joints.clone(),
+                silent_joints: silent_joints.clone(),
+                active_mask: active_mask.clone(),
+                failed_mask: failed_mask.clone(),
+            }),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let stand12: [f64; 12] = std::array::from_fn(|i| STANDING[i]);
+        engine
+            .register_policy(
+                make_mock_locomotion_pkg("mock_walk", &stand12),
+                Some("stairs"),
+            )
+            .unwrap();
+        engine.switch_profile("stairs").unwrap();
+
+        let mut now_us = 10_000u64;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 54.0, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            false,
+        );
+        engine.enable_motors_at(15_000).unwrap();
+        engine.fsm = FsmState::Standing;
+        engine.last_commanded_pose = JointVec16(STANDING);
+        for _ in 0..15 {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                standing_proprio(now_us, 54.0, 30.0),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+        }
+        assert!(engine.safety.past_enable_status_grace(now_us));
+        engine
+            .set_walk_velocity(WalkCommand {
+                vx: -3.0,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+
+        // Wave 1 (staggered like real robot): 8 joints pure OV at t, then remaining 8 + 4 repeat OV at t+5ms
+        // while Vbus transiently spikes to 63.2V for 60ms (< 150ms) -> must recover all 16 without bypass/trip.
+        now_us += 5_000;
+        let mut p_w1_a = standing_proprio(now_us, 63.2, 30.0);
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            p_w1_a.joints[w].dq = 30.0;
+        }
+        for idx in 0..8 {
+            p_w1_a.joints[idx].status_code = 0;
+            p_w1_a.joints[idx].fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE;
+            p_w1_a.joints[idx].error_bits = COMPRESSED_OVERVOLTAGE_BIT;
+        }
+        engine.step_with_inputs(p_w1_a, doso_core::RemotePadState::default(), now_us, true);
+        assert_eq!(engine.fsm, FsmState::Walking);
+        assert!(engine.safety.motor_output_enabled());
+
+        now_us += 5_000;
+        let mut p_w1_b = standing_proprio(now_us, 63.2, 30.0);
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            p_w1_b.joints[w].dq = 30.0;
+        }
+        for idx in (0..4).chain(8..NUM_JOINTS) {
+            p_w1_b.joints[idx].status_code = 0;
+            p_w1_b.joints[idx].fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE;
+            p_w1_b.joints[idx].error_bits = COMPRESSED_OVERVOLTAGE_BIT;
+        }
+        engine.step_with_inputs(p_w1_b, doso_core::RemotePadState::default(), now_us, false);
+        assert_eq!(active_mask.load(Ordering::Acquire), 0xffff);
+        assert!(engine.safety.motor_output_enabled());
+        assert_eq!(engine.safety.latched_fault(), None);
+
+        for _ in 0..10 {
+            now_us += 5_000;
+            let mut p_hold = standing_proprio(now_us, 63.2, 30.0);
+            for j in &mut p_hold.joints {
+                j.status_code = 0;
+            }
+            engine.step_with_inputs(p_hold, doso_core::RemotePadState::default(), now_us, false);
+            assert!(engine.safety.motor_output_enabled());
+            assert_eq!(engine.safety.latched_fault(), None);
+            assert_eq!(engine.fsm, FsmState::Walking);
+        }
+
+        // Vbus decays to 54.0V while active_mask is still non-zero -> high_vbus_since_us resets cleanly.
+        now_us += 5_000;
+        let mut p_drop = standing_proprio(now_us, 54.0, 30.0);
+        for j in &mut p_drop.joints {
+            j.status_code = 0;
+        }
+        engine.step_with_inputs(p_drop, doso_core::RemotePadState::default(), now_us, false);
+        assert_eq!(engine.ov_recovery.high_vbus_since_us, 0);
+
+        active_mask.store(0, Ordering::Release);
+        now_us += 5_000;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 54.0, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            false,
+        );
+        assert_eq!(engine.safety.latched_fault(), None);
+        assert_eq!(engine.fsm, FsmState::Walking);
+
+        // Wave 2 (1s later): all 16 motors pure OV in a single tick -> global budget is NOT exhausted.
+        now_us += 1_000_000;
+        ov_joints.lock().unwrap().clear();
+        let mut p_w2 = standing_proprio(now_us, 54.0, 30.0);
+        for j in &mut p_w2.joints {
+            j.status_code = 0;
+            j.fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE;
+            j.error_bits = COMPRESSED_OVERVOLTAGE_BIT;
+        }
+        engine.step_with_inputs(p_w2, doso_core::RemotePadState::default(), now_us, true);
+        let mut w2_joints = ov_joints.lock().unwrap().clone();
+        w2_joints.sort_unstable();
+        assert_eq!(w2_joints, (0..NUM_JOINTS).collect::<Vec<_>>());
+        assert!(engine.safety.motor_output_enabled());
+        assert_eq!(engine.safety.latched_fault(), None);
+        assert_eq!(engine.fsm, FsmState::Walking);
+
+        active_mask.store(0, Ordering::Release);
+        now_us += 20_000;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 54.0, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+
+        // Simultaneous 16-motor silent status_code=0 drop recovers online across 2 debounce ticks.
+        silent_joints.lock().unwrap().clear();
+        for _ in 0..2 {
+            now_us += 5_000;
+            let mut p_sil = standing_proprio(now_us, 54.0, 30.0);
+            for j in &mut p_sil.joints {
+                j.status_code = 0;
+            }
+            engine.step_with_inputs(p_sil, doso_core::RemotePadState::default(), now_us, false);
+        }
+        let mut s_joints = silent_joints.lock().unwrap().clone();
+        s_joints.sort_unstable();
+        assert_eq!(s_joints, (0..NUM_JOINTS).collect::<Vec<_>>());
+        assert!(engine.safety.motor_output_enabled());
+        assert_eq!(engine.safety.latched_fault(), None);
+
+        active_mask.store(0, Ordering::Release);
+        now_us += 20_000;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 54.0, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+
+        // Sustained >= 62.5V (> 150ms) MUST abort online recovery and trigger SafetyGate.
+        for _ in 0..34 {
+            now_us += 5_000;
+            let mut p_sustained = standing_proprio(now_us, 63.5, 30.0);
+            p_sustained.joints[0].status_code = 0;
+            p_sustained.joints[0].fault_bits = ROBSTRIDE_FAULT_OVERVOLTAGE;
+            p_sustained.joints[0].error_bits = COMPRESSED_OVERVOLTAGE_BIT;
+            engine.step_with_inputs(
+                p_sustained,
+                doso_core::RemotePadState::default(),
+                now_us,
+                false,
+            );
+            if engine.safety.latched_fault().is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            engine.safety.latched_fault(),
+            Some(doso_safety::SafetyTripReason::MotorFaultOrOvertemp),
+            "sustained Vbus >= 62.5V past 150ms must bypass online OV clear and trip SafetyGate"
+        );
+    }
+
+    #[test]
+    fn stairs_normal_mode_hard_caps_legacy_policy_and_preserves_high_mode() {
+        use super::SpeedMode;
+        use doso_core::WalkCommand;
+
+        let mut engine = standing_engine("thunder_stairs_v0_0_13");
+        // Verify packaged thunder_stairs_v0_0_13 dual-speed limits directly.
+        let snap = engine.speed_limit_snapshot();
+        assert!((snap.normal_vx_max - 1.0).abs() < 1e-6);
+        assert!((snap.high_vx_max - 3.8).abs() < 1e-6);
+        assert!((snap.effective_vx_max - 1.0).abs() < 1e-6);
+
+        engine.set_speed_mode(SpeedMode::Normal);
+        engine
+            .set_walk_velocity(WalkCommand {
+                vx: 3.5,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        assert!(
+            (engine.walk_command().vx - 1.0).abs() < 1e-6,
+            "stairs Normal forward must cap at 1.0 m/s, got {}",
+            engine.walk_command().vx
+        );
+        engine
+            .set_walk_velocity(WalkCommand {
+                vx: -3.5,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        assert!(
+            (engine.walk_command().vx - (-0.75)).abs() < 1e-6,
+            "stairs Normal reverse must cap at -0.75 m/s, got {}",
+            engine.walk_command().vx
+        );
+
+        // Even if a legacy external OTA stairs policy omits high_vx_max (single-speed vx_max=3.8),
+        // firmware Normal-mode hard cap still clamps forward <= 1.0 m/s and reverse <= -0.75 m/s.
+        let legacy_yaml = r#"
+schema_version: 2
+name: thunder_stairs_legacy
+kind: locomotion
+robot: thunder_v4
+joint_order: thunder_leg_major
+model: "mock.onnx"
+kinematics:
+  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
+  stand_up_counts: 20
+  sit_down_counts: 20
+inputs:
+  - tensor: obs
+    history:
+      length: 1
+      layout: frame_major
+      order: oldest_first
+      padding: repeat_first
+    obs:
+      - ang_vel
+      - gravity
+      - cmd_vel
+      - dof_pos_12
+      - dof_vel_16
+      - last_action
+action_decode:
+  scale_per_group: [0.125, 0.25, 0.25, 5.0]
+  raw_clip: [-100.0, 100.0]
+  lower_limits: [-0.41, -3.14, 0.0, -0.41, -3.14, -3.14, -0.41, -3.14, -6.28, -0.41, -3.14, 0.0, -37.69, -37.69, -37.69, -37.69]
+  upper_limits: [0.41, 3.14, 3.14, 0.41, 3.14, 0.0, 0.41, 3.14, 0.0, 0.41, 3.14, 6.28, 37.69, 37.69, 37.69, 37.69]
+gains:
+  kp: { hip: 90.0, thigh: 90.0, calf: 90.0 }
+  kd: { hip: 6.93, thigh: 6.93, calf: 6.93, wheel: 1.0 }
+  stand_kd: { hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 5.0 }
+command_limits:
+  vx_max: 3.8
+  vy_max: 1.0
+  yaw_max: 1.7
+"#;
+        let legacy_stairs = LoadedPolicyPackage::load_and_verify(
+            legacy_yaml,
+            b"mock",
+            None,
+            Some(Box::new(doso_policy::AnalyticalMockBackend::default())),
+        )
+        .unwrap();
+        engine.set_walk_velocity(WalkCommand::default()).unwrap();
+        engine.ramped_walk_cmd = WalkCommand::default();
+        engine.fsm = FsmState::Standing;
+        engine
+            .register_policy(legacy_stairs, Some("stairs"))
+            .unwrap();
+        engine.switch_profile("stairs").unwrap();
+        engine.fsm = FsmState::Standing;
+        engine.set_speed_mode(SpeedMode::Normal);
+        let legacy_snap = engine.speed_limit_snapshot();
+        assert!((legacy_snap.normal_vx_max - 1.0).abs() < 1e-6);
+        assert!((legacy_snap.effective_vx_max - 1.0).abs() < 1e-6);
+        assert!((legacy_snap.high_vx_max - 3.8).abs() < 1e-6);
+
+        engine
+            .set_walk_velocity(WalkCommand {
+                vx: 3.5,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        assert!((engine.walk_command().vx - 1.0).abs() < 1e-6);
+        engine
+            .set_walk_velocity(WalkCommand {
+                vx: -3.5,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        assert!((engine.walk_command().vx - (-0.75)).abs() < 1e-6);
+
+        // High speed mode preserves 3.8 m/s capability.
+        engine.set_speed_mode(SpeedMode::High);
+        engine
+            .set_walk_velocity(WalkCommand {
+                vx: 3.8,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        assert!((engine.walk_command().vx - 3.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn standing_virtual_wheel_lock_cancels_creep_without_wheel_kp() {
+        use std::sync::{Arc, Mutex};
+
+        use doso_core::{MitCmd16, WalkCommand};
+        use doso_hal::HalBackend;
+
+        struct CaptureMitHal {
+            inner: BenchNullHal,
+            last_cmd: Arc<Mutex<Option<MitCmd16>>>,
+        }
+        impl HalBackend for CaptureMitHal {
+            fn name(&self) -> &'static str {
+                "capture-mit"
+            }
+            fn sample_proprio(&mut self, now_us: u64) -> doso_core::ProprioFrame {
+                self.inner.sample_proprio(now_us)
+            }
+            fn sample_remote(&mut self, now_us: u64) -> doso_core::RemotePadState {
+                self.inner.sample_remote(now_us)
+            }
+            fn set_tx_enabled(&mut self, enabled: bool) {
+                self.inner.set_tx_enabled(enabled);
+            }
+            fn tx_enabled(&self) -> bool {
+                self.inner.tx_enabled()
+            }
+            fn enable_motors(&mut self) -> anyhow::Result<()> {
+                self.inner.enable_motors()
+            }
+            fn disable_motors(&mut self, clear_errors: bool) -> anyhow::Result<()> {
+                self.inner.disable_motors(clear_errors)
+            }
+            fn send_mit_verified(&mut self, cmd: &MitCmd16) -> anyhow::Result<()> {
+                *self.last_cmd.lock().unwrap() = Some(*cmd);
+                self.inner.send_mit_verified(cmd)
+            }
+            fn diagnostics(&self) -> doso_hal::HalDiagnostics {
+                self.inner.diagnostics()
+            }
+        }
+
+        let last_cmd = Arc::new(Mutex::new(None));
+        let mut engine = BrainEngine::new(
+            Box::new(CaptureMitHal {
+                inner: BenchNullHal::new(true),
+                last_cmd: last_cmd.clone(),
+            }),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let pkg = LoadedPolicyPackage::load_from_dir(
+            repo_root().join("models/packages/thunder_stairs_v0_0_13"),
+        )
+        .unwrap();
+        engine.register_policy(pkg, Some("stairs")).unwrap();
+        engine.switch_profile("stairs").unwrap();
+
+        let mut now_us = 100_000u64;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 54.0, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.enable_motors().unwrap();
+        engine.fsm = FsmState::Standing;
+        engine.last_commanded_pose = JointVec16(STANDING);
+
+        // Settle stationary for 10 ticks @ 50Hz -> virtual wheel lock latches.
+        for _ in 0..10 {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                standing_proprio(now_us, 54.0, 30.0),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+        }
+        assert!(engine.standing_wheel_lock_active);
+
+        // Simulate gentle forward wheel creep (+0.20 rad/s for 5 ticks @ 50Hz):
+        // restoring dq_cmd MUST oppose the creep (negative) while keeping t.kp == 0.0 (wrap-safe).
+        for _ in 0..5 {
+            now_us += 20_000;
+            let mut p_creep = standing_proprio(now_us, 54.0, 30.0);
+            for w in WHEEL_START_INDEX..NUM_JOINTS {
+                p_creep.joints[w].dq = 0.20;
+            }
+            engine.step_with_inputs(p_creep, doso_core::RemotePadState::default(), now_us, true);
+        }
+        assert!(engine.safety.latched_fault().is_none());
+        let cmd = last_cmd.lock().unwrap().expect("MIT command dispatched");
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            assert_eq!(cmd.0[w].kp, 0.0, "wheel kp must remain 0.0 for wrap safety");
+            assert!(
+                cmd.0[w].dq < -0.02,
+                "virtual wheel lock must oppose +0.20 rad/s creep with negative dq_cmd, got {}",
+                cmd.0[w].dq
+            );
+        }
+
+        // Entering Walking immediately clears the standing wheel lock cleanly.
+        engine
+            .set_walk_velocity(WalkCommand {
+                vx: 0.4,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        now_us += 20_000;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 54.0, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        assert_eq!(engine.fsm, FsmState::Walking);
+        assert!(!engine.standing_wheel_lock_active);
     }
 }

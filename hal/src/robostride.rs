@@ -1206,6 +1206,7 @@ pub fn decode_fault_bits_32_names(fault_bits: u32) -> Vec<&'static str> {
         (9, "posInitFault"),
         (14, "stallOverload"),
         (16, "phaseAOverCurrent"),
+        (17, "drvInitFault"),
     ];
     let mut out = Vec::new();
     for &(bit, name) in TABLE {
@@ -1233,7 +1234,7 @@ pub fn decode_warning_bits_32_names(warning_bits: u32) -> Vec<&'static str> {
 /// - bit 14 (`stallOverload`) -> `0x10`
 /// - bit 7 (`uncalibrated`) -> `0x20`
 /// - bit 3 (`overVoltage`) -> `0x40` (avoids colliding with `magneticEncoderFault = 0x08`)
-/// - any other Type-21 bit (e.g. `hardwareIdFault`, `posInitFault`) -> `0x80`
+/// - any other Type-21 bit (e.g. `hardwareIdFault`, `posInitFault`, `drvInitFault`) -> `0x80`
 #[inline]
 pub const fn fault_bits_to_error_u8(fault_bits: u32) -> u8 {
     if fault_bits == 0 {

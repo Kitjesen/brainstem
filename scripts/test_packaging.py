@@ -199,6 +199,30 @@ class TestBrainstemPackagers(unittest.TestCase):
             self.assertIn('model: "model.onnx"', str_yaml)
             self.assertEqual(str_entries["model.onnx"], b"ONNX-STR")
 
+    def test_validate_policy_package_safety_rejects_uncapped_stairs_policy(self) -> None:
+        import importlib.util
+
+        pkg_script = pathlib.Path(__file__).resolve().parent / "package_release.py"
+        spec = importlib.util.spec_from_file_location("package_release", pkg_script)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        stairs_dir = pathlib.Path("thunder_stairs_v0_0_13")
+        with self.assertRaises(SystemExit):
+            mod.validate_policy_package_safety(
+                stairs_dir,
+                "name: thunder_stairs_v0_0_13\ncommand_limits:\n  vx_max: 3.8\n",
+            )
+        with self.assertRaises(SystemExit):
+            mod.validate_policy_package_safety(
+                stairs_dir,
+                "name: thunder_stairs_v0_0_13\ncommand_limits:\n  vx_max: 1.0\n",
+            )
+        mod.validate_policy_package_safety(
+            stairs_dir,
+            "name: thunder_stairs_v0_0_13\ncommand_limits:\n  vx_max: 1.0\n  high_vx_max: 3.8\n",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

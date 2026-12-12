@@ -78,6 +78,11 @@ pub struct BrainEngine {
     standing_nominal_pose: Option<JointVec16>,
     standing_eco_idle_ticks: usize,
     standing_eco_blend: f64,
+    standing_wheel_q_rel: [f64; 4],
+    standing_wheel_prev_dq: [f64; 4],
+    standing_wheel_lock_ticks: u16,
+    standing_wheel_lock_active: bool,
+    standing_wheel_last_us: u64,
     rl_standing: Option<RlStandingState>,
     walking_eco_idle_ticks: usize,
     trace_tick_counter: u64,
@@ -169,6 +174,11 @@ impl BrainEngine {
             standing_nominal_pose: None,
             standing_eco_idle_ticks: 0,
             standing_eco_blend: 0.0,
+            standing_wheel_q_rel: [0.0; 4],
+            standing_wheel_prev_dq: [0.0; 4],
+            standing_wheel_lock_ticks: 0,
+            standing_wheel_lock_active: false,
+            standing_wheel_last_us: 0,
             rl_standing: None,
             walking_eco_idle_ticks: 0,
             trace_tick_counter: 0,
@@ -241,6 +251,15 @@ impl BrainEngine {
         self.standing_nominal_pose = None;
         self.standing_eco_idle_ticks = 0;
         self.standing_eco_blend = 0.0;
+        self.clear_standing_wheel_lock();
+    }
+
+    pub(super) fn clear_standing_wheel_lock(&mut self) {
+        self.standing_wheel_q_rel = [0.0; 4];
+        self.standing_wheel_prev_dq = [0.0; 4];
+        self.standing_wheel_lock_ticks = 0;
+        self.standing_wheel_lock_active = false;
+        self.standing_wheel_last_us = 0;
     }
 
     pub(super) fn clear_rl_standing_state(&mut self) {

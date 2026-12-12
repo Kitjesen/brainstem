@@ -67,7 +67,7 @@ impl BrainEngine {
             );
         }
         if self.ov_recovery.pending_grounded_clear {
-            bail!("EnableMotors refused: waiting for grounded overVoltage cleanup (< 59.5V)");
+            bail!("EnableMotors refused: waiting for grounded overVoltage cleanup (< 62.5V)");
         }
         self.validate_enable_proprio_at(now_us)?;
         self.safety.enable_motors(self.hal.as_mut())?;
@@ -317,7 +317,7 @@ impl BrainEngine {
             );
         }
         if self.ov_recovery.pending_grounded_clear {
-            bail!("ExternalControl.Enable refused: waiting for grounded overVoltage cleanup (< 59.5V)");
+            bail!("ExternalControl.Enable refused: waiting for grounded overVoltage cleanup (< 62.5V)");
         }
         self.validate_enable_proprio_at(now_us)?;
         self.external.latest_cmd = None;

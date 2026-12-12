@@ -48,17 +48,17 @@ pub(super) const LOW_VOLTAGE_DEBOUNCE_TICKS: usize = 150; // 3.0s continuous @ 5
 pub(super) const LOW_VOLTAGE_SIT_TIMEOUT_TICKS: usize = 650; // Retained in LowVoltageConfig schema compatibility.
 
 /// Bounded single-joint online `overVoltage` self-recovery & deferred post-stabilization reporting.
-pub(super) const OV_ONLINE_PER_JOINT_COOLDOWN_US: u64 = 25_000;
-pub(super) const OV_ONLINE_RECOVERING_WINDOW_US: u64 = 25_000;
+pub(super) const OV_ONLINE_PER_JOINT_COOLDOWN_US: u64 = 10_000;
+pub(super) const OV_ONLINE_RECOVERING_WINDOW_US: u64 = 10_000;
 pub(super) const OV_ONLINE_STORM_WINDOW_US: u64 = 5_000_000;
-pub(super) const OV_ONLINE_MAX_PER_JOINT_IN_WINDOW: usize = 4;
-pub(super) const OV_ONLINE_MAX_GLOBAL_IN_WINDOW: usize = 16;
-pub(super) const OV_ONLINE_MAX_SIMULTANEOUS_JOINTS: usize = 8;
+pub(super) const OV_ONLINE_MAX_PER_JOINT_IN_WINDOW: usize = 6;
+pub(super) const OV_ONLINE_MAX_GLOBAL_IN_WINDOW: usize = NUM_JOINTS * OV_ONLINE_MAX_PER_JOINT_IN_WINDOW;
+pub(super) const OV_ONLINE_MAX_SIMULTANEOUS_JOINTS: usize = NUM_JOINTS;
 pub(super) const SILENT_DISABLE_DEBOUNCE_TICKS: u8 = 2; // 10ms @ 200Hz
-pub(super) const SILENT_DISABLE_MAX_PER_JOINT_IN_WINDOW: usize = 2;
-pub(super) const SILENT_DISABLE_MAX_SIMULTANEOUS_JOINTS: usize = 4;
+pub(super) const SILENT_DISABLE_MAX_PER_JOINT_IN_WINDOW: usize = 4;
+pub(super) const SILENT_DISABLE_MAX_SIMULTANEOUS_JOINTS: usize = NUM_JOINTS;
 pub(super) const OV_ONLINE_SUSTAINED_VBUS_ABORT_V: f32 = doso_hal::OV_REENABLE_VBUS_GATE_V;
-pub(super) const OV_SUSTAINED_HIGH_VBUS_ABORT_US: u64 = 30_000;
+pub(super) const OV_SUSTAINED_HIGH_VBUS_ABORT_US: u64 = doso_hal::OV_SUSTAINED_HIGH_VBUS_ABORT_US;
 pub(super) const OV_GROUNDED_CLEAR_RETRY_US: u64 = 200_000;
 pub(super) const OV_GROUNDED_CLEAR_MAX_ATTEMPTS: u8 = 10;
 pub(super) const OV_ONLINE_REGEN_RELIEF_US: u64 = 400_000;
@@ -69,6 +69,20 @@ pub(super) const OV_DEFERRED_STABLE_TICKS_REQUIRED: u32 = 25; // 0.5s @ 50Hz
 pub(super) const OV_DEFERRED_STABLE_UPRIGHT_COS: f64 = 0.92;
 pub(super) const OV_DEFERRED_STABLE_WHEEL_MAX_RAD_S: f64 = 0.60;
 pub(super) const OV_DEFERRED_STABLE_GYRO_MAX_RAD_S: f64 = 0.25;
+
+/// Hard firmware Normal-mode speed ceiling for stairs policies (defense-in-depth against
+/// legacy/external OTA `policy.yaml` packages that omit `high_vx_max` and advertise `vx_max: 3.8`).
+pub(super) const STAIRS_NORMAL_VX_HARD_CAP_MPS: f64 = 1.0;
+pub(super) const STAIRS_NORMAL_VX_REV_HARD_CAP_MPS: f64 = 0.75;
+
+/// Wrap-safe virtual position brake for wheels during `FsmState::Standing` (`t.kp == 0.0`,
+/// pure `MitTarget::wheel_vel` restoring velocity proportional to integrated wheel displacement)
+/// so standing is strictly zero-drift (`0.000 rad/s`) without triggering continuous-rotation wrap.
+pub(super) const STANDING_WHEEL_LOCK_IDLE_TICKS: u16 = 8; // 160ms @ 50Hz
+pub(super) const STANDING_WHEEL_LOCK_MAX_DQ_RAD_S: f64 = 0.35;
+pub(super) const STANDING_WHEEL_LOCK_VIRTUAL_KP: f64 = 12.0; // N*m/rad equivalent restoring stiffness
+pub(super) const STANDING_WHEEL_LOCK_MAX_DQ_CMD: f64 = 4.0;
+pub(super) const STANDING_WHEEL_LOCK_RELATCH_RAD: f64 = 0.35;
 
 /// Constant Walking deceleration & reversal slew bounds.
 pub(super) const WALK_VX_DECEL_MAX_MPS2: f64 = 4.0;

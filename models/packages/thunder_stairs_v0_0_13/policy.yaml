@@ -1,12 +1,12 @@
 schema_version: 2
 name: thunder_stairs_v0_0_13
-description: "Thunder V5 (49.15 kg) Blind Locomotion v0.0.13l m1501 (612c398; 17cm spot 180-deg +175/-187 deg & down +170 deg, moving stair turns 59-61% & S-curve 69%, 25/25 zero-fall anti-misstep & zero oblique belly slam, flat e-stop zero-stomp 0.22-0.62cm, mid-stair standstill hold +0.01/+0.03m, low flat heat 1012/819(hip=31)/1552)"
+description: "Thunder V5 (49.15 kg) Blind Locomotion v0.0.14c m751 (10/10 wet 24cm stairs, 100.3% flat tracking, -35% copper @ 2.0 m/s; dual-speed Normal 1.0/-0.75 m/s + High 3.8/-2.0 m/s)"
 kind: locomotion
 robot: thunder_v4
 joint_order: thunder_leg_major
 model:
   file: "model.onnx"
-  sha256: "2f0560398fb26e7e814ad84d37bb9a4dae9aadc280fb5d0cc38b3cb8004b4564"
+  sha256: "d8d9a5a29781f6ee2d3ddbfc8bb0eaac0eceba955eff259c0730e5a58947a670"
   step_dt_s: 0.02
 kinematics:
   standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
@@ -41,9 +41,11 @@ gains:
   stand_kd: { hip: 8.0, thigh: 8.0, calf: 8.0, wheel: 5.0 }
 command_limits:
   vx_max: 1.0
+  vx_reverse_max: 0.75
   vy_max: 0.6
   yaw_max: 1.0
   high_vx_max: 3.8
+  high_vx_reverse_max: 2.0
   high_vy_max: 1.0
   high_yaw_max: 1.7
   forward_min: 0.0

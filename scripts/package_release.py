@@ -13,10 +13,12 @@ on Ubuntu 20.04 (Jetson NX), Ubuntu 22.04 (RDK S100), and Ubuntu 24.04+:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import gzip
 import hashlib
 import io
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -126,11 +128,49 @@ def normalize_policy_yaml_for_ota(raw_yaml: str) -> bytes:
     return ("\n".join(out_lines) + "\n").encode("utf-8")
 
 
+def validate_policy_package_safety(pkg_dir: pathlib.Path, raw_yaml: str) -> None:
+    """Reject dangerous stairs speed-limit regressions at package time."""
+    if "stairs" not in pkg_dir.name.lower():
+        return
+    in_limits = False
+    limits_indent = -1
+    limits: dict[str, float] = {}
+    for line in raw_yaml.replace("\r\n", "\n").splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if indent == 0 and stripped.startswith("command_limits:"):
+            in_limits = True
+            limits_indent = indent
+            continue
+        if in_limits:
+            if indent <= limits_indent:
+                break
+            if ":" in stripped:
+                key, raw_val = stripped.split(":", 1)
+                try:
+                    limits[key.strip()] = float(_strip_yaml_scalar(raw_val))
+                except ValueError:
+                    pass
+    vx_max = limits.get("vx_max")
+    high_vx_max = limits.get("high_vx_max")
+    if vx_max is None or vx_max > 1.0 + 1e-6:
+        raise SystemExit(
+            f"Refusing to package {pkg_dir.name}: stairs Normal vx_max must be <= 1.0 m/s (got {vx_max!r})"
+        )
+    if high_vx_max is None or high_vx_max < vx_max:
+        raise SystemExit(
+            f"Refusing to package {pkg_dir.name}: stairs policy must define dual-speed high_vx_max >= vx_max (got {high_vx_max!r})"
+        )
+
+
 def build_standalone_policy_entries(pkg_dir: pathlib.Path) -> list[tuple[str, bytes, int]]:
     yaml_path = pkg_dir / "policy.yaml"
     if not yaml_path.is_file():
         raise SystemExit(f"Missing policy.yaml in {pkg_dir}")
     raw_yaml = yaml_path.read_text(encoding="utf-8")
+    validate_policy_package_safety(pkg_dir, raw_yaml)
     model_rel = _extract_model_rel_from_yaml(raw_yaml)
     onnx_path = (pkg_dir / model_rel).resolve()
     if not onnx_path.is_file():
@@ -165,19 +205,36 @@ def add_bytes_to_tar(tf: tarfile.TarFile, arcname: str, data: bytes, mode: int) 
     return sha256_bytes(data)
 
 
+class _HashingWriter:
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self._h = hashlib.sha256()
+
+    def write(self, data: bytes) -> int:
+        self._h.update(data)
+        return self._inner.write(data)
+
+    def flush(self) -> None:
+        self._inner.flush()
+
+    def hexdigest(self) -> str:
+        return self._h.hexdigest()
+
+
 def write_tar_gz(out_path: pathlib.Path, entries: list[tuple[str, bytes, int]]) -> str:
     sums_lines: list[str] = []
-    with (
-        out_path.open("wb") as raw_f,
-        gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=FIXED_MTIME) as gz_f,
-        tarfile.open(fileobj=gz_f, mode="w", format=tarfile.GNU_FORMAT) as tf,
-    ):
-        for arcname, data, mode in entries:
-            digest = add_bytes_to_tar(tf, arcname, data, mode)
-            sums_lines.append(f"{digest}  {arcname}")
-        sums_bytes = ("\n".join(sums_lines) + "\n").encode("utf-8")
-        add_bytes_to_tar(tf, "SHA256SUMS", sums_bytes, 0o644)
-    return sha256_bytes(out_path.read_bytes())
+    with out_path.open("wb") as raw_f:
+        hasher = _HashingWriter(raw_f)
+        with (
+            gzip.GzipFile(filename="", mode="wb", fileobj=hasher, mtime=FIXED_MTIME) as gz_f,
+            tarfile.open(fileobj=gz_f, mode="w", format=tarfile.GNU_FORMAT) as tf,
+        ):
+            for arcname, data, mode in entries:
+                digest = add_bytes_to_tar(tf, arcname, data, mode)
+                sums_lines.append(f"{digest}  {arcname}")
+            sums_bytes = ("\n".join(sums_lines) + "\n").encode("utf-8")
+            add_bytes_to_tar(tf, "SHA256SUMS", sums_bytes, 0o644)
+    return hasher.hexdigest()
 
 
 def detect_git_commit(repo_root: pathlib.Path) -> str:
@@ -295,26 +352,20 @@ def main() -> int:
             raise SystemExit(f"Missing gesture file: {p}")
         gesture_entries.append((f"data/gestures/{name}", read_normalized(p), 0o644))
 
-    # 1. Core universal ARM64 binary + bundled gestures tarball (atomic OTA package)
+    # Prepare tarball inputs sequentially, then compress & hash all archives concurrently.
     bs_tar_name = f"doso-brainstem-{tag}-linux-arm64.tar.gz"
     bs_tar_path = out_dir / bs_tar_name
-    bs_tar_sha = write_tar_gz(
-        bs_tar_path,
-        [
-            ("bin/doso-brainstem", bs_bytes, 0o755),
-            ("bin/doso-cli", cli_bytes, 0o755),
-            ("manifest.json", manifest_bytes, 0o644),
-            ("release.json", release_bytes, 0o644),
-            *gesture_entries,
-        ],
-    )
+    bs_entries = [
+        ("bin/doso-brainstem", bs_bytes, 0o755),
+        ("bin/doso-cli", cli_bytes, 0o755),
+        ("manifest.json", manifest_bytes, 0o644),
+        ("release.json", release_bytes, 0o644),
+        *gesture_entries,
+    ]
 
-    # 2. Standalone 35-gesture library tarball (normalized LF)
     gestures_tar_name = f"doso-gestures-{tag}.tar.gz"
     gestures_tar_path = out_dir / gestures_tar_name
-    gestures_tar_sha = write_tar_gz(gestures_tar_path, gesture_entries)
 
-    # 3. Canonical 10 active RL policy packages tarball
     models_root = repo_root / "models"
     model_rel_paths = [
         "operator_modes.json",
@@ -323,13 +374,18 @@ def main() -> int:
         "profiles/flat_w5_model89999_kp80_policy_zero_20260929.json",
     ]
     for pkg_name in ACTIVE_POLICY_PACKAGES:
+        pkg_dir = models_root / "packages" / pkg_name
+        pkg_yaml_path = pkg_dir / "policy.yaml"
+        if not pkg_yaml_path.is_file():
+            raise SystemExit(f"Missing model file: {pkg_yaml_path}")
+        validate_policy_package_safety(pkg_dir, pkg_yaml_path.read_text(encoding="utf-8"))
         model_rel_paths.extend(
             [
                 f"packages/{pkg_name}/policy.yaml",
                 f"packages/{pkg_name}/golden.json",
             ]
         )
-        if (models_root / "packages" / pkg_name / "model.onnx").is_file():
+        if (pkg_dir / "model.onnx").is_file():
             model_rel_paths.append(f"packages/{pkg_name}/model.onnx")
 
     model_entries: list[tuple[str, bytes, int]] = []
@@ -340,18 +396,39 @@ def main() -> int:
         model_entries.append((f"models/{rel}", read_normalized(p), 0o644))
     models_tar_name = f"doso-models-{tag}.tar.gz"
     models_tar_path = out_dir / models_tar_name
-    models_tar_sha = write_tar_gz(models_tar_path, model_entries)
 
-    # 3b. Optional standalone Channel B `policy_package` tarballs (self-contained root policy.yaml + model.onnx + golden.json + SHA256SUMS)
-    policy_tar_records: list[tuple[str, pathlib.Path, str]] = []
-    if args.policy_packages:
-        for pkg_name in ACTIVE_POLICY_PACKAGES:
-            pkg_dir = models_root / "packages" / pkg_name
-            pkg_entries = build_standalone_policy_entries(pkg_dir)
-            pkg_tar_name = f"doso-policy-{pkg_name}-{tag}.tar.gz"
-            pkg_tar_path = out_dir / pkg_tar_name
-            pkg_tar_sha = write_tar_gz(pkg_tar_path, pkg_entries)
-            policy_tar_records.append((pkg_name, pkg_tar_path, pkg_tar_sha))
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(16, max(4, os.cpu_count() or 4))
+    ) as pool:
+        bs_fut = pool.submit(write_tar_gz, bs_tar_path, bs_entries)
+        gestures_fut = pool.submit(write_tar_gz, gestures_tar_path, gesture_entries)
+        models_fut = pool.submit(write_tar_gz, models_tar_path, model_entries)
+
+        pkg_futs: list[tuple[str, pathlib.Path, concurrent.futures.Future[str]]] = []
+        if args.policy_packages:
+            for pkg_name in ACTIVE_POLICY_PACKAGES:
+                pkg_dir = models_root / "packages" / pkg_name
+                pkg_tar_name = f"doso-policy-{pkg_name}-{tag}.tar.gz"
+                pkg_tar_path = out_dir / pkg_tar_name
+                pkg_futs.append(
+                    (
+                        pkg_name,
+                        pkg_tar_path,
+                        pool.submit(
+                            lambda pd=pkg_dir, pt=pkg_tar_path: write_tar_gz(
+                                pt, build_standalone_policy_entries(pd)
+                            )
+                        ),
+                    )
+                )
+
+        bs_tar_sha = bs_fut.result()
+        gestures_tar_sha = gestures_fut.result()
+        models_tar_sha = models_fut.result()
+        policy_tar_records = [
+            (pkg_name, pkg_tar_path, fut.result())
+            for pkg_name, pkg_tar_path, fut in pkg_futs
+        ]
 
     # 4. Top-level SHA256SUMS.txt
     top_sums_lines = [
