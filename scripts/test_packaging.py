@@ -127,7 +127,6 @@ class TestBrainstemPackagers(unittest.TestCase):
                 "doso-policy-thunder_platform_v2_8_0-v0.0.99.tar.gz",
                 "doso-policy-thunder_handstand_v3_0_0-v0.0.99.tar.gz",
                 "doso-policy-thunder_broadjump_v0_0_19-v0.0.99.tar.gz",
-                "doso-policy-thunder_runjump_v0_0_19-v0.0.99.tar.gz",
                 "doso-policy-thunder_elbow_v0_6_5-v0.0.99.tar.gz",
                 "doso-policy-thunder_height_v1_0_0-v0.0.99.tar.gz",
                 "doso-policy-thunder_backflip_v5_1_0-v0.0.99.tar.gz",
