@@ -369,9 +369,22 @@ impl BrainEngine {
             .filter(|j| j.online && j.dq.is_finite())
             .map(|j| j.dq.abs())
             .fold(0.0_f64, f64::max);
+        let max_leg_dq = proprio.joints[..WHEEL_START_INDEX]
+            .iter()
+            .filter(|j| j.online && j.dq.is_finite())
+            .map(|j| j.dq.abs())
+            .fold(0.0_f64, f64::max);
+        let abs_gyro_z = if proprio.imu.online && proprio.imu.gyro_rad_s[2].is_finite() {
+            proprio.imu.gyro_rad_s[2].abs()
+        } else {
+            0.0
+        };
         self.ramped_walk_cmd.vx.abs() > WALK_BRAKE_BEFORE_OPENLOOP_CMD_MPS
             || self.ramped_walk_cmd.vy.abs() > 0.30
+            || self.ramped_walk_cmd.yaw.abs() > WALK_BRAKE_BEFORE_OPENLOOP_YAW_CMD_RPS
+            || abs_gyro_z > WALK_BRAKE_BEFORE_OPENLOOP_GYRO_Z_RAD_S
             || max_wheel_dq > WALK_BRAKE_BEFORE_OPENLOOP_WHEEL_MAX_RAD_S
+            || max_leg_dq > WALK_BRAKE_BEFORE_OPENLOOP_LEG_MAX_RAD_S
     }
 
     pub fn stand_up(&mut self) -> Result<()> {
@@ -934,17 +947,20 @@ impl BrainEngine {
         if self.height.supported
             && (self.fsm == FsmState::Standing || self.fsm == FsmState::Walking)
         {
-            // Body-height mode ALWAYS restores standard Standing (0.44m W5 upright pose) first,
-            // then chains into SitDown — preventing direct fold-down from low crouch poses.
+            // Body-height mode ALWAYS restores standard Standing dock height first,
+            // then chains into SitDown — preventing direct fold-down from low crouch or tiptoe poses.
             self.walk_cmd = WalkCommand::default();
-            let dock_h = self.height.max_m;
-            if self.height.current_m < dock_h - HEIGHT_DOCK_TOL_M {
+            let dock_h = self.height.dock_m;
+            if (self.height.current_m - dock_h).abs() > HEIGHT_DOCK_TOL_M
+                || !self.is_height_physically_at_dock(dock_h)
+            {
                 self.height.target_m = dock_h;
                 self.fsm = FsmState::Transitioning;
                 tracing::info!(
                     from_h = format_args!("{:.3}", self.height.current_m),
+                    est_h = self.height.estimated_m,
                     dock_h = format_args!("{:.3}", dock_h),
-                    "SitDown from body-height crouch: rising smoothly to standard Standing first"
+                    "SitDown from body-height offset: docking smoothly to standard Standing first"
                 );
                 self.transition_task = Some(TransitionTask::HeightRiseThenSit {
                     dock_height_m: dock_h,
@@ -1133,7 +1149,7 @@ impl BrainEngine {
             pkg.seed_previous_target(entry_pose);
         }
         if self.height.supported {
-            self.height.anchor_height(self.height.max_m);
+            self.height.anchor_height(self.height.dock_m);
             self.height.start_handover(entry_pose, entry_kp, entry_kd);
         }
         self.walk_entry_pose = entry_pose;
@@ -1158,7 +1174,7 @@ impl BrainEngine {
         }
         if self.height.supported {
             self.height.clear_handover();
-            self.height.anchor_height(self.height.max_m);
+            self.height.anchor_height(self.height.dock_m);
         }
     }
 
@@ -1837,12 +1853,16 @@ impl BrainEngine {
         let wheels_ok = proprio.joints[WHEEL_START_INDEX..NUM_JOINTS]
             .iter()
             .all(|j| j.dq.is_finite() && j.dq.abs() < STAND_UP_SETTLE_WHEEL_MAX_RAD_S);
+        let legs_ok = proprio.joints[..WHEEL_START_INDEX]
+            .iter()
+            .filter(|j| j.online)
+            .all(|j| j.dq.is_finite() && j.dq.abs() < STAND_UP_SETTLE_LEG_MAX_RAD_S);
         let gyro_ok = proprio
             .imu
             .gyro_rad_s
             .iter()
             .all(|&g| g.is_finite() && g.abs() < STAND_UP_SETTLE_GYRO_MAX_RAD_S);
-        wheels_ok && gyro_ok
+        wheels_ok && legs_ok && gyro_ok
     }
 
     pub fn play_gesture(&mut self, name: &str) -> Result<()> {

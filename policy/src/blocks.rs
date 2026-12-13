@@ -1146,14 +1146,152 @@ fn default_stand_kd() -> [f64; NUM_JOINTS] {
     ]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HeightVelocityEnvelopeSpec {
+    /// Heights at or below this value clamp lateral `vy` strictly to `0.0 m/s`.
+    #[serde(default = "default_bh_vy_zero_end_m")]
+    pub vy_zero_end_m: f64,
+    /// Intermediate height where lateral `vy` reaches `vy_mid_ratio * base_vy_max`.
+    #[serde(default = "default_bh_vy_mid_m")]
+    pub vy_mid_m: f64,
+    /// Fraction of base `vy_max` unlocked at `vy_mid_m` (e.g. `0.625` -> `0.50 m/s` for `0.80 m/s` max).
+    #[serde(default = "default_bh_vy_mid_ratio")]
+    pub vy_mid_ratio: f64,
+    /// Heights at or above this value unlock full `vy_max`.
+    #[serde(default = "default_bh_vy_full_m")]
+    pub vy_full_m: f64,
+    /// Low-stance height at or below which `low_vx_max` / `low_yaw_max` reach their floor.
+    #[serde(default = "default_bh_low_floor_m")]
+    pub low_stance_floor_m: f64,
+    /// Height above which low-stance `vx` / `yaw` attenuation ends.
+    #[serde(default = "default_bh_low_end_m")]
+    pub low_stance_end_m: f64,
+    /// Optional forward/reverse `vx` cap (m/s) when slammed at or below `low_stance_floor_m`.
+    #[serde(default)]
+    pub low_vx_max: Option<f64>,
+    /// Optional `yaw` cap (rad/s) when slammed at or below `low_stance_floor_m`.
+    #[serde(default)]
+    pub low_yaw_max: Option<f64>,
+}
+
+fn default_bh_vy_zero_end_m() -> f64 {
+    0.18
+}
+fn default_bh_vy_mid_m() -> f64 {
+    0.22
+}
+fn default_bh_vy_mid_ratio() -> f64 {
+    0.625
+}
+fn default_bh_vy_full_m() -> f64 {
+    0.34
+}
+fn default_bh_low_floor_m() -> f64 {
+    0.12
+}
+fn default_bh_low_end_m() -> f64 {
+    0.22
+}
+
+impl Default for HeightVelocityEnvelopeSpec {
+    fn default() -> Self {
+        Self {
+            vy_zero_end_m: default_bh_vy_zero_end_m(),
+            vy_mid_m: default_bh_vy_mid_m(),
+            vy_mid_ratio: default_bh_vy_mid_ratio(),
+            vy_full_m: default_bh_vy_full_m(),
+            low_stance_floor_m: default_bh_low_floor_m(),
+            low_stance_end_m: default_bh_low_end_m(),
+            low_vx_max: None,
+            low_yaw_max: None,
+        }
+    }
+}
+
+impl HeightVelocityEnvelopeSpec {
+    #[inline]
+    pub fn vy_cap_at_height(&self, height_m: f64, base_vy_max: f64) -> f64 {
+        let base = if base_vy_max.is_finite() {
+            base_vy_max.max(0.0)
+        } else {
+            0.0
+        };
+        if base <= 0.0 || !height_m.is_finite() || height_m <= self.vy_zero_end_m {
+            return 0.0;
+        }
+        if height_m >= self.vy_full_m {
+            return base;
+        }
+        if height_m <= self.vy_mid_m {
+            let span = (self.vy_mid_m - self.vy_zero_end_m).max(1e-6);
+            let t = ((height_m - self.vy_zero_end_m) / span).clamp(0.0, 1.0);
+            base * self.vy_mid_ratio * t
+        } else {
+            let span = (self.vy_full_m - self.vy_mid_m).max(1e-6);
+            let t = ((height_m - self.vy_mid_m) / span).clamp(0.0, 1.0);
+            base * (self.vy_mid_ratio + (1.0 - self.vy_mid_ratio) * t)
+        }
+    }
+
+    #[inline]
+    fn blend_low_cap(&self, height_m: f64, base_max: f64, low_cap: Option<f64>) -> f64 {
+        let base = if base_max.is_finite() {
+            base_max.max(0.0)
+        } else {
+            0.0
+        };
+        let Some(cap) = low_cap.filter(|c| c.is_finite() && *c >= 0.0) else {
+            return base;
+        };
+        let floor_val = base.min(cap);
+        if !height_m.is_finite() || height_m <= self.low_stance_floor_m {
+            return floor_val;
+        }
+        if height_m >= self.low_stance_end_m {
+            return base;
+        }
+        let span = (self.low_stance_end_m - self.low_stance_floor_m).max(1e-6);
+        let t = ((height_m - self.low_stance_floor_m) / span).clamp(0.0, 1.0);
+        floor_val + t * (base - floor_val)
+    }
+
+    #[inline]
+    pub fn vx_cap_at_height(&self, height_m: f64, base_vx_max: f64) -> f64 {
+        self.blend_low_cap(height_m, base_vx_max, self.low_vx_max)
+    }
+
+    #[inline]
+    pub fn yaw_cap_at_height(&self, height_m: f64, base_yaw_max: f64) -> f64 {
+        self.blend_low_cap(height_m, base_yaw_max, self.low_yaw_max)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BodyHeightSpec {
     pub default_m: f64,
     pub min_m: f64,
     pub max_m: f64,
+    /// Optional explicit standard standing dock height used for SitDown / profile-switch
+    /// handover. Decouples nominal standing (e.g. `0.46 m`) from stretched `max_m` (e.g. `0.52 m`).
+    /// Defaults to `default_m` when omitted.
+    #[serde(default)]
+    pub dock_height_m: Option<f64>,
     pub rate_mps: f64,
     #[serde(default = "default_handover_100")]
     pub handover_frames: usize,
+    /// Optional height-staged velocity attenuation envelope (e.g. slammed `vy=0` below 0.18 m,
+    /// smooth lateral stepping ramp above 0.18 m, and low-stance `vx`/`yaw` protection).
+    #[serde(default)]
+    pub velocity_envelope: Option<HeightVelocityEnvelopeSpec>,
+}
+
+impl BodyHeightSpec {
+    #[inline]
+    pub fn resolved_dock_height_m(&self) -> f64 {
+        self.dock_height_m
+            .unwrap_or(self.default_m)
+            .clamp(self.min_m, self.max_m)
+    }
 }
 
 fn default_handover_100() -> usize {
@@ -1890,6 +2028,25 @@ impl PolicyManifest {
             }
         }
         if let Some(bh) = &self.capabilities.body_height {
+            let dock_ok = bh
+                .dock_height_m
+                .is_none_or(|d| d.is_finite() && d >= bh.min_m && d <= bh.max_m);
+            let env_ok = bh.velocity_envelope.is_none_or(|e| {
+                e.vy_zero_end_m.is_finite()
+                    && e.vy_mid_m.is_finite()
+                    && e.vy_mid_ratio.is_finite()
+                    && e.vy_full_m.is_finite()
+                    && e.low_stance_floor_m.is_finite()
+                    && e.low_stance_end_m.is_finite()
+                    && e.vy_zero_end_m >= 0.0
+                    && e.vy_zero_end_m < e.vy_mid_m
+                    && e.vy_mid_m < e.vy_full_m
+                    && (0.0..=1.0).contains(&e.vy_mid_ratio)
+                    && e.low_stance_floor_m >= 0.0
+                    && e.low_stance_floor_m < e.low_stance_end_m
+                    && e.low_vx_max.is_none_or(|v| v.is_finite() && v > 0.0)
+                    && e.low_yaw_max.is_none_or(|v| v.is_finite() && v > 0.0)
+            });
             if !bh.min_m.is_finite()
                 || !bh.max_m.is_finite()
                 || !bh.default_m.is_finite()
@@ -1899,6 +2056,8 @@ impl PolicyManifest {
                 || bh.default_m < bh.min_m
                 || bh.default_m > bh.max_m
                 || bh.rate_mps <= 0.0
+                || !dock_ok
+                || !env_ok
             {
                 bail!("invalid capabilities.body_height bounds");
             }
@@ -2057,11 +2216,11 @@ impl PolicyManifest {
         if !lim.vx_max.is_finite()
             || lim.vx_max <= 0.0
             || !lim.vy_max.is_finite()
-            || lim.vy_max <= 0.0
+            || lim.vy_max < 0.0
             || !lim.yaw_max.is_finite()
             || lim.yaw_max <= 0.0
         {
-            bail!("command_limits vx_max/vy_max/yaw_max must be positive finite numbers");
+            bail!("command_limits vx_max/yaw_max must be positive and vy_max must be non-negative finite numbers");
         }
         for (name, high, base) in [
             ("high_vx_max", lim.high_vx_max, lim.vx_max),

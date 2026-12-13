@@ -190,7 +190,7 @@ impl BrainEngine {
                 self.clear_rl_standing_state();
                 self.clear_standing_eco_state();
                 if self.height.supported {
-                    self.height.anchor_height(self.height.max_m);
+                    self.height.anchor_height(self.height.dock_m);
                     self.height.start_handover(hold_pose, stand_kp, stand_kd);
                 }
                 self.fsm = FsmState::Standing;
@@ -457,6 +457,17 @@ impl BrainEngine {
         } else {
             *cmd
         };
+        let apply_locomotion_regen = self.fsm == FsmState::Walking
+            || (self.fsm == FsmState::Standing && self.height.supported)
+            || matches!(
+                self.transition_task,
+                Some(TransitionTask::WalkBrakeThen { .. })
+                    | Some(TransitionTask::HeightRiseThenSit { .. })
+                    | Some(TransitionTask::ProfileSwitch { .. })
+            );
+        if apply_locomotion_regen {
+            effective_cmd = self.apply_locomotion_bus_regen_guard(&effective_cmd, proprio, now_us);
+        }
         if now_us < self.ov_recovery.regen_relief_until_us {
             effective_cmd = Self::apply_post_ov_wheel_regen_relief(&effective_cmd, proprio);
         }

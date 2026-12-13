@@ -9,9 +9,9 @@ use super::types::*;
 use super::BrainEngine;
 use crate::gestures::GesturePose;
 use crate::stance_transition::{
-    crosses_rear_knee_branch, is_all_elbow_pose, is_asymmetric_rear_knee_branch, leg12_to_joint16,
-    pitch_from_projected_gravity, static_standing_pose_with_ff, StanceDirection, E_POSE, X_POSE,
-    X_SIT_POSE,
+    crosses_rear_knee_branch, has_any_elbow_rear_calf, is_all_elbow_pose,
+    is_asymmetric_rear_knee_branch, leg12_to_joint16, pitch_from_projected_gravity,
+    static_standing_pose_with_ff, StanceDirection, E_POSE, X_POSE, X_SIT_POSE,
 };
 
 impl BrainEngine {
@@ -193,9 +193,10 @@ impl BrainEngine {
                                         }
                                         WalkBrakeTarget::SitDown => {
                                             if self.height.supported {
-                                                let dock_h = self.height.max_m;
-                                                if self.height.current_m
-                                                    < dock_h - HEIGHT_DOCK_TOL_M
+                                                let dock_h = self.height.dock_m;
+                                                if (self.height.current_m - dock_h).abs()
+                                                    > HEIGHT_DOCK_TOL_M
+                                                    || !self.is_height_physically_at_dock(dock_h)
                                                 {
                                                     self.height.target_m = dock_h;
                                                     self.transition_task = Some(
@@ -398,7 +399,7 @@ impl BrainEngine {
                                 self.fsm = FsmState::Standing;
                                 tracing::info!("StandUp completed; FSM entered Standing");
                                 if self.height.supported {
-                                    self.height.anchor_height(self.height.max_m);
+                                    self.height.anchor_height(self.height.dock_m);
                                     self.height.start_handover(pose, stand_kp, stand_kd);
                                 }
                             }
@@ -473,7 +474,7 @@ impl BrainEngine {
                                 }
                                 self.fsm = FsmState::Standing;
                                 if self.height.supported {
-                                    self.height.anchor_height(self.height.max_m);
+                                    self.height.anchor_height(self.height.dock_m);
                                     self.height
                                         .start_handover(final_pose, stand_kp, stand_kd);
                                 }
@@ -663,7 +664,7 @@ impl BrainEngine {
                                     }
                                     self.fsm = FsmState::Standing;
                                     if self.height.supported {
-                                        self.height.anchor_height(self.height.max_m);
+                                        self.height.anchor_height(self.height.dock_m);
                                         self.height.start_handover(
                                             applied_pose,
                                             stand_kp,
@@ -769,22 +770,43 @@ impl BrainEngine {
                                         *settling_walk = false;
                                     }
                                 }
+                                let mut dock_aborted = false;
                                 if !*settling_walk && *rising_to_dock {
                                     *rise_ticks += 1;
-                                    if (self.height.current_m - *dock_height_m).abs()
-                                        <= 0.005
-                                    {
+                                    let cmd_arrived =
+                                        (self.height.current_m - *dock_height_m).abs() <= 0.008;
+                                    let phys_arrived =
+                                        self.is_height_physically_at_dock(*dock_height_m);
+                                    if cmd_arrived && phys_arrived {
                                         *dock_settled_ticks += 1;
                                     } else {
                                         *dock_settled_ticks = 0;
                                     }
-                                    if *dock_settled_ticks >= HEIGHT_DOCK_SETTLE_TICKS
-                                        || *rise_ticks >= HEIGHT_DOCK_MAX_RISE_TICKS
-                                    {
+                                    if *dock_settled_ticks >= HEIGHT_DOCK_SETTLE_TICKS {
                                         *rising_to_dock = false;
+                                    } else if *rise_ticks >= HEIGHT_DOCK_MAX_RISE_TICKS {
+                                        if phys_arrived {
+                                            *rising_to_dock = false;
+                                        } else {
+                                            dock_aborted = true;
+                                            let anchor_h = self
+                                                .height
+                                                .estimated_m
+                                                .unwrap_or(self.height.current_m)
+                                                .clamp(self.height.min_m, self.height.max_m);
+                                            self.height.anchor_height(anchor_h);
+                                            self.fsm = FsmState::Standing;
+                                            tracing::warn!(
+                                                target = %target_profile,
+                                                dock_h = format_args!("{:.3}", *dock_height_m),
+                                                est_h = self.height.estimated_m,
+                                                cmd_h = format_args!("{:.3}", self.height.current_m),
+                                                "ProfileSwitch height dock timed out without physical arrival; aborting switch safely in Standing"
+                                            );
+                                        }
                                     }
                                 }
-                                if !*settling_walk && !*rising_to_dock {
+                                if !dock_aborted && !*settling_walk && !*rising_to_dock {
                                     let next_entry_pose = pose.discard_wheels();
                                     let next_target = target_profile.clone();
                                     let prev_height_supported = self.height.supported;
@@ -832,7 +854,7 @@ impl BrainEngine {
                                                     self.height.max_m,
                                                 )
                                             } else {
-                                                self.height.max_m
+                                                self.height.dock_m
                                             };
                                             self.height.anchor_height(anchor);
                                             self.height.start_handover(
@@ -855,7 +877,7 @@ impl BrainEngine {
                                     } else {
                                         self.fsm = FsmState::Standing;
                                     }
-                                } else {
+                                } else if !dock_aborted {
                                     self.transition_task = Some(task);
                                 }
                             }
@@ -1009,13 +1031,16 @@ impl BrainEngine {
                             .is_ok()
                         {
                             *rise_ticks += 1;
-                            if (self.height.current_m - *dock_height_m).abs() <= 0.005 {
+                            let cmd_arrived =
+                                (self.height.current_m - *dock_height_m).abs() <= 0.008;
+                            let phys_arrived = self.is_height_physically_at_dock(*dock_height_m);
+                            if cmd_arrived && phys_arrived {
                                 *settled_ticks += 1;
                             } else {
                                 *settled_ticks = 0;
                             }
                             if *settled_ticks >= HEIGHT_DOCK_SETTLE_TICKS
-                                || *rise_ticks >= HEIGHT_DOCK_MAX_RISE_TICKS
+                                || (*rise_ticks >= HEIGHT_DOCK_MAX_RISE_TICKS && phys_arrived)
                             {
                                 if let Some(kinematics) = self
                                     .policies
@@ -1032,7 +1057,8 @@ impl BrainEngine {
                                     .discard_wheels();
                                     tracing::info!(
                                         dock_h = format_args!("{:.3}", self.height.current_m),
-                                        "Body-height rise reached Standing height; anchoring Standing then SitDown"
+                                        est_h = self.height.estimated_m,
+                                        "Body-height dock reached Standing height; anchoring Standing then SitDown"
                                     );
                                     self.begin_stand_up_from(
                                         start,
@@ -1042,6 +1068,60 @@ impl BrainEngine {
                                     );
                                 } else {
                                     self.fsm = FsmState::Standing;
+                                }
+                            } else if *rise_ticks >= HEIGHT_DOCK_MAX_RISE_TICKS {
+                                let start = Self::sanitize_joint_vec16(proprio.positions(), pose)
+                                    .discard_wheels();
+                                if self.pending_disable_after_sit
+                                    || self.controlled_fault_sit
+                                    || self.shutting_down
+                                {
+                                    if let Some(kinematics) = self
+                                        .policies
+                                        .active()
+                                        .map(|p| p.graph.manifest().kinematics.clone())
+                                    {
+                                        if self.can_smooth_sit_now(&proprio)
+                                            && !has_any_elbow_rear_calf(&start.0)
+                                        {
+                                            tracing::warn!(
+                                                dock_h = format_args!("{:.3}", *dock_height_m),
+                                                est_h = self.height.estimated_m,
+                                                "HeightRiseThenSit timed out without physical arrival during pending disable/shutdown; folding directly downward to SitDown"
+                                            );
+                                            let sitting_target =
+                                                JointVec16(kinematics.sitting_pose)
+                                                    .discard_wheels();
+                                            self.begin_sit_down_from(
+                                                start,
+                                                sitting_target,
+                                                kinematics.sit_down_counts,
+                                            );
+                                        } else {
+                                            tracing::warn!(
+                                                dock_h = format_args!("{:.3}", *dock_height_m),
+                                                est_h = self.height.estimated_m,
+                                                "HeightRiseThenSit timed out non-upright/non-X during pending disable; entering Damping"
+                                            );
+                                            self.enter_damp();
+                                        }
+                                    } else {
+                                        self.enter_damp();
+                                    }
+                                } else {
+                                    let anchor_h = self
+                                        .height
+                                        .estimated_m
+                                        .unwrap_or(self.height.current_m)
+                                        .clamp(self.height.min_m, self.height.max_m);
+                                    self.height.anchor_height(anchor_h);
+                                    self.fsm = FsmState::Standing;
+                                    tracing::warn!(
+                                        dock_h = format_args!("{:.3}", *dock_height_m),
+                                        est_h = self.height.estimated_m,
+                                        cmd_h = format_args!("{:.3}", self.height.current_m),
+                                        "HeightRiseThenSit timed out without physical arrival; aborting SitDown rise and holding Standing safely"
+                                    );
                                 }
                             } else {
                                 self.transition_task = Some(task);
@@ -1467,7 +1547,7 @@ impl BrainEngine {
                                     }
                                     self.fsm = FsmState::Standing;
                                     if !*blend_hold_entry_pose && self.height.supported {
-                                        self.height.anchor_height(self.height.max_m);
+                                        self.height.anchor_height(self.height.dock_m);
                                         self.height
                                             .start_handover(pose, stand_kp, stand_kd);
                                     }
@@ -1854,7 +1934,7 @@ impl BrainEngine {
                                     }
                                     self.fsm = FsmState::Standing;
                                     if self.height.supported {
-                                        self.height.anchor_height(self.height.max_m);
+                                        self.height.anchor_height(self.height.dock_m);
                                         self.height.start_handover(pose, stand_kp, stand_kd);
                                     }
                                     tracing::info!(

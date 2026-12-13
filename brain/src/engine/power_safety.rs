@@ -79,6 +79,137 @@ impl BrainEngine {
         out
     }
 
+    /// Vbus-gated proactive DC-bus regenerative braking guard for active locomotion (`Walking`,
+    /// `BodyHeight` `Standing`, and height-dock / braking transitions).
+    ///
+    /// Leaves normal 14S battery braking (`<= 59.5 V`) completely un-derated so stairs/slope
+    /// stopping authority is never weakened. Once DC bus voltage rises above full charge
+    /// (`> 59.5 V` toward the `63 V` motor OV trip), sheds excess braking regeneration on the
+    /// 4 wheels FIRST (preserving 100% of leg `kp` weight-bearing stiffness), and if legs alone
+    /// still exceed the bus budget gently scales ONLY excess leg `kd` down to >= 55%.
+    pub(super) fn apply_locomotion_bus_regen_guard(
+        &mut self,
+        cmd: &MitCmd16,
+        proprio: &ProprioFrame,
+        now_us: u64,
+    ) -> MitCmd16 {
+        let mut out = *cmd;
+        let Some(vbus) =
+            Self::fresh_bus_vbus_v(proprio, now_us).or_else(|| Self::pack_vbus_v(proprio))
+        else {
+            return out;
+        };
+        if !vbus.is_finite() || vbus <= WALK_REGEN_VBUS_TRIGGER_V {
+            return out;
+        }
+        if vbus >= WALK_REGEN_VBUS_HIGH_RATE_V {
+            self.hal.set_vbus_high_rate(true);
+        }
+        let ramp = ((vbus - WALK_REGEN_VBUS_TRIGGER_V)
+            / (WALK_REGEN_VBUS_FULL_V - WALK_REGEN_VBUS_TRIGGER_V))
+            .clamp(0.0, 1.0) as f64;
+        let total_cap_w = WALK_REGEN_TRIGGER_TOTAL_CAP_W
+            + ramp * (WALK_REGEN_HIGH_VBUS_TOTAL_CAP_W - WALK_REGEN_TRIGGER_TOTAL_CAP_W);
+        let wheel_cap_w = WALK_REGEN_TRIGGER_WHEEL_CAP_W
+            + ramp * (WALK_REGEN_HIGH_VBUS_WHEEL_CAP_W - WALK_REGEN_TRIGGER_WHEEL_CAP_W);
+
+        let mut leg_regen_w = [0.0_f64; WHEEL_START_INDEX];
+        let mut total_leg_regen_w = 0.0_f64;
+        for (i, slot) in leg_regen_w.iter_mut().enumerate() {
+            let t = cmd.0[i];
+            let q_m = proprio.joints[i].q;
+            let dq_m = proprio.joints[i].dq;
+            if !q_m.is_finite()
+                || !dq_m.is_finite()
+                || !t.q.is_finite()
+                || !t.dq.is_finite()
+                || !t.kp.is_finite()
+                || !t.kd.is_finite()
+                || !t.tau.is_finite()
+            {
+                continue;
+            }
+            let tau_est = (t.tau + t.kp * (t.q - q_m) + t.kd * (t.dq - dq_m)).clamp(-120.0, 120.0);
+            let p_regen = -(tau_est * dq_m);
+            if p_regen > 0.0 {
+                *slot = p_regen;
+                total_leg_regen_w += p_regen;
+            }
+        }
+
+        let mut wheel_regen_w = [0.0_f64; 4];
+        let mut wheel_tau_est = [0.0_f64; 4];
+        let mut total_wheel_regen_w = 0.0_f64;
+        for w in 0..4 {
+            let idx = WHEEL_START_INDEX + w;
+            let t = cmd.0[idx];
+            let dq_m = proprio.joints[idx].dq;
+            if !dq_m.is_finite() || !t.dq.is_finite() || !t.kd.is_finite() || !t.tau.is_finite() {
+                continue;
+            }
+            let tau_est = (t.tau + t.kd * (t.dq - dq_m)).clamp(-17.0, 17.0);
+            let p_regen = -(tau_est * dq_m);
+            if p_regen > 0.0 {
+                wheel_regen_w[w] = p_regen;
+                wheel_tau_est[w] = tau_est;
+                total_wheel_regen_w += p_regen;
+            }
+        }
+
+        let needs_wheel_clip = total_leg_regen_w + total_wheel_regen_w > total_cap_w
+            || wheel_regen_w.iter().any(|&p| p > wheel_cap_w);
+        if !needs_wheel_clip {
+            return out;
+        }
+
+        // Priority 1: shed excess regeneration on wheels while keeping leg support 100% stiff.
+        if total_wheel_regen_w > 0.0 {
+            let mut per_wheel_scale = [1.0_f64; 4];
+            let mut capped_wheel_total = 0.0_f64;
+            for (rw, sc) in wheel_regen_w.iter().zip(per_wheel_scale.iter_mut()) {
+                if *rw > wheel_cap_w {
+                    *sc = wheel_cap_w / *rw;
+                }
+                capped_wheel_total += *rw * *sc;
+            }
+            let wheel_budget_w = (total_cap_w - total_leg_regen_w).max(0.0);
+            let global_wheel_scale = if capped_wheel_total > wheel_budget_w {
+                wheel_budget_w / capped_wheel_total.max(1e-6)
+            } else {
+                1.0
+            };
+            for (w, (&rw, &pw_sc)) in wheel_regen_w.iter().zip(per_wheel_scale.iter()).enumerate() {
+                if rw > 0.0 {
+                    let s = (pw_sc * global_wheel_scale).clamp(0.0, 1.0);
+                    if s < 0.9999 {
+                        let idx = WHEEL_START_INDEX + w;
+                        let t = &mut out.0[idx];
+                        let dq_m = proprio.joints[idx].dq;
+                        let target_tau = s * wheel_tau_est[w];
+                        t.tau *= s;
+                        if t.kd > 1e-6 {
+                            t.dq = (dq_m + (target_tau - t.tau) / t.kd).clamp(-44.0, 44.0);
+                        } else {
+                            t.dq = (dq_m + s * (t.dq - dq_m)).clamp(-44.0, 44.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Priority 2: if leg regeneration alone exceeds total bus budget, soften ONLY excess leg
+        // damping `kd` (down to safe floor >= 55% nominal) on high-regen joints; never reduce `kp`.
+        if total_leg_regen_w > total_cap_w {
+            let leg_scale = (total_cap_w / total_leg_regen_w).clamp(WALK_REGEN_LEG_KD_FLOOR_SCALE, 1.0);
+            for (i, &p_leg) in leg_regen_w.iter().enumerate() {
+                if p_leg > WALK_REGEN_LEG_JOINT_TRIGGER_W {
+                    out.0[i].kd = (out.0[i].kd * leg_scale).max(1.0);
+                }
+            }
+        }
+        out
+    }
+
     pub fn fresh_max_vbus_v(proprio: &ProprioFrame, now_us: u64) -> Option<f32> {
         let mut max_v: Option<f32> = None;
         for j in &proprio.joints {

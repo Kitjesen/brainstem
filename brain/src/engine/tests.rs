@@ -8448,4 +8448,430 @@ command_limits:
         assert_eq!(engine.fsm, FsmState::Walking);
         assert!(!engine.standing_wheel_lock_active);
     }
+
+    fn make_mock_bodyheight_pkg(
+        name: &str,
+        vy_max: f64,
+        dock_height_m: Option<f64>,
+        with_envelope: bool,
+    ) -> LoadedPolicyPackage {
+        use doso_policy::AnalyticalMockBackend;
+        let dock_line = dock_height_m
+            .map(|d| format!("    dock_height_m: {d}\n"))
+            .unwrap_or_default();
+        let env_block = if with_envelope {
+            r#"    velocity_envelope:
+      vy_zero_end_m: 0.18
+      vy_mid_m: 0.22
+      vy_mid_ratio: 0.625
+      vy_full_m: 0.34
+      low_stance_floor_m: 0.12
+      low_stance_end_m: 0.22
+      low_vx_max: 2.0
+      low_yaw_max: 0.9
+"#
+        } else {
+            ""
+        };
+        let yaml = format!(
+            r#"
+schema_version: 2
+name: {name}
+kind: locomotion
+model:
+  file: "mock.onnx"
+  step_dt_s: 0.02
+kinematics:
+  standing_pose: [-0.12, -0.93, 1.96, 0.12, 0.93, -1.96, 0.12, 0.93, -1.96, -0.12, -0.93, 1.96, 0.0, 0.0, 0.0, 0.0]
+  sitting_pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  stand_up_counts: 20
+  sit_down_counts: 20
+inputs:
+  - tensor: obs
+    history:
+      length: 1
+    terms:
+      - source: body_height_cmd
+outputs:
+  action_tensor: actions
+action_decode:
+  scale_per_group: [0.125, 0.25, 0.25, 5.0]
+gains:
+  kp: [90.0, 90.0, 90.0, 90.0, 90.0, 90.0, 90.0, 90.0, 90.0, 90.0, 90.0, 90.0, 0.0, 0.0, 0.0, 0.0]
+  kd: [6.93, 6.93, 6.93, 6.93, 6.93, 6.93, 6.93, 6.93, 6.93, 6.93, 6.93, 6.93, 1.0, 1.0, 1.0, 1.0]
+  stand_kp: [200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 0.0, 0.0, 0.0, 0.0]
+  stand_kd: [8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 5.0, 5.0, 5.0, 5.0]
+command_limits:
+  vx_max: 2.5
+  vy_max: {vy_max}
+  yaw_max: 1.5
+  forward_min: 0.0
+  lateral_min: 0.0
+  yaw_min: 0.0
+capabilities:
+  body_height:
+    default_m: 0.46
+    min_m: 0.08
+    max_m: 0.52
+{dock_line}    rate_mps: 0.15
+    handover_frames: 10
+{env_block}"#
+        );
+        LoadedPolicyPackage::load_and_verify(
+            &yaml,
+            b"mock-onnx-bytes",
+            None,
+            Some(Box::new(AnalyticalMockBackend::default())),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn policy_vy_zero_and_height_velocity_envelope_staged_caps() {
+        // 1. P0-1: vy_max == 0.0 must validate cleanly (while negative vy_max still fails).
+        let zero_vy_pkg = make_mock_bodyheight_pkg("bh_zero_vy", 0.0, Some(0.46), false);
+        assert_eq!(zero_vy_pkg.graph.manifest().command_limits.vy_max, 0.0);
+        assert_eq!(doso_hal::shape_signed_command(0.9, 0.10, 0.30, 0.0), 0.0);
+
+        // 2. P1-5: height-staged velocity envelope clamps slammed vy=0 and tapers vx/yaw smoothly.
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine
+            .register_policy(
+                make_mock_bodyheight_pkg("bh_v040", 0.80, Some(0.46), true),
+                Some("height"),
+            )
+            .unwrap();
+        engine.switch_profile("height").unwrap();
+        engine.enable_motors().unwrap();
+        let mut now_us = 20_000u64;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 52.0, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.fsm = FsmState::Standing;
+        engine.height.clear_handover();
+
+        // At 0.46 m (dock): full vx=2.5, vy=0.80, yaw=1.5 unlocked.
+        let snap_hi = engine.speed_limit_snapshot();
+        assert!((snap_hi.effective_vx_max - 2.5).abs() < 1e-6);
+        assert!((snap_hi.effective_vy_max - 0.80).abs() < 1e-6);
+        assert!((snap_hi.effective_yaw_max - 1.5).abs() < 1e-6);
+
+        // At 0.22 m (current & est >= 0.22): vy capped to 0.50 m/s.
+        engine.height.current_m = 0.22;
+        engine.height.target_m = 0.22;
+        let snap_22 = engine.speed_limit_snapshot();
+        assert!((snap_22.effective_vy_max - 0.50).abs() < 1e-6);
+
+        // At 0.20 m: vy capped to 0.25 m/s.
+        engine.height.current_m = 0.20;
+        let snap_20 = engine.speed_limit_snapshot();
+        assert!((snap_20.effective_vy_max - 0.25).abs() < 1e-6);
+
+        // At 0.18 m and 0.08 m: vy strictly 0.0; at 0.08 m vx=2.0, yaw=0.9.
+        engine.height.current_m = 0.18;
+        assert_eq!(engine.speed_limit_snapshot().effective_vy_max, 0.0);
+        engine.height.current_m = 0.08;
+        let snap_08 = engine.speed_limit_snapshot();
+        assert_eq!(snap_08.effective_vy_max, 0.0);
+        assert!((snap_08.effective_vx_max - 2.0).abs() < 1e-6);
+        assert!((snap_08.effective_yaw_max - 0.9).abs() < 1e-6);
+
+        // Dynamic protection while walking: start strafing at 0.46 m then drop commanded height to 0.14 m.
+        engine.height.current_m = 0.46;
+        engine.height.target_m = 0.46;
+        engine
+            .set_walk_velocity(doso_core::WalkCommand {
+                vx: 2.4,
+                vy: 0.75,
+                yaw: 1.4,
+            })
+            .unwrap();
+        assert!((engine.walk_command().vy - 0.75).abs() < 1e-6);
+        engine.height.current_m = 0.12;
+        engine.height.target_m = 0.12;
+        now_us += 20_000;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 52.0, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        assert!(
+            engine.ramped_walk_cmd.vy.abs() < 0.70,
+            "lowering to 0.12 m must actively ramp down lateral vy, got {}",
+            engine.ramped_walk_cmd.vy
+        );
+    }
+
+    #[test]
+    fn fk_height_estimation_and_decoupled_dock_height_0_46_vs_0_52() {
+        use crate::stance_transition::{estimate_body_height_m, X_HEIGHT, X_POSE, X_SIT_POSE};
+
+        // 1. Exact FK estimate at canonical X_POSE matches X_HEIGHT = 0.4606 m within 5 mm.
+        let h_stand = estimate_body_height_m(&X_POSE, [0.0, 0.0, -1.0]).unwrap();
+        assert!(
+            (h_stand - X_HEIGHT).abs() < 0.005,
+            "X_POSE FK height {h_stand:.4} m must match X_HEIGHT {X_HEIGHT:.4} m"
+        );
+        // 2. Diagonal swing (2 legs lifted by 0.8 rad calf flex) keeps planted stance estimate.
+        let mut q_trot = X_POSE;
+        q_trot[2] -= 0.8; // FR lifted
+        q_trot[11] -= 0.8; // RL lifted
+        let h_trot = estimate_body_height_m(&q_trot, [0.0, 0.0, -1.0]).unwrap();
+        assert!(
+            (h_trot - h_stand).abs() < 0.005,
+            "2-leg swing must not drag FK height estimate down: {h_trot:.4} vs {h_stand:.4}"
+        );
+        // 3. Folded sit pose reports low height (< 0.16 m).
+        let h_sit = estimate_body_height_m(&X_SIT_POSE, [0.0, 0.0, -1.0]).unwrap();
+        assert!(h_sit < 0.16, "X_SIT_POSE FK height should be < 0.16 m, got {h_sit:.4}");
+
+        // 4. P1-6: dock_height_m=0.46 is decoupled from max_m=0.52.
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        engine
+            .register_policy(
+                make_mock_bodyheight_pkg("bh_v040", 0.80, Some(0.46), true),
+                Some("height"),
+            )
+            .unwrap();
+        engine.switch_profile("height").unwrap();
+        let st = engine.body_height_status();
+        assert!((st.dock_height_m - 0.46).abs() < 1e-6);
+        assert!((st.max_height_m - 0.52).abs() < 1e-6);
+        assert!(
+            (st.current_height_m - 0.46).abs() < 1e-6,
+            "Grounded switch to height must anchor to dock_m=0.46, not max_m=0.52"
+        );
+
+        // Standing at stretched 0.52 m and requesting SitDown must dock down to 0.46 m first.
+        engine.enable_motors().unwrap();
+        let now_us = 20_000u64;
+        engine.step_with_inputs(
+            standing_proprio(now_us, 52.0, 30.0),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.fsm = FsmState::Standing;
+        engine.height.anchor_height(0.52);
+        engine.height.clear_handover();
+        engine.sit_down().unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        assert!(
+            (engine.height.target_m - 0.46).abs() < 1e-6,
+            "SitDown from 0.52 m tiptoe must dock to 0.46 m, got {}",
+            engine.height.target_m
+        );
+    }
+
+    #[test]
+    fn height_dock_timeout_aborts_safely_when_physically_obstructed() {
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let stand12: [f64; 12] = std::array::from_fn(|i| STANDING[i]);
+        engine
+            .register_policy(make_mock_locomotion_pkg("mock_flat", &stand12), Some("flat"))
+            .unwrap();
+        engine
+            .register_policy(
+                make_mock_bodyheight_pkg("bh_v040", 0.80, Some(0.46), true),
+                Some("height"),
+            )
+            .unwrap();
+        engine.switch_profile("height").unwrap();
+        engine.enable_motors().unwrap();
+
+        let crouched_proprio = |ts: u64| {
+            let mut p = standing_proprio(ts, 52.0, 30.0);
+            for k in 0..WHEEL_START_INDEX {
+                p.joints[k].q = 0.0; // Physically pinned crouched (~0.10 m)
+            }
+            p
+        };
+
+        let mut now_us = 20_000u64;
+        engine.step_with_inputs(
+            crouched_proprio(now_us),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.fsm = FsmState::Standing;
+        engine.height.anchor_height(0.15);
+        engine.height.clear_handover();
+
+        // 1. P0-2 ProfileSwitch timeout while physically pinned crouched -> aborts back to height Standing!
+        engine.switch_profile("flat").unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        for _ in 0..(super::HEIGHT_DOCK_MAX_RISE_TICKS + 5) {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                crouched_proprio(now_us),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+        }
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert_eq!(
+            engine.policies.active_name(),
+            "bh_v040",
+            "obstructed ProfileSwitch must abort instead of snapping to flat"
+        );
+
+        // 2. P0-2 manual SitDown timeout while physically pinned crouched -> aborts back to Standing (no upward snap!).
+        engine.height.anchor_height(0.15);
+        engine.sit_down().unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+        for _ in 0..(super::HEIGHT_DOCK_MAX_RISE_TICKS + 5) {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                crouched_proprio(now_us),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+        }
+        assert_eq!(
+            engine.fsm,
+            FsmState::Standing,
+            "obstructed manual SitDown must abort safely to Standing instead of snapping upward"
+        );
+
+        // 3. P0-2 pending-disable SitDown timeout while physically pinned crouched -> folds directly downward to Grounded!
+        engine.height.anchor_height(0.15);
+        engine.safe_sit_and_disable("obstructed_disable").unwrap();
+        for _ in 0..(super::HEIGHT_DOCK_MAX_RISE_TICKS + 40) {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                crouched_proprio(now_us),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+            if engine.fsm == FsmState::Grounded {
+                break;
+            }
+        }
+        assert_eq!(engine.fsm, FsmState::Grounded);
+        assert!(!engine.safety.motor_output_enabled());
+    }
+
+    #[test]
+    fn sit_down_and_profile_switch_prebrake_on_spot_yaw_and_leg_swing() {
+        let mut engine = standing_engine("thunder_flat_v1_0_0");
+        let stand12: [f64; 12] = std::array::from_fn(|i| STANDING[i]);
+        engine
+            .register_policy(make_mock_locomotion_pkg("mock_other", &stand12), Some("other"))
+            .unwrap();
+        engine.fsm = FsmState::Walking;
+
+        // Wheels stopped (0 rad/s), vx=0, vy=0, but robot is spinning in place (yaw=1.2 rad/s / gyro_z=0.9 rad/s).
+        let mut p_spin = standing_proprio(40_000, 52.0, 30.0);
+        p_spin.imu.gyro_rad_s[2] = 0.90;
+        engine.step_with_inputs(p_spin, doso_core::RemotePadState::default(), 40_000, false);
+        assert!(engine.is_walking_high_speed_for_openloop(&p_spin));
+        assert!(
+            engine.switch_profile("other").is_err(),
+            "profile switch must refuse during spot-yaw spin"
+        );
+
+        // SitDown during spot-yaw spin MUST enter WalkBrakeThen instead of slamming open-loop!
+        engine.sit_down().unwrap();
+        assert!(
+            matches!(
+                engine.transition_task,
+                Some(super::TransitionTask::WalkBrakeThen {
+                    target_after: super::WalkBrakeTarget::SitDown,
+                    ..
+                })
+            ),
+            "SitDown during spot-yaw spin must enter WalkBrakeThen"
+        );
+
+        // Mid-stride leg swing alone (wheels & gyro zero, leg dq = 2.0 rad/s) must not count as settled stationary.
+        let mut p_swing = standing_proprio(60_000, 52.0, 30.0);
+        p_swing.joints[2].dq = 2.0;
+        assert!(!BrainEngine::is_walk_settle_stationary(&p_swing));
+        p_swing.joints[2].dq = 0.2;
+        assert!(BrainEngine::is_walk_settle_stationary(&p_swing));
+    }
+
+    #[test]
+    fn vbus_gated_locomotion_regen_guard_protects_bus_above_59_5v_preserving_leg_kp() {
+        use std::sync::{Arc, Mutex};
+
+        let captured = Arc::new(Mutex::new(doso_core::MitCmd16::default()));
+        let mut engine = BrainEngine::new(
+            Box::new(CaptureHal::new(captured.clone())),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let stand12: [f64; 12] = std::array::from_fn(|i| STANDING[i]);
+        engine
+            .register_policy(
+                make_mock_locomotion_pkg("mock_walk", &stand12),
+                Some("stairs"),
+            )
+            .unwrap();
+        engine.switch_profile("stairs").unwrap();
+        engine.enable_motors().unwrap();
+        engine.tick_200hz(10_000);
+        engine.fsm = FsmState::Walking;
+
+        let mut raw_cmd = doso_core::MitCmd16::default();
+        for (i, &q) in STANDING.iter().enumerate().take(WHEEL_START_INDEX) {
+            raw_cmd.0[i] = doso_core::MitTarget::leg_pd(q, 90.0, 6.93);
+        }
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            raw_cmd.0[w] = doso_core::MitTarget::wheel_vel(0.0, 5.0);
+        }
+
+        // At elevated 61.5 V with heavy wheel braking (38 rad/s -> 0), bus regen must be shed to <= 225 W
+        // while all 12 leg kp gains remain 100% untouched (90.0).
+        let mut p_vbus_hi = standing_proprio(30_000, 61.5, 30.0);
+        for w in WHEEL_START_INDEX..NUM_JOINTS {
+            p_vbus_hi.joints[w].dq = 38.0;
+        }
+        let sent = engine
+            .dispatch_mit_checked(&p_vbus_hi, 30_000, None, &raw_cmd)
+            .unwrap();
+        let (tot_w, max_w) = total_and_max_regen_w(&sent, &p_vbus_hi);
+        assert!(
+            tot_w <= super::WALK_REGEN_HIGH_VBUS_TOTAL_CAP_W + 5.0,
+            "61.5V total regen must be capped <= 220 W, got {tot_w:.1} W"
+        );
+        assert!(
+            max_w <= super::WALK_REGEN_HIGH_VBUS_WHEEL_CAP_W + 5.0,
+            "61.5V per-wheel regen must be capped <= 80 W, got {max_w:.1} W"
+        );
+        for i in 0..WHEEL_START_INDEX {
+            assert_eq!(
+                sent.0[i].kp, 90.0,
+                "leg kp must NEVER be reduced by bus regen guard"
+            );
+        }
+    }
 }

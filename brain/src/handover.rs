@@ -1,6 +1,6 @@
 use anyhow::{bail, Result};
 use doso_core::JointVec16;
-use doso_policy::BodyHeightSpec;
+use doso_policy::{BodyHeightSpec, HeightVelocityEnvelopeSpec};
 
 /// Smoothstep entry blend (`3t^2 - 2t^3`) matching `blendWalkEntryAction` in `behaviour.dart`.
 pub fn blend_walk_entry(
@@ -25,7 +25,12 @@ pub struct BodyHeightController {
     pub target_m: f64,
     pub min_m: f64,
     pub max_m: f64,
+    /// Standard standing dock height decoupled from `max_m` (defaults to `spec.default_m`).
+    pub dock_m: f64,
+    /// Latest FK-estimated physical base height (m) from live leg angles + IMU gravity.
+    pub estimated_m: Option<f64>,
     pub rate_mps: f64,
+    pub velocity_envelope: Option<HeightVelocityEnvelopeSpec>,
     handover_frames: usize,
     handover_progress: usize,
     entry_pose: JointVec16,
@@ -41,7 +46,10 @@ impl Default for BodyHeightController {
             target_m: 0.0,
             min_m: 0.25,
             max_m: 0.50,
+            dock_m: 0.46,
+            estimated_m: None,
             rate_mps: 0.05,
+            velocity_envelope: None,
             handover_frames: 100,
             handover_progress: 100,
             entry_pose: JointVec16::zero(),
@@ -59,7 +67,9 @@ impl BodyHeightController {
                 self.supported = true;
                 self.min_m = s.min_m;
                 self.max_m = s.max_m;
+                self.dock_m = s.resolved_dock_height_m();
                 self.rate_mps = s.rate_mps;
+                self.velocity_envelope = s.velocity_envelope;
                 self.handover_frames = s.handover_frames;
                 if !was_active {
                     self.handover_progress = s.handover_frames;
@@ -75,8 +85,25 @@ impl BodyHeightController {
                 self.supported = false;
                 self.current_m = 0.0;
                 self.target_m = 0.0;
+                self.dock_m = 0.0;
+                self.estimated_m = None;
+                self.velocity_envelope = None;
                 self.handover_progress = self.handover_frames;
             }
+        }
+    }
+
+    pub fn update_estimated_height(&mut self, est_m: Option<f64>) {
+        self.estimated_m = est_m.filter(|v| v.is_finite());
+    }
+
+    /// Conservative operating height used for velocity attenuation: takes the minimum of
+    /// commanded height and physical FK height (when valid) so lowering tapers `vy` proactively
+    /// and rising waits until the legs physically extend.
+    pub fn effective_velocity_height_m(&self) -> f64 {
+        match self.estimated_m {
+            Some(est) if est.is_finite() => self.current_m.min(est),
+            _ => self.current_m,
         }
     }
 
@@ -176,8 +203,10 @@ mod tests {
             default_m: 0.40,
             min_m: 0.25,
             max_m: 0.50,
+            dock_height_m: None,
             rate_mps: 0.1,
             handover_frames: 150,
+            velocity_envelope: None,
         }));
         assert!(!ctrl.is_handover_active());
     }

@@ -41,6 +41,7 @@ impl BrainEngine {
     ) {
         self.process_online_overvoltage_recovery(&mut proprio, now_us);
         self.record_proprio(proprio);
+        self.update_body_height_estimate(&proprio);
         self.maybe_auto_clear_grounded_overvoltage(&proprio, now_us);
         if is_policy_tick {
             self.update_deferred_overvoltage_report(&proprio, now_us);
@@ -1372,7 +1373,11 @@ impl BrainEngine {
             }
         }
 
-        let mut walk_cmd = self.walk_cmd;
+        let mut walk_cmd = if self.height.supported && self.height.velocity_envelope.is_some() {
+            self.clamp_walk_for_mode(self.walk_cmd, self.speed_mode)
+        } else {
+            self.walk_cmd
+        };
         let hs_spec = self.active_handstand_spec();
         if let Some(hs) = hs_spec {
             let lim = self.active_command_limits();

@@ -196,7 +196,7 @@ impl SbusSafetySwitchFilter {
 /// `shapeSignedCommand` in Dart `real_control_dog.dart`.
 /// Inputs outside `[-1, 1]` are saturated before mapping so RT sprint scaling stays within profile bounds.
 pub fn shape_signed_command(raw: f64, deadzone: f64, min_command: f64, max_command: f64) -> f64 {
-    if !raw.is_finite() {
+    if !raw.is_finite() || !max_command.is_finite() || max_command <= 0.0 {
         return 0.0;
     }
     let magnitude = raw.abs().clamp(0.0, 1.0);

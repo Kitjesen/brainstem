@@ -35,7 +35,7 @@ use doso_safety::{SafetyConfig, SafetyGate};
 use crate::gestures::GestureCatalog;
 use crate::handover::BodyHeightController;
 use crate::recovery::{RecoveryRuntime, RecoverySnapshot};
-use crate::stance_transition::is_all_elbow_pose;
+use crate::stance_transition::{estimate_body_height_m, is_all_elbow_pose};
 use types::*;
 
 /// Complete, decoupled deterministic Brainstem control engine!
@@ -365,8 +365,37 @@ impl BrainEngine {
             target_height_m: self.height.target_m,
             min_height_m: self.height.min_m,
             max_height_m: self.height.max_m,
+            dock_height_m: self.height.dock_m,
+            estimated_height_m: self.height.estimated_m,
             rate_mps: self.height.rate_mps,
         }
+    }
+
+    pub(super) fn update_body_height_estimate(&mut self, proprio: &ProprioFrame) {
+        if !self.height.supported {
+            self.height.update_estimated_height(None);
+            return;
+        }
+        let legs_ok = proprio.imu.online
+            && proprio.joints[..WHEEL_START_INDEX]
+                .iter()
+                .all(|j| j.online && j.q.is_finite());
+        if !legs_ok {
+            self.height.update_estimated_height(None);
+            return;
+        }
+        let q12: [f64; 12] = std::array::from_fn(|k| proprio.joints[k].q);
+        let est = estimate_body_height_m(&q12, proprio.imu.projected_gravity);
+        self.height.update_estimated_height(est);
+    }
+
+    pub(super) fn is_height_physically_at_dock(&self, dock_h: f64) -> bool {
+        if !self.has_proprio {
+            return true;
+        }
+        self.height
+            .estimated_m
+            .is_some_and(|est| (est - dock_h).abs() <= HEIGHT_DOCK_ACTUAL_TOL_M)
     }
 
     pub fn set_body_height(&mut self, height_m: f64) -> Result<BodyHeightState> {
@@ -388,6 +417,7 @@ impl BrainEngine {
         }
         self.height
             .set_target(height_m, self.fsm == FsmState::Grounded)?;
+        self.walk_cmd = self.clamp_walk_for_mode(self.walk_cmd, self.speed_mode);
         Ok(self.body_height_status())
     }
 

@@ -26,6 +26,7 @@ pub(super) const PENDING_DISABLE_SLOPE_SETTLE_US: u64 = 500_000; // allow settle
 
 /// Walking -> StandUp settle thresholds (crisp response without sluggish over-waiting).
 pub(super) const STAND_UP_SETTLE_WHEEL_MAX_RAD_S: f64 = 1.5;
+pub(super) const STAND_UP_SETTLE_LEG_MAX_RAD_S: f64 = 1.2;
 pub(super) const STAND_UP_SETTLE_GYRO_MAX_RAD_S: f64 = 0.35;
 pub(super) const STAND_UP_SETTLE_REQUIRED_TICKS: usize = 5; // 100ms @ 50Hz
 pub(super) const STAND_UP_SETTLE_TIMEOUT_TICKS: usize = 50; // 1.0s @ 50Hz
@@ -65,6 +66,18 @@ pub(super) const OV_ONLINE_REGEN_RELIEF_US: u64 = 400_000;
 pub(super) const OV_ONLINE_VBUS_HIGH_RATE_US: u64 = 600_000;
 pub(super) const OV_REGEN_RELIEF_TOTAL_W: f64 = 350.0;
 pub(super) const OV_REGEN_RELIEF_PER_WHEEL_W: f64 = 120.0;
+/// Continuous Vbus-gated DC-bus regenerative braking guard for Walking & BodyHeight paths.
+/// Preserves 100% full braking authority at normal 14S battery voltages (<= 58.8 V), then
+/// proactively sheds excess wheel regen as Vbus climbs past 59.5 V toward the 63 V OV trip.
+pub(super) const WALK_REGEN_VBUS_TRIGGER_V: f32 = 59.5;
+pub(super) const WALK_REGEN_VBUS_HIGH_RATE_V: f32 = 60.0;
+pub(super) const WALK_REGEN_VBUS_FULL_V: f32 = 61.5;
+pub(super) const WALK_REGEN_TRIGGER_TOTAL_CAP_W: f64 = 600.0;
+pub(super) const WALK_REGEN_TRIGGER_WHEEL_CAP_W: f64 = 200.0;
+pub(super) const WALK_REGEN_HIGH_VBUS_TOTAL_CAP_W: f64 = 220.0;
+pub(super) const WALK_REGEN_HIGH_VBUS_WHEEL_CAP_W: f64 = 80.0;
+pub(super) const WALK_REGEN_LEG_JOINT_TRIGGER_W: f64 = 60.0;
+pub(super) const WALK_REGEN_LEG_KD_FLOOR_SCALE: f64 = 0.55;
 pub(super) const OV_DEFERRED_STABLE_TICKS_REQUIRED: u32 = 25; // 0.5s @ 50Hz
 pub(super) const OV_DEFERRED_STABLE_UPRIGHT_COS: f64 = 0.92;
 pub(super) const OV_DEFERRED_STABLE_WHEEL_MAX_RAD_S: f64 = 0.60;
@@ -100,6 +113,9 @@ pub(super) const WALK_YAW_ACCEL_MAX_RPS2: f64 = 7.0;
 pub(super) const WALK_YAW_LOW_SPEED_INSTANT_RPS: f64 = 0.40;
 pub(super) const WALK_BRAKE_BEFORE_OPENLOOP_WHEEL_MAX_RAD_S: f64 = 4.0;
 pub(super) const WALK_BRAKE_BEFORE_OPENLOOP_CMD_MPS: f64 = 0.50;
+pub(super) const WALK_BRAKE_BEFORE_OPENLOOP_YAW_CMD_RPS: f64 = 0.45;
+pub(super) const WALK_BRAKE_BEFORE_OPENLOOP_GYRO_Z_RAD_S: f64 = 0.45;
+pub(super) const WALK_BRAKE_BEFORE_OPENLOOP_LEG_MAX_RAD_S: f64 = 2.50;
 pub(super) const WALK_BRAKE_MAX_TICKS: usize = 75; // 1.5s @ 50Hz
 pub(super) const WALK_HIGH_SPEED_VBUS_WHEEL_RAD_S: f64 = 18.0;
 
@@ -281,6 +297,7 @@ pub(super) const PROFILE_SWITCH_BLEND_FRAMES: usize = 12; // 0.24s smoothstep (p
 pub(super) const WALK_ENTRY_BLEND_FRAMES: usize = 5; // 0.10s smoothstep walk-entry blend
 pub(super) const HEIGHT_DOCK_RISE_RATE_MPS: f64 = 0.15; // Smooth rise to standard standing height
 pub(super) const HEIGHT_DOCK_TOL_M: f64 = 0.015; // Within 1.5 cm of standard height counts as docked
+pub(super) const HEIGHT_DOCK_ACTUAL_TOL_M: f64 = 0.065; // Real FK arrival tolerance before open-loop dock/SitDown
 pub(super) const HEIGHT_DOCK_SETTLE_TICKS: usize = 8; // 160ms settle at dock height before gain blend
 pub(super) const HEIGHT_DOCK_MAX_RISE_TICKS: usize = 250; // 5.0s cap for height rise phase
 pub(super) const HEIGHT_SIT_STAND_BLEND_COUNTS: usize = 35; // 0.7s blend into standard Standing before SitDown
@@ -374,6 +391,8 @@ pub struct BodyHeightState {
     pub target_height_m: f64,
     pub min_height_m: f64,
     pub max_height_m: f64,
+    pub dock_height_m: f64,
+    pub estimated_height_m: Option<f64>,
     pub rate_mps: f64,
 }
 

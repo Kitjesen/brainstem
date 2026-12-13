@@ -132,7 +132,7 @@ impl BrainEngine {
                 self.jump_armed_until_us = 0;
                 let active = self.policies.switch_active(&resolved)?;
                 self.sync_height_spec();
-                self.height.anchor_height(self.height.max_m);
+                self.height.anchor_height(self.height.dock_m);
                 self.height.clear_handover();
                 if let Some(pkg) = self.policies.active() {
                     self.gestures
@@ -225,7 +225,7 @@ impl BrainEngine {
             let anchor = if prev_height_supported {
                 prev_h.clamp(self.height.min_m, self.height.max_m)
             } else {
-                self.height.max_m
+                self.height.dock_m
             };
             self.height.anchor_height(anchor);
             self.height.start_handover(entry_pose, entry_kp, entry_kd);
@@ -245,10 +245,11 @@ impl BrainEngine {
 
         // Settling walk or height -> non-height: settle and/or rise to dock height first if needed,
         // then either 4W StanceFlip or 0.8s blend (or height handover if height->height after settling).
+        let dock_height_m = self.height.dock_m;
         let need_rise = !target_has_height
             && self.height.supported
-            && self.height.current_m < self.height.max_m - HEIGHT_DOCK_TOL_M;
-        let dock_height_m = self.height.max_m;
+            && ((self.height.current_m - dock_height_m).abs() > HEIGHT_DOCK_TOL_M
+                || !self.is_height_physically_at_dock(dock_height_m));
         self.walk_cmd = WalkCommand::default();
         if need_settle || need_rise {
             self.fsm = FsmState::Transitioning;

@@ -316,12 +316,19 @@ impl BrainEngine {
         handstand_active: bool,
     ) -> (f64, f64, f64) {
         let scale = self.speed_scale.clamp(MIN_SPEED_SCALE, MAX_SPEED_SCALE);
-        let (raw_vx_base, vy_base, _) = lim.effective_limits(mode == SpeedMode::High);
-        let vx_base = if mode == SpeedMode::Normal && self.active_policy_is_stairs() {
+        let (raw_vx_base, mut vy_base, _) = lim.effective_limits(mode == SpeedMode::High);
+        let mut vx_base = if mode == SpeedMode::Normal && self.active_policy_is_stairs() {
             raw_vx_base.min(STAIRS_NORMAL_VX_HARD_CAP_MPS)
         } else {
             raw_vx_base
         };
+        if self.height.supported {
+            if let Some(env) = self.height.velocity_envelope {
+                let h = self.height.effective_velocity_height_m();
+                vx_base = env.vx_cap_at_height(h, vx_base);
+                vy_base = env.vy_cap_at_height(h, vy_base);
+            }
+        }
         let yaw_max = self.effective_yaw_limit(lim, mode, handstand_active);
         (vx_base * scale, vy_base * scale, yaw_max)
     }
@@ -333,11 +340,17 @@ impl BrainEngine {
     ) -> f64 {
         let scale = self.speed_scale.clamp(MIN_SPEED_SCALE, MAX_SPEED_SCALE);
         let raw_rev = lim.effective_vx_reverse_max(mode == SpeedMode::High);
-        let rev_base = if mode == SpeedMode::Normal && self.active_policy_is_stairs() {
+        let mut rev_base = if mode == SpeedMode::Normal && self.active_policy_is_stairs() {
             raw_rev.min(STAIRS_NORMAL_VX_REV_HARD_CAP_MPS)
         } else {
             raw_rev
         };
+        if self.height.supported {
+            if let Some(env) = self.height.velocity_envelope {
+                let h = self.height.effective_velocity_height_m();
+                rev_base = env.vx_cap_at_height(h, rev_base);
+            }
+        }
         rev_base * scale
     }
 
@@ -349,7 +362,7 @@ impl BrainEngine {
     ) -> f64 {
         let scale = self.speed_scale.clamp(MIN_SPEED_SCALE, MAX_SPEED_SCALE);
         let (_, _, base) = lim.effective_limits(mode == SpeedMode::High);
-        let unscaled = if !handstand_active {
+        let mut unscaled = if !handstand_active {
             base
         } else if let Some(hs) = self.active_handstand_spec() {
             if let Some(explicit) = hs.handstand_yaw_max {
@@ -367,6 +380,12 @@ impl BrainEngine {
         } else {
             base
         };
+        if self.height.supported && !handstand_active {
+            if let Some(env) = self.height.velocity_envelope {
+                let h = self.height.effective_velocity_height_m();
+                unscaled = env.yaw_cap_at_height(h, unscaled);
+            }
+        }
         unscaled * scale
     }
 

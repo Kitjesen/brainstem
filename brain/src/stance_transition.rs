@@ -49,6 +49,7 @@ pub const Q_MAX: [f64; 12] = [
 
 pub const WHEEL_FWD_SIGN: [f64; 4] = [1.0, -1.0, 1.0, -1.0];
 pub const WHEEL_RADIUS: f64 = 0.10;
+pub const WHEEL_HALF_WIDTH: f64 = 0.024;
 pub const WHEEL_VEL_LIMIT: f64 = 37.69;
 pub const GRAVITY: f64 = 9.81;
 
@@ -391,6 +392,48 @@ fn leg_chain(leg_idx: usize, q3: [f64; 3]) -> LegChain {
 
 pub fn fk_leg(leg_idx: usize, q3: [f64; 3]) -> [f64; 3] {
     leg_chain(leg_idx, q3).p_foot
+}
+
+/// Estimates vertical base height above wheel-ground contact (m) from 12-DoF leg joint angles
+/// and IMU `projected_gravity` (`g_body`, downward unit vector in base frame).
+///
+/// Uses the mean of the 2 lowest (most ground-bearing) wheels so diagonal trotting swing legs
+/// do not falsely drag the height estimate downward, while physically stalled/crouched legs
+/// accurately report low clearance. Returns `None` if inputs are non-finite or the robot is
+/// tilted past ~70 deg (`u_up.z <= 0.35`).
+pub fn estimate_body_height_m(q12: &[f64; 12], projected_gravity: [f64; 3]) -> Option<f64> {
+    if !q12.iter().all(|v| v.is_finite()) || !projected_gravity.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let g_norm = (projected_gravity[0] * projected_gravity[0]
+        + projected_gravity[1] * projected_gravity[1]
+        + projected_gravity[2] * projected_gravity[2])
+        .sqrt();
+    if g_norm < 1e-3 {
+        return None;
+    }
+    let u_up = [
+        -projected_gravity[0] / g_norm,
+        -projected_gravity[1] / g_norm,
+        -projected_gravity[2] / g_norm,
+    ];
+    if u_up[2] <= 0.35 {
+        return None;
+    }
+    let mut h_legs = [0.0_f64; 4];
+    for (i, h_slot) in h_legs.iter_mut().enumerate() {
+        let g = &LEG_GEOM[i];
+        let q3 = [q12[3 * i], q12[3 * i + 1], q12[3 * i + 2]];
+        let ch = leg_chain(i, q3);
+        let r1 = rot_axis(g.a_hip, q3[0]);
+        let wheel_axis = mat_vec(&r1, [0.0, 1.0, 0.0]);
+        let cos_axis = vdot(wheel_axis, u_up).abs().min(1.0);
+        let sin_axis = (1.0 - cos_axis * cos_axis).sqrt();
+        let r_contact = WHEEL_RADIUS * sin_axis + WHEEL_HALF_WIDTH * cos_axis;
+        *h_slot = -vdot(ch.p_foot, u_up) + r_contact;
+    }
+    h_legs.sort_by(f64::total_cmp);
+    Some(0.5 * (h_legs[2] + h_legs[3]))
 }
 
 /// Analytical 3x3 foot position Jacobian `J[row][col]` for one leg in body frame.

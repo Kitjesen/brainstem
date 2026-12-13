@@ -711,7 +711,8 @@ impl BrainEngine {
             reasons.push("broadjump_active".to_string());
         }
         if self.height.supported
-            && (self.height.current_m < self.height.max_m - 0.05
+            && ((self.height.current_m - self.height.dock_m).abs() > 0.05
+                || !self.is_height_physically_at_dock(self.height.dock_m)
                 || self.height.is_handover_active())
         {
             reasons.push("height_not_at_standing_max".to_string());
