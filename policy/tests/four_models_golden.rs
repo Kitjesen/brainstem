@@ -20,7 +20,6 @@ fn all_four_real_onnx_models_match_dart_brainstem_goldens_to_1e_5() {
         "thunder_platform_v2_8_0",
         "thunder_handstand_v3_0_0",
         "thunder_broadjump_v0_0_19",
-        "thunder_runjump_v0_0_19",
         "thunder_elbow_v0_6_5",
         "thunder_height_v1_0_0",
         "thunder_backflip_v5_1_0",

@@ -44,7 +44,7 @@ brainstem/
 | `platform` | `thunder_platform_v2_8_0` | `0.2–1.2 m` 高台攀爬与下台（`v0.4.6 m2001`） |
 | `handstand` | `thunder_handstand_v3_0_0` | 倒立与旋转 |
 | `broadjump` | `thunder_broadjump_v0_0_19` | 原地 360° 摇杆定向跳（30 A / 900 W） |
-| `runjump` | `thunder_runjump_v0_0_19` | `0–2.2 m/s` 边跑边跳（30 A / 900 W） |
+| `runjump` | *(已下线，待 `v0.0.20` 重训)* | `thunder_runjump_v0_0_19` 因落地后姿态锁定失控已移除，详见 [失败记录池 FC-2026-12-13-001](docs/failure_pool/FC-2026-12-13-001_thunder_runjump_v0_0_19_post_jump_lockin.md) |
 | `elbow` | `thunder_elbow_v0_6_5` | 全肘姿（`>>`）0.43 m 全地形盲走（`v0.6.5 m1501`） |
 | `height` | `thunder_height_v1_0_0` | 站高无级调节（`0.15–0.44057 m`） |
 | `backflip` | `thunder_backflip_v5_1_0` | 原地后空翻（宽落地修复版） |

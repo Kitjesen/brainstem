@@ -15,8 +15,12 @@ use tracing::{info, warn};
 use crate::hot_deploy::{PersistedSlotBindings, SLOT_BINDINGS_FILE};
 
 /// Preloads the 10 active Thunder policy packages (`flat`, `stairs`, `platform`, `handstand`,
-/// `broadjump`, `runjump`, `elbow`, `height`, `backflip`, `recovery`), persisted slot-referenced
+/// `broadjump`, `elbow`, `height`, `backflip`, `posture`, `recovery`), persisted slot-referenced
 /// hot-deploy packages found in `packages_dir`, and restores persisted slot bindings (if `.doso_slots.json` is present).
+///
+/// Note: `runjump` (`thunder_runjump_v0_0_19`) was removed due to post-jump lock-in runaway
+/// (see `docs/failure_pool/FC-2026-12-13-001_thunder_runjump_v0_0_19_post_jump_lockin.md`)
+/// and will be re-bound once `v0.0.20` passes the closed-loop regression gate.
 pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result<()> {
     let slots_file = packages_dir.join(SLOT_BINDINGS_FILE);
     let saved_bindings: Option<PersistedSlotBindings> = if slots_file.is_file() {
@@ -51,7 +55,6 @@ pub fn preload_packages(engine: &mut BrainEngine, packages_dir: &Path) -> Result
         ("thunder_platform_v2_8_0", Some("platform")),
         ("thunder_handstand_v3_0_0", Some("handstand")),
         ("thunder_broadjump_v0_0_19", Some("broadjump")),
-        ("thunder_runjump_v0_0_19", Some("runjump")),
         ("thunder_elbow_v0_6_5", Some("elbow")),
         ("thunder_height_v1_0_0", Some("height")),
         ("thunder_backflip_v5_1_0", Some("backflip")),
@@ -304,7 +307,6 @@ mod tests {
             ("platform", "thunder_platform_v2_8_0"),
             ("handstand", "thunder_handstand_v3_0_0"),
             ("broadjump", "thunder_broadjump_v0_0_19"),
-            ("runjump", "thunder_runjump_v0_0_19"),
             ("elbow", "thunder_elbow_v0_6_5"),
             ("height", "thunder_height_v1_0_0"),
             ("backflip", "thunder_backflip_v5_1_0"),

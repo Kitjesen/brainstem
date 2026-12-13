@@ -2616,8 +2616,6 @@ capabilities:
             LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_height_v1_0_0")).unwrap();
         let pkg_bj =
             LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_broadjump_v0_0_19")).unwrap();
-        let pkg_rj =
-            LoadedPolicyPackage::load_from_dir(pkg_dir.join("thunder_runjump_v0_0_19")).unwrap();
 
         let mut engine = BrainEngine::new(
             Box::new(BenchNullHal::new(true)),
@@ -2629,7 +2627,6 @@ capabilities:
         engine.register_policy(pkg_v8b, Some("stairs")).unwrap();
         engine.register_policy(pkg_height, Some("height")).unwrap();
         engine.register_policy(pkg_bj, Some("broadjump")).unwrap();
-        engine.register_policy(pkg_rj, Some("runjump")).unwrap();
         engine.switch_profile("stairs").unwrap();
         engine.enable_motors().unwrap();
         engine.stand_up().unwrap();
@@ -2700,7 +2697,7 @@ capabilities:
         assert!((engine.walk_command().vy + 0.6).abs() < 1e-6);
         assert!((engine.walk_command().yaw - 1.0).abs() < 1e-6);
 
-        // Zero sticks and step stationary frames before switching to broadjump / runjump
+        // Zero sticks and step stationary frames before switching to broadjump
         yz.left_stick = [0.0, 0.0];
         yz.right_stick = [0.0, 0.0];
         for _ in 0..20 {
@@ -2709,7 +2706,7 @@ capabilities:
             engine.step_with_inputs(standing_proprio(now_us, 50.4, 30.0), sw.pad, now_us, true);
         }
 
-        for (slot, exp_vx) in [("broadjump", 0.66_f64), ("runjump", 2.2_f64)] {
+        for (slot, exp_vx) in [("broadjump", 0.66_f64)] {
             engine.switch_profile(slot).unwrap();
             for _ in 0..100 {
                 now_us += 20_000;
@@ -6831,7 +6828,6 @@ command_limits:
             ("thunder_elbow_v0_6_5", "elbow", (1.0, 0.6, 1.0), (2.2, 1.0, 1.7)),
             ("thunder_platform_v2_8_0", "platform", (1.0, 0.5, 0.9), (1.8, 0.5, 0.9)),
             ("thunder_height_v1_0_0", "height", (1.0, 0.6, 1.0), (1.5, 0.6, 1.0)),
-            ("thunder_runjump_v0_0_19", "runjump", (1.0, 0.4, 1.0), (2.2, 0.4, 1.0)),
             ("thunder_handstand_v3_0_0", "handstand", (1.0, 0.5, 9.5), (1.2, 0.5, 9.5)),
             ("thunder_flat_v1_0_0", "flat", (1.0, 1.0, 1.0), (2.5, 1.0, 1.0)),
             ("thunder_broadjump_v0_0_19", "broadjump", (0.66, 0.4, 1.0), (0.66, 0.4, 1.0)),

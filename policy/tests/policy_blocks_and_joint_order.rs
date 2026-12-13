@@ -605,11 +605,11 @@ fn thunder_jump_and_runjump_v019_packages_pass_rust_ort_and_golden_gate() {
         .map(|p| p.join("reinfore").join("deploy_packages"))
         .unwrap_or_default();
 
-    // Bundled canonical v0.0.19 packages MUST exist and pass Rust ORT + Golden Gate.
-    for (dir_name, expect_rolling, expect_max_dx) in [
-        ("thunder_broadjump_v0_0_19", false, 0.66_f64),
-        ("thunder_runjump_v0_0_19", true, 2.2_f64),
-    ] {
+    // Bundled canonical v0.0.19 broadjump package MUST exist and pass Rust ORT + Golden Gate.
+    // (`thunder_runjump_v0_0_19` was removed per docs/failure_pool/FC-2026-12-13-001.)
+    for (dir_name, expect_rolling, expect_max_dx) in
+        [("thunder_broadjump_v0_0_19", false, 0.66_f64)]
+    {
         let pkg_dir = bundled_root.join(dir_name);
         let pkg = LoadedPolicyPackage::load_from_dir(&pkg_dir)
             .unwrap_or_else(|e| panic!("bundled {dir_name} failed Rust ORT / Golden gate: {e:#}"));
