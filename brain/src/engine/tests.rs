@@ -2636,7 +2636,7 @@ capabilities:
         let mut now_us = drive_to_completion(&mut engine, 20_000, 200);
         assert_eq!(engine.fsm, FsmState::Standing);
 
-        // Enable global SpeedMode::High and verify stairs stays strictly within (3.8, 1.0, 1.7)
+        // Enable global SpeedMode::High and verify stairs stays strictly within (2.0, 1.0, 1.7)
         engine.set_speed_mode(super::SpeedMode::High);
         assert_eq!(engine.speed_mode(), super::SpeedMode::High);
         engine
@@ -2646,7 +2646,7 @@ capabilities:
                 yaw: 2.5,
             })
             .unwrap();
-        assert!((engine.walk_command().vx - 3.8).abs() < 1e-6);
+        assert!((engine.walk_command().vx - 2.0).abs() < 1e-6);
         assert!((engine.walk_command().vy + 1.0).abs() < 1e-6);
         assert!((engine.walk_command().yaw - 1.7).abs() < 1e-6);
 
@@ -6827,7 +6827,7 @@ command_limits:
     fn all_locomotion_policies_split_normal_vs_high_and_global_speed_scale_caps_every_input() {
         let pkg_dir = repo_root().join("models").join("packages");
         let cases: &[(&str, &str, (f64, f64, f64), (f64, f64, f64))] = &[
-            ("thunder_stairs_v0_0_13", "stairs", (1.0, 0.6, 1.0), (3.8, 1.0, 1.7)),
+            ("thunder_stairs_v0_0_13", "stairs", (1.0, 0.6, 1.0), (2.0, 1.0, 1.7)),
             ("thunder_elbow_v0_6_5", "elbow", (1.0, 0.6, 1.0), (2.2, 1.0, 1.7)),
             ("thunder_platform_v2_8_0", "platform", (1.0, 0.5, 0.9), (1.8, 0.5, 0.9)),
             ("thunder_height_v1_0_0", "height", (1.0, 0.6, 1.0), (1.5, 0.6, 1.0)),
@@ -6881,7 +6881,7 @@ command_limits:
         assert_eq!(snap0.mode, super::SpeedMode::Normal);
         assert!((snap0.scale - 1.0).abs() < 1e-6);
         assert!((snap0.normal_vx_max - 1.0).abs() < 1e-6);
-        assert!((snap0.high_vx_max - 3.8).abs() < 1e-6);
+        assert!((snap0.high_vx_max - 2.0).abs() < 1e-6);
         assert!((snap0.effective_vx_max - 1.0).abs() < 1e-6);
 
         let mut machine = doso_hal::YunZhuoModeStateMachine::new();
@@ -6933,16 +6933,16 @@ command_limits:
         assert!((engine.walk_command().vy + 0.30).abs() < 1e-6);
         assert!((engine.walk_command().yaw - 0.50).abs() < 1e-6);
 
-        // 4. Switching to High @ 50% gives exactly 50% of High limits: (1.90, 0.50, 0.85).
+        // 4. Switching to High @ 50% gives exactly 50% of High limits: (1.00, 0.50, 0.85).
         engine.set_speed_mode(super::SpeedMode::High);
         let snap_high_50 = engine.speed_limit_snapshot();
-        assert!((snap_high_50.effective_vx_max - 1.90).abs() < 1e-6);
+        assert!((snap_high_50.effective_vx_max - 1.00).abs() < 1e-6);
         assert!((snap_high_50.effective_vy_max - 0.50).abs() < 1e-6);
         assert!((snap_high_50.effective_yaw_max - 0.85).abs() < 1e-6);
         now_us += 20_000;
         let s3 = machine.update(&yz, now_us);
         engine.step_with_inputs(standing_proprio(now_us, 50.4, 30.0), s3.pad, now_us, true);
-        assert!((engine.walk_command().vx - 1.90).abs() < 1e-6);
+        assert!((engine.walk_command().vx - 1.00).abs() < 1e-6);
         assert!((engine.walk_command().vy - 0.50).abs() < 1e-6);
         assert!((engine.walk_command().yaw - 0.85).abs() < 1e-6);
 
@@ -8206,7 +8206,7 @@ capabilities:
         // Verify packaged thunder_stairs_v0_0_13 dual-speed limits directly.
         let snap = engine.speed_limit_snapshot();
         assert!((snap.normal_vx_max - 1.0).abs() < 1e-6);
-        assert!((snap.high_vx_max - 3.8).abs() < 1e-6);
+        assert!((snap.high_vx_max - 2.0).abs() < 1e-6);
         assert!((snap.effective_vx_max - 1.0).abs() < 1e-6);
 
         engine.set_speed_mode(SpeedMode::Normal);
@@ -8232,6 +8232,31 @@ capabilities:
         assert!(
             (engine.walk_command().vx - (-0.75)).abs() < 1e-6,
             "stairs Normal reverse must cap at -0.75 m/s, got {}",
+            engine.walk_command().vx
+        );
+        engine.set_speed_mode(SpeedMode::High);
+        engine
+            .set_walk_velocity(WalkCommand {
+                vx: 3.5,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        assert!(
+            (engine.walk_command().vx - 2.0).abs() < 1e-6,
+            "stairs High forward must cap at 2.0 m/s, got {}",
+            engine.walk_command().vx
+        );
+        engine
+            .set_walk_velocity(WalkCommand {
+                vx: -3.5,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        assert!(
+            (engine.walk_command().vx - (-1.5)).abs() < 1e-6,
+            "stairs High reverse must cap at -1.5 m/s, got {}",
             engine.walk_command().vx
         );
 
@@ -8295,7 +8320,7 @@ command_limits:
         let legacy_snap = engine.speed_limit_snapshot();
         assert!((legacy_snap.normal_vx_max - 1.0).abs() < 1e-6);
         assert!((legacy_snap.effective_vx_max - 1.0).abs() < 1e-6);
-        assert!((legacy_snap.high_vx_max - 3.8).abs() < 1e-6);
+        assert!((legacy_snap.high_vx_max - 2.0).abs() < 1e-6);
 
         engine
             .set_walk_velocity(WalkCommand {
@@ -8314,7 +8339,7 @@ command_limits:
             .unwrap();
         assert!((engine.walk_command().vx - (-0.75)).abs() < 1e-6);
 
-        // High speed mode preserves 3.8 m/s capability.
+        // High speed mode is also firmware-capped at 2.0/-1.5 m/s on legacy stairs packages.
         engine.set_speed_mode(SpeedMode::High);
         engine
             .set_walk_velocity(WalkCommand {
@@ -8323,7 +8348,15 @@ command_limits:
                 yaw: 0.0,
             })
             .unwrap();
-        assert!((engine.walk_command().vx - 3.8).abs() < 1e-6);
+        assert!((engine.walk_command().vx - 2.0).abs() < 1e-6);
+        engine
+            .set_walk_velocity(WalkCommand {
+                vx: -3.5,
+                vy: 0.0,
+                yaw: 0.0,
+            })
+            .unwrap();
+        assert!((engine.walk_command().vx - (-1.5)).abs() < 1e-6);
     }
 
     #[test]

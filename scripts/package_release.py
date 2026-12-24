@@ -155,6 +155,7 @@ def validate_policy_package_safety(pkg_dir: pathlib.Path, raw_yaml: str) -> None
                     pass
     vx_max = limits.get("vx_max")
     high_vx_max = limits.get("high_vx_max")
+    high_vx_reverse_max = limits.get("high_vx_reverse_max")
     if vx_max is None or vx_max > 1.0 + 1e-6:
         raise SystemExit(
             f"Refusing to package {pkg_dir.name}: stairs Normal vx_max must be <= 1.0 m/s (got {vx_max!r})"
@@ -162,6 +163,14 @@ def validate_policy_package_safety(pkg_dir: pathlib.Path, raw_yaml: str) -> None
     if high_vx_max is None or high_vx_max < vx_max:
         raise SystemExit(
             f"Refusing to package {pkg_dir.name}: stairs policy must define dual-speed high_vx_max >= vx_max (got {high_vx_max!r})"
+        )
+    if high_vx_max > 2.0 + 1e-6:
+        raise SystemExit(
+            f"Refusing to package {pkg_dir.name}: stairs High high_vx_max must be <= 2.0 m/s (got {high_vx_max!r})"
+        )
+    if high_vx_reverse_max is not None and high_vx_reverse_max > 1.5 + 1e-6:
+        raise SystemExit(
+            f"Refusing to package {pkg_dir.name}: stairs High high_vx_reverse_max must be <= 1.5 m/s (got {high_vx_reverse_max!r})"
         )
 
 
