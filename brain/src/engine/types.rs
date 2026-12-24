@@ -74,6 +74,11 @@ pub(super) const OV_DEFERRED_STABLE_GYRO_MAX_RAD_S: f64 = 0.25;
 /// legacy/external OTA `policy.yaml` packages that omit `high_vx_max` and advertise `vx_max: 3.8`).
 pub(super) const STAIRS_NORMAL_VX_HARD_CAP_MPS: f64 = 1.0;
 pub(super) const STAIRS_NORMAL_VX_REV_HARD_CAP_MPS: f64 = 0.75;
+/// Hard firmware High-mode speed ceiling for stairs policies (prevents high-speed
+/// regenerative overvoltage spikes even if an external/legacy OTA `policy.yaml`
+/// declares `high_vx_max: 3.8` or omits `high_vx_max`).
+pub(super) const STAIRS_HIGH_VX_HARD_CAP_MPS: f64 = 2.0;
+pub(super) const STAIRS_HIGH_VX_REV_HARD_CAP_MPS: f64 = 1.5;
 
 /// Wrap-safe virtual position brake for wheels during `FsmState::Standing` (`t.kp == 0.0`,
 /// pure `MitTarget::wheel_vel` restoring velocity proportional to integrated wheel displacement)

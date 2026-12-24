@@ -218,9 +218,19 @@ class TestBrainstemPackagers(unittest.TestCase):
                 stairs_dir,
                 "name: thunder_stairs_v0_0_13\ncommand_limits:\n  vx_max: 1.0\n",
             )
+        with self.assertRaises(SystemExit):
+            mod.validate_policy_package_safety(
+                stairs_dir,
+                "name: thunder_stairs_v0_0_13\ncommand_limits:\n  vx_max: 1.0\n  high_vx_max: 3.8\n",
+            )
+        with self.assertRaises(SystemExit):
+            mod.validate_policy_package_safety(
+                stairs_dir,
+                "name: thunder_stairs_v0_0_13\ncommand_limits:\n  vx_max: 1.0\n  high_vx_max: 2.0\n  high_vx_reverse_max: 2.0\n",
+            )
         mod.validate_policy_package_safety(
             stairs_dir,
-            "name: thunder_stairs_v0_0_13\ncommand_limits:\n  vx_max: 1.0\n  high_vx_max: 3.8\n",
+            "name: thunder_stairs_v0_0_13\ncommand_limits:\n  vx_max: 1.0\n  high_vx_max: 2.0\n  high_vx_reverse_max: 1.5\n",
         )
 
 

@@ -2801,7 +2801,7 @@ async fn grpc_and_http_speed_limit_scale_sync_and_clamp_end_to_end() {
         .await
         .unwrap();
 
-    // 1. GetSpeedMode returns speed limit headers for stairs Normal (1.0 / high 3.8 / scale 1.0).
+    // 1. GetSpeedMode returns speed limit headers for stairs Normal (1.0 / high 2.0 / scale 1.0).
     let resp0 = ctrl.get_speed_mode(()).await.unwrap();
     assert_eq!(resp0.get_ref().mode, rpc::SpeedMode::Normal as i32);
     assert_eq!(
@@ -2823,7 +2823,7 @@ async fn grpc_and_http_speed_limit_scale_sync_and_clamp_end_to_end() {
             .metadata()
             .get(doso_brainstem::brainstem_grpc::HIGH_VX_MAX_HEADER)
             .and_then(|v| v.to_str().ok()),
-        Some("3.8000")
+        Some("2.0000")
     );
 
     // 2. SetSpeedMode(High) with x-doso-speed-scale=0.50 sets both mode and scale and returns headers.
@@ -2847,7 +2847,7 @@ async fn grpc_and_http_speed_limit_scale_sync_and_clamp_end_to_end() {
             .metadata()
             .get(doso_brainstem::brainstem_grpc::EFFECTIVE_VX_MAX_HEADER)
             .and_then(|v| v.to_str().ok()),
-        Some("1.9000")
+        Some("1.0000")
     );
 
     // 3. Legacy SetSpeedMode(Normal) without scale header preserves existing 0.50 scale.
