@@ -3471,8 +3471,10 @@ command_limits:
                 ..SafetyConfig::default()
             },
         );
-        engine.register_policy(pkg, Some("stairs")).unwrap();
-        engine.switch_profile("stairs").unwrap();
+        // Register under a non-stairs slot so High-speed (-2.8/+2.4 m/s) decel/reversal math
+        // is exercised without hitting the stairs High-mode firmware hard cap (2.0/-1.5 m/s).
+        engine.register_policy(pkg, Some("walk_ramp")).unwrap();
+        engine.switch_profile("walk_ramp").unwrap();
         let mut now_us = 1_000_000u64;
         engine.step_with_inputs(
             standing_proprio(now_us, 50.4, 30.0),
