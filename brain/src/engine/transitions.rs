@@ -309,7 +309,10 @@ impl BrainEngine {
                     } else {
                         (*step as f64 / *total as f64).clamp(0.0, 1.0)
                     };
-                    let pose = JointVec16::lerp(start, target, t).discard_wheels();
+                    // Smoothstep S-curve eliminates startup/arrival velocity jolts for faster stand-up
+                    // while gains ramp linearly so stiffness builds before peak mid-stroke speed.
+                    let s = t * t * (3.0 - 2.0 * t);
+                    let pose = JointVec16::lerp(start, target, s).discard_wheels();
                     let kp = JointVec16::lerp(entry_kp, &stand_kp, t).discard_wheels();
                     let kd = JointVec16::lerp(entry_kd, &stand_kd, t);
                     self.last_commanded_pose = pose;

@@ -8483,4 +8483,69 @@ command_limits:
         assert_eq!(engine.fsm, FsmState::Walking);
         assert!(!engine.standing_wheel_lock_active);
     }
+
+    // Verify default 1.5s (75-tick) StandUp follows smoothstep S-curve and completes in Standing.
+    #[test]
+    fn stand_up_smoothstep_75_ticks() {
+        let mut engine = BrainEngine::new(
+            Box::new(BenchNullHal::new(true)),
+            SafetyConfig {
+                allow_motor_enable: true,
+                ..SafetyConfig::default()
+            },
+        );
+        let pkg = LoadedPolicyPackage::load_from_dir(
+            repo_root().join("models/packages/thunder_stairs_v0_0_13"),
+        )
+        .unwrap();
+        let target_calf = pkg.graph.manifest().kinematics.standing_pose[2];
+        assert_eq!(pkg.graph.manifest().kinematics.stand_up_counts, 75);
+        engine.register_policy(pkg, Some("stairs")).unwrap();
+        engine.switch_profile("stairs").unwrap();
+
+        let make_grounded = |ts: u64| {
+            let mut p = standing_proprio(ts, 54.0, 30.0);
+            for j in &mut p.joints {
+                j.q = 0.0;
+                j.dq = 0.0;
+            }
+            p
+        };
+
+        let mut now_us = 100_000u64;
+        engine.step_with_inputs(
+            make_grounded(now_us),
+            doso_core::RemotePadState::default(),
+            now_us,
+            true,
+        );
+        engine.enable_motors().unwrap();
+        engine.stand_up().unwrap();
+        assert_eq!(engine.fsm, FsmState::Transitioning);
+
+        let mut q_at_15 = 0.0;
+        let mut q_at_60 = 0.0;
+        for tick in 0..=75 {
+            now_us += 20_000;
+            engine.step_with_inputs(
+                make_grounded(now_us),
+                doso_core::RemotePadState::default(),
+                now_us,
+                true,
+            );
+            if tick == 15 {
+                q_at_15 = engine.last_commanded_pose.0[2];
+            } else if tick == 60 {
+                q_at_60 = engine.last_commanded_pose.0[2];
+            }
+            if tick < 75 {
+                assert_eq!(engine.fsm, FsmState::Transitioning, "finished early at tick {tick}");
+            }
+        }
+        assert_eq!(engine.fsm, FsmState::Standing);
+        assert!((engine.last_commanded_pose.0[2] - target_calf).abs() < 1e-6);
+        // Smoothstep(0.2) = 0.104, Smoothstep(0.8) = 0.896 (softer start and finish than linear).
+        assert!((q_at_15 - target_calf * 0.104).abs() < 1e-4, "tick 15: {q_at_15}");
+        assert!((q_at_60 - target_calf * 0.896).abs() < 1e-4, "tick 60: {q_at_60}");
+    }
 }

@@ -44,7 +44,7 @@ kinematics:
   - 0.0
   - 0.0
   - 0.0
-  stand_up_counts: 150
+  stand_up_counts: 75
   sit_down_counts: 150
 inputs:
 - tensor: obs

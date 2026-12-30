@@ -978,9 +978,9 @@ pub struct KinematicsSpec {
     pub standing_pose: [f64; NUM_JOINTS],
     #[serde(default = "zero_pose")]
     pub sitting_pose: [f64; NUM_JOINTS],
-    #[serde(default = "default_counts_150")]
+    #[serde(default = "default_stand_up_counts")]
     pub stand_up_counts: usize,
-    #[serde(default = "default_counts_150")]
+    #[serde(default = "default_sit_down_counts")]
     pub sit_down_counts: usize,
 }
 
@@ -990,7 +990,7 @@ impl Default for KinematicsSpec {
             joint_map: JOINT_ORDER_THUNDER_LEG_MAJOR,
             standing_pose: THUNDER_V4_STANDING_POSE,
             sitting_pose: [0.0; NUM_JOINTS],
-            stand_up_counts: 150,
+            stand_up_counts: 75,
             sit_down_counts: 150,
         }
     }
@@ -1011,7 +1011,10 @@ fn thunder_v4_upper_limits() -> [f64; NUM_JOINTS] {
 fn zero_pose() -> [f64; NUM_JOINTS] {
     [0.0; NUM_JOINTS]
 }
-fn default_counts_150() -> usize {
+fn default_stand_up_counts() -> usize {
+    75
+}
+fn default_sit_down_counts() -> usize {
     150
 }
 
@@ -1568,9 +1571,9 @@ impl<'de> Deserialize<'de> for PolicyManifest {
             standing_pose: [f64; NUM_JOINTS],
             #[serde(default = "zero_pose")]
             sitting_pose: [f64; NUM_JOINTS],
-            #[serde(default = "default_counts_150")]
+            #[serde(default = "default_stand_up_counts")]
             stand_up_counts: usize,
-            #[serde(default = "default_counts_150")]
+            #[serde(default = "default_sit_down_counts")]
             sit_down_counts: usize,
         }
 
@@ -1580,7 +1583,7 @@ impl<'de> Deserialize<'de> for PolicyManifest {
                     joint_map: None,
                     standing_pose: THUNDER_V4_STANDING_POSE,
                     sitting_pose: [0.0; NUM_JOINTS],
-                    stand_up_counts: 150,
+                    stand_up_counts: 75,
                     sit_down_counts: 150,
                 }
             }

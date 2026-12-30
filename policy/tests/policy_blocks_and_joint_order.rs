@@ -65,7 +65,7 @@ gains:
     assert_eq!(m.kinematics.joint_map, JOINT_ORDER_ISAACLAB_JOINT_MAJOR);
     assert_eq!(m.kinematics.standing_pose, THUNDER_V4_STANDING_POSE);
     assert_eq!(m.kinematics.sitting_pose, [0.0; NUM_JOINTS]);
-    assert_eq!(m.kinematics.stand_up_counts, 150);
+    assert_eq!(m.kinematics.stand_up_counts, 75);
     assert_eq!(m.kinematics.sit_down_counts, 150);
     assert_eq!(m.action_decode.lower_limits, THUNDER_V4_LOWER_LIMITS);
     assert_eq!(m.action_decode.upper_limits, THUNDER_V4_UPPER_LIMITS);
